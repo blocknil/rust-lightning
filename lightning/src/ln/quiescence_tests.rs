@@ -998,8 +998,10 @@ fn test_quiescence_replied_to_is_not_for_our_proposal() {
 
 #[test]
 fn test_quiescence_tie_is_for_the_funders_proposal() {
-	// Both propose at once: the funder (nodes[0]) wins and reads `QuiescentForOurProposal`; the
-	// other side, whose `DoNothing` stays queued, reads `Quiescent`.
+	// Both propose at once: the funder (nodes[0]) wins the tie, but the peer's `stfu` crossed its
+	// own (`initiator = 1`) rather than answering it, so it reads `Quiescent`, not
+	// `QuiescentForOurProposal` (BOLT #2: a crossing `stfu` proves nothing about our last messages).
+	// The other side, whose `DoNothing` stays queued, reads `Quiescent` too.
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -1015,14 +1017,41 @@ fn test_quiescence_tie_is_for_the_funders_proposal() {
 	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
 	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
 
-	assert_eq!(
-		quiescence_of(&nodes[0], &nodes[1], &chan_id),
-		ChannelQuiescence::QuiescentForOurProposal
-	);
+	assert!(stfu_0.initiator && stfu_1.initiator);
+	assert_eq!(quiescence_of(&nodes[0], &nodes[1], &chan_id), ChannelQuiescence::Quiescent);
 	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::Quiescent);
 	// The loser's proposal is still queued, so proposing again is accepted.
 	nodes[1].node.maybe_propose_quiescence(&node_id_0, &chan_id).unwrap();
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+}
+
+#[test]
+fn test_quiescence_crossing_stfu_is_not_an_answer() {
+	// BOLT #2, as a peer that isn't LDK may behave: our `stfu` is out, and the peer's arrives with
+	// `initiator = 1`. It crossed ours, so it may have been sent before our last messages reached
+	// the peer: the flag stays unset even though we (the funder) win the tie and our `DoNothing` is
+	// consumed. The same `stfu` with `initiator = 0` answers ours and sets it.
+	for (initiator, expected) in
+		[(true, ChannelQuiescence::Quiescent), (false, ChannelQuiescence::QuiescentForOurProposal)]
+	{
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+		let node_id_1 = nodes[1].node.get_our_node_id();
+		send_payment(&nodes[0], &[&nodes[1]], 100_000);
+
+		nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_id).unwrap();
+		let ours = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+		assert!(ours.initiator);
+		nodes[0].node.handle_stfu(node_id_1, &msgs::Stfu { channel_id: chan_id, initiator });
+		assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+		assert_eq!(quiescence_of(&nodes[0], &nodes[1], &chan_id), expected, "initiator = {initiator}");
+		// Our `DoNothing` was consumed either way: proposing again changes nothing.
+		nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_id).unwrap();
+		assert_eq!(quiescence_of(&nodes[0], &nodes[1], &chan_id), expected, "initiator = {initiator}");
+	}
 }
 
 #[test]
