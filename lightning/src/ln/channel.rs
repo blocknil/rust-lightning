@@ -2421,6 +2421,7 @@ where
 					holder_commitment_point,
 					pending_splice: None,
 					quiescent_action: None,
+					quiescent_for_our_proposal: false,
 				};
 				let res = funded_channel.initial_commitment_signed_v2(msg, best_block, signer_provider, logger)
 					.map(|monitor| (Some(monitor), None))
@@ -3607,7 +3608,8 @@ pub(crate) enum QuiescentAction {
 		contribution: FundingContribution,
 		locktime: LockTime,
 	},
-	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+	/// Become quiescent and stay quiescent: there is no protocol exit, so the quiescence ends
+	/// only when the peer disconnects (or its own timeout disconnects it).
 	DoNothing,
 }
 
@@ -7374,6 +7376,11 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 	/// initiator we may be able to merge this action into what the counterparty wanted to do (e.g.
 	/// in the case of splicing).
 	quiescent_action: Option<QuiescentAction>,
+
+	/// Set when we became quiescent as the initiator of a [`QuiescentAction::DoNothing`], i.e. on
+	/// receiving the peer's `stfu` in answer to ours; cleared whenever quiescence ends. Not persisted:
+	/// quiescence never survives a reload.
+	quiescent_for_our_proposal: bool,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -7587,7 +7594,6 @@ where
 			QuiescentAction::Splice { contribution, .. } => {
 				Some(SpliceFundingFailed::from_contribution(contribution))
 			},
-			#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 			QuiescentAction::DoNothing => None,
 		}
 	}
@@ -13675,8 +13681,9 @@ where
 		// failure, the refusal releases what the contribution reserved itself.
 		let already_contributing = match self.quiescent_action.as_ref() {
 			Some(QuiescentAction::Splice { .. }) => true,
-			#[cfg(any(test, fuzzing, feature = "_test_utils"))]
-			Some(QuiescentAction::DoNothing) => unreachable!(),
+			// A queued `DoNothing` means a quiescence is wanted first: refuse the contribution rather
+			// than queue a second action, as for a queued splice.
+			Some(QuiescentAction::DoNothing) => true,
 			None => self
 				.pending_splice
 				.as_ref()
@@ -15437,7 +15444,6 @@ where
 					SpliceFundingFailed::from_contribution(contribution),
 					NegotiationFailureReason::ChannelClosing,
 				),
-				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				QuiescentAction::DoNothing => QuiescentError::DoNothing,
 			});
 		}
@@ -15453,7 +15459,6 @@ where
 				"Channel already has a pending quiescent action and cannot start another",
 			);
 			return Err(match action {
-				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				QuiescentAction::DoNothing => QuiescentError::DoNothing,
 				QuiescentAction::Splice { contribution, .. } => QuiescentError::FailSplice(
 					SpliceFundingFailed::from_contribution(contribution),
@@ -15610,10 +15615,11 @@ where
 					debug_assert!(self.pending_splice.is_some());
 					return Ok(Some(StfuResponse::SpliceInit(splice_init)));
 				},
-				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				Some(QuiescentAction::DoNothing) => {
-					// In quiescence test we want to just hang out here, letting the test manually
-					// leave quiescence.
+					// We stay quiescent until the peer disconnects. The peer answered our own `stfu`, which
+					// it sends only once nothing is pending on its side, so every update we sent before
+					// ours has reached it: record that for `is_quiescent_for_our_proposal`.
+					self.quiescent_for_our_proposal = true;
 				},
 			}
 		}
@@ -15705,7 +15711,25 @@ where
 		self.mark_response_received();
 		let was_quiescent = self.context.channel_state.is_quiescent();
 		self.context.channel_state.clear_quiescent();
+		self.quiescent_for_our_proposal = false;
 		was_quiescent
+	}
+
+	/// Whether the channel is quiescent because the peer answered our own `stfu` for a
+	/// [`QuiescentAction::DoNothing`]. Unlike [`Self::is_quiescent`], this excludes a quiescence we
+	/// only replied to, where updates we made after the peer's `stfu` may not have reached it yet.
+	pub fn is_quiescent_for_our_proposal(&self) -> bool {
+		self.context.channel_state.is_quiescent() && self.quiescent_for_our_proposal
+	}
+
+	/// Whether the channel is quiescent, for any reason.
+	pub fn is_quiescent(&self) -> bool {
+		self.context.channel_state.is_quiescent()
+	}
+
+	/// The kind of [`QuiescentAction`] queued, if any: `Some(true)` for `DoNothing`.
+	pub fn queued_quiescent_action_is_do_nothing(&self) -> Option<bool> {
+		self.quiescent_action.as_ref().map(|action| matches!(action, QuiescentAction::DoNothing))
 	}
 
 	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
@@ -16058,6 +16082,7 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 			holder_commitment_point,
 			pending_splice: None,
 			quiescent_action: None,
+			quiescent_for_our_proposal: false,
 		};
 
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
@@ -16395,6 +16420,7 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 			holder_commitment_point,
 			pending_splice: None,
 			quiescent_action: None,
+			quiescent_for_our_proposal: false,
 		};
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
 			|| channel.context.signer_pending_channel_ready;
@@ -18254,6 +18280,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			holder_commitment_point,
 			pending_splice,
 			quiescent_action: None,
+			quiescent_for_our_proposal: false,
 		})
 	}
 }
