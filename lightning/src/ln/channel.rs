@@ -3608,8 +3608,9 @@ pub(crate) enum QuiescentAction {
 		contribution: FundingContribution,
 		locktime: LockTime,
 	},
-	/// Become quiescent and stay quiescent: there is no protocol exit, so the quiescence ends
-	/// only when the peer disconnects (or its own timeout disconnects it).
+	/// Blocknil patch (ldk3-quiescence-276): no longer test-only. Become quiescent and stay
+	/// quiescent: there is no protocol exit, so the quiescence ends only when the peer disconnects
+	/// (or its own timeout disconnects it).
 	DoNothing,
 }
 
@@ -7377,9 +7378,9 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 	/// in the case of splicing).
 	quiescent_action: Option<QuiescentAction>,
 
-	/// Set when we became quiescent as the initiator of a [`QuiescentAction::DoNothing`], i.e. on
-	/// receiving the peer's `stfu` in answer to ours; cleared whenever quiescence ends. Not persisted:
-	/// quiescence never survives a reload.
+	/// Blocknil patch (ldk3-quiescence-276): set when we became quiescent as the initiator of a
+	/// [`QuiescentAction::DoNothing`], i.e. on receiving the peer's `stfu` after sending ours;
+	/// cleared whenever quiescence ends. Not persisted: quiescence never survives a reload.
 	quiescent_for_our_proposal: bool,
 }
 
@@ -13681,8 +13682,9 @@ where
 		// failure, the refusal releases what the contribution reserved itself.
 		let already_contributing = match self.quiescent_action.as_ref() {
 			Some(QuiescentAction::Splice { .. }) => true,
-			// A queued `DoNothing` means a quiescence is wanted first: refuse the contribution rather
-			// than queue a second action, as for a queued splice.
+			// Blocknil patch (ldk3-quiescence-276): a queued `DoNothing` means a quiescence is wanted
+			// first: refuse the contribution rather than queue a second action, as for a queued
+			// splice (upstream this was `unreachable!()`, `DoNothing` being test-only).
 			Some(QuiescentAction::DoNothing) => true,
 			None => self
 				.pending_splice
@@ -15616,9 +15618,17 @@ where
 					return Ok(Some(StfuResponse::SpliceInit(splice_init)));
 				},
 				Some(QuiescentAction::DoNothing) => {
-					// We stay quiescent until the peer disconnects. The peer answered our own `stfu`, which
-					// it sends only once nothing is pending on its side, so every update we sent before
-					// ours has reached it: record that for `is_quiescent_for_our_proposal`.
+					// Blocknil patch (ldk3-quiescence-276): we stay quiescent until the peer disconnects,
+					// and record that this quiescence is ours for `is_quiescent_for_our_proposal`.
+					//
+					// What that proves rests on the peer being LDK, not on BOLT #2 alone. An LDK peer
+					// sends `stfu` (whether answering ours or crossing it) only once nothing is pending
+					// on either side, including our last `revoke_and_ack` and its monitor write, so every
+					// update we sent before our `stfu` has been irrevocably committed by it. BOLT #2 only
+					// stops a sender with pending updates *of its own*: a spec-following peer that is not
+					// LDK may send a crossing `stfu` (`msg.initiator`) while still waiting for our final
+					// `revoke_and_ack`. Against such a peer this flag can be set too early. Our provider
+					// is LDK, so we rely on it (bitcoin-wallet#276; see `docs/specs.md`).
 					self.quiescent_for_our_proposal = true;
 				},
 			}
@@ -15711,25 +15721,28 @@ where
 		self.mark_response_received();
 		let was_quiescent = self.context.channel_state.is_quiescent();
 		self.context.channel_state.clear_quiescent();
+		// Blocknil patch (ldk3-quiescence-276): every quiescence exit ends ours too.
 		self.quiescent_for_our_proposal = false;
 		was_quiescent
 	}
 
-	/// Whether the channel is quiescent because the peer answered our own `stfu` for a
-	/// [`QuiescentAction::DoNothing`]. Unlike [`Self::is_quiescent`], this excludes a quiescence we
-	/// only replied to, where updates we made after the peer's `stfu` may not have reached it yet.
-	pub fn is_quiescent_for_our_proposal(&self) -> bool {
+	/// Blocknil patch (ldk3-quiescence-276): whether the channel is quiescent because the peer sent
+	/// `stfu` after our own for a [`QuiescentAction::DoNothing`]. Unlike [`Self::is_quiescent`],
+	/// this excludes a quiescence we only replied to, where updates we made after the peer's `stfu`
+	/// may not have reached it yet. What it proves relies on the peer being LDK: see where it is set
+	/// in [`Self::stfu`].
+	pub(super) fn is_quiescent_for_our_proposal(&self) -> bool {
 		self.context.channel_state.is_quiescent() && self.quiescent_for_our_proposal
 	}
 
-	/// Whether the channel is quiescent, for any reason.
-	pub fn is_quiescent(&self) -> bool {
+	/// Blocknil patch (ldk3-quiescence-276): whether the channel is quiescent, for any reason.
+	pub(super) fn is_quiescent(&self) -> bool {
 		self.context.channel_state.is_quiescent()
 	}
 
-	/// The kind of [`QuiescentAction`] queued, if any: `Some(true)` for `DoNothing`.
-	pub fn queued_quiescent_action_is_do_nothing(&self) -> Option<bool> {
-		self.quiescent_action.as_ref().map(|action| matches!(action, QuiescentAction::DoNothing))
+	/// Blocknil patch (ldk3-quiescence-276): the [`QuiescentAction`] waiting for quiescence, if any.
+	pub(super) fn queued_quiescent_action(&self) -> Option<&QuiescentAction> {
+		self.quiescent_action.as_ref()
 	}
 
 	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {

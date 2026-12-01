@@ -55,6 +55,7 @@ use crate::events::{
 };
 use crate::events::{FundingInfo, PaidBolt12Invoice};
 use crate::ln::chan_utils::selected_commitment_sat_per_1000_weight;
+// Blocknil patch (ldk3-quiescence-276): no longer test-only, for `maybe_propose_quiescence`.
 use crate::ln::channel::QuiescentAction;
 use crate::ln::channel::QuiescentError;
 use crate::ln::channel::{
@@ -3363,7 +3364,8 @@ const MAX_PEER_STORAGE_SIZE: usize = 1024;
 /// many peers we reject new (inbound) connections.
 const MAX_NO_CHANNEL_PEERS: usize = 250;
 
-/// Why [`ChannelManager::maybe_propose_quiescence`] did not propose quiescence.
+/// Blocknil patch (ldk3-quiescence-276): why [`ChannelManager::maybe_propose_quiescence`] did not
+/// propose quiescence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuiescenceRefusal {
 	/// The peer did not signal `option_quiesce` in its `init`.
@@ -3372,11 +3374,13 @@ pub enum QuiescenceRefusal {
 	ChannelNotUsable,
 	/// Another quiescent action (a splice of ours) is already waiting for quiescence.
 	OtherActionQueued,
-	/// The peer or channel is unknown, or the channel is not funded.
+	/// The peer or channel is unknown, or the channel is not funded (or, should LDK refuse the
+	/// proposal for a reason not checked first, that refusal: never expected).
 	Api(APIError),
 }
 
-/// A channel's quiescence, as returned by [`ChannelManager::channel_quiescence`].
+/// Blocknil patch (ldk3-quiescence-276): a channel's quiescence, as returned by
+/// [`ChannelManager::channel_quiescence`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelQuiescence {
 	/// The channel is not quiescent.
@@ -3385,10 +3389,15 @@ pub enum ChannelQuiescence {
 	/// [`ChannelManager::maybe_propose_quiescence`]: we replied to the peer's `stfu`, lost a tie, or
 	/// a splice is under way. Updates we made after the peer's `stfu` may not have reached it.
 	Quiescent,
-	/// The channel is quiescent because the peer answered our own `stfu` from
-	/// [`ChannelManager::maybe_propose_quiescence`]. The peer sends `stfu` only once it has nothing
-	/// pending, so every update we sent before ours, including our last `revoke_and_ack`, has reached
-	/// it. This quiescence ends only on disconnect.
+	/// The channel is quiescent because the peer sent `stfu` after our own from
+	/// [`ChannelManager::maybe_propose_quiescence`]. This quiescence ends only on disconnect.
+	///
+	/// **Only against an LDK peer** does this prove that every update we sent before our `stfu`,
+	/// including our last `revoke_and_ack`, has been irrevocably committed by the peer: LDK sends
+	/// `stfu` only once nothing is pending on either side. BOLT #2 only stops a sender with pending
+	/// updates of its own, so a spec-following peer that is not LDK may cross our `stfu` with its own
+	/// while still waiting for our final `revoke_and_ack`, and this reads
+	/// `QuiescentForOurProposal` too early.
 	QuiescentForOurProposal,
 }
 
@@ -14889,6 +14898,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		}
 	}
 
+	/// Blocknil patch (ldk3-quiescence-276): no longer test-only, with a typed refusal.
+	///
 	/// Proposes quiescence (BOLT #2 "Channel Quiescence") on the channel with no action to take once
 	/// quiescent: the channel just stays quiescent, which tells the caller that both sides' updates
 	/// have all been irrevocably committed. Our `stfu` goes out once nothing is pending on our side.
@@ -14896,6 +14907,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// Such a quiescence has no protocol exit: it ends only when the peer disconnects, so the caller
 	/// ends it by disconnecting (either side also disconnects on its own after two timer ticks).
 	/// Follow it with [`Self::channel_quiescence`].
+	///
+	/// While our `DoNothing` is queued (until our `stfu` goes out), a splice of ours or a
+	/// contribution to the peer's is refused: only propose quiescence when the channel is about to
+	/// be left anyway.
 	///
 	/// `Ok(())` when our `stfu` is queued, waits on pending updates, or is already queued from an
 	/// earlier call (calling again is harmless), and also when the channel is quiescent already for
@@ -14938,9 +14953,9 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 						}
 						// Checked here so that `propose_quiescence` is only reached when it can
 						// queue the action.
-						match chan.queued_quiescent_action_is_do_nothing() {
-							Some(true) => return notify,
-							Some(false) => {
+						match chan.queued_quiescent_action() {
+							Some(QuiescentAction::DoNothing) => return notify,
+							Some(QuiescentAction::Splice { .. }) => {
 								result = Err(QuiescenceRefusal::OtherActionQueued);
 								return notify;
 							},
@@ -14961,10 +14976,19 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								notify = NotifyOption::SkipPersistHandleEvents;
 							},
 							Err(e) => {
+								// Both refusals `propose_quiescence` can give were checked above, so this is
+								// not expected. Surface it as an API error rather than as one of the typed
+								// refusals, so a broken pre-check shows up as a wrong `Result` too, not only
+								// in debug builds.
 								debug_assert!(false, "Both refusals were checked above");
 								debug_assert!(matches!(e, QuiescentError::DoNothing));
 								log_trace!(logger, "Failed to propose quiescence");
-								result = Err(QuiescenceRefusal::ChannelNotUsable);
+								result = Err(QuiescenceRefusal::Api(APIError::APIMisuseError {
+									err: format!(
+										"Channel {} refused quiescence unexpectedly",
+										channel_id
+									),
+								}));
 							},
 						}
 					} else {
@@ -14987,7 +15011,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		result
 	}
 
-	/// The channel's quiescence: see [`ChannelQuiescence`]. Read-only.
+	/// Blocknil patch (ldk3-quiescence-276): the channel's quiescence: see [`ChannelQuiescence`].
+	/// Read-only.
 	pub fn channel_quiescence(
 		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
 	) -> Result<ChannelQuiescence, APIError> {

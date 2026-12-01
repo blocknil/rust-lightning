@@ -1130,3 +1130,221 @@ fn test_quiescence_proposal_refused_behind_our_splice() {
 		Err(QuiescenceRefusal::OtherActionQueued)
 	);
 }
+
+// The reviewer's tests from checkpoint 2 of bitcoin-wallet#276, adopted.
+
+#[test]
+fn test_quiescence_proposal_waits_behind_peer_splice() {
+	// The customer (nodes[1]) replies to the provider's (nodes[0]) splice `stfu`, then proposes its
+	// own `DoNothing`. It must read `Quiescent` (never `QuiescentForOurProposal`) through the whole
+	// splice negotiation; after `tx_signatures` its own `stfu` goes out, and the answer gives
+	// `QuiescentForOurProposal`.
+	use crate::ln::splicing_tests::*;
+	use bitcoin::Amount;
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, chan_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 50_000_000);
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(100_000));
+
+	let contribution =
+		do_initiate_splice_in(&nodes[0], &nodes[1], chan_id, Amount::from_sat(20_000));
+	let stfu_init = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_init);
+	let stfu_ack = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::Quiescent);
+	nodes[1].node.maybe_propose_quiescence(&node_id_0, &chan_id).unwrap();
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::Quiescent);
+
+	nodes[0].node.handle_stfu(node_id_1, &stfu_ack);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let splice_ack = get_event_msg!(nodes[1], MessageSendEvent::SendSpliceAck, node_id_0);
+	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
+	let script = crate::ln::chan_utils::make_funding_redeemscript(
+		&splice_init.funding_pubkey,
+		&splice_ack.funding_pubkey,
+	)
+	.to_p2wsh();
+	complete_interactive_funding_negotiation(&nodes[0], &nodes[1], chan_id, contribution, script);
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::Quiescent);
+	sign_interactive_funding_tx(SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]));
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+	let _ = nodes[1].node.get_and_clear_pending_events();
+
+	let stfu = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	assert!(stfu.initiator);
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::NotQuiescent);
+	nodes[0].node.handle_stfu(node_id_1, &stfu);
+	let answer = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &answer);
+	assert_eq!(
+		quiescence_of(&nodes[1], &nodes[0], &chan_id),
+		ChannelQuiescence::QuiescentForOurProposal
+	);
+}
+
+#[test]
+fn test_quiescence_answer_waits_for_peers_monitor_write_of_our_last_raa() {
+	// The provider (nodes[0]) persists asynchronously. The customer's (nodes[1]) last RAA and stfu
+	// reach it while its monitor write for that RAA is in progress: it must not answer until the
+	// write completes, so `QuiescentForOurProposal` implies the provider persisted our last RAA.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let payment_amount = 1_000_000;
+	let (preimage, payment_hash, ..) = route_payment(&nodes[0], &[&nodes[1]], payment_amount);
+	nodes[1].node.claim_funds(preimage);
+	check_added_monitors(&nodes[1], 1);
+	expect_payment_claimed!(&nodes[1], payment_hash, payment_amount);
+	let mut update = get_htlc_update_msgs(&nodes[1], &node_id_0);
+	nodes[0].node.handle_update_fulfill_htlc(node_id_1, update.update_fulfill_htlcs.remove(0));
+	nodes[0].node.handle_commitment_signed_batch_test(node_id_1, &update.commitment_signed);
+	check_added_monitors(&nodes[0], 1);
+	nodes[1].node.maybe_propose_quiescence(&node_id_0, &chan_id).unwrap();
+	let (revoke_and_ack, commit_sig) = get_revoke_commit_msgs(&nodes[0], &node_id_1);
+	nodes[1].node.handle_revoke_and_ack(node_id_0, &revoke_and_ack);
+	check_added_monitors(&nodes[1], 1);
+	nodes[1].node.handle_commitment_signed_batch_test(node_id_0, &commit_sig);
+	check_added_monitors(&nodes[1], 1);
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	if let MessageSendEvent::SendRevokeAndACK { msg, .. } = &msg_events[0] {
+		nodes[0].node.handle_revoke_and_ack(node_id_1, msg);
+		check_added_monitors(&nodes[0], 0); // held until PaymentSent is handled
+	} else {
+		panic!("{msg_events:?}");
+	}
+	if let MessageSendEvent::SendStfu { msg, .. } = &msg_events[1] {
+		nodes[0].node.handle_stfu(node_id_1, msg);
+	} else {
+		panic!("{msg_events:?}");
+	}
+	// No answer while the provider's write of our RAA is in progress.
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::NotQuiescent);
+	// Releasing the held update starts an async write: still no answer.
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert!(matches!(events[0], Event::PaymentSent { .. }), "{events:?}");
+	check_added_monitors(&nodes[0], 1);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::NotQuiescent);
+
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	let (_, latest_update) = nodes[0]
+		.chain_monitor
+		.latest_monitor_update_id
+		.lock()
+		.unwrap()
+		.get(&chan_id)
+		.unwrap()
+		.clone();
+	nodes[0].chain_monitor.chain_monitor.channel_monitor_updated(chan_id, latest_update).unwrap();
+	let answer = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	assert!(!answer.initiator);
+	let _ = nodes[0].node.get_and_clear_pending_events();
+	nodes[1].node.handle_stfu(node_id_0, &answer);
+	assert_eq!(
+		quiescence_of(&nodes[1], &nodes[0], &chan_id),
+		ChannelQuiescence::QuiescentForOurProposal
+	);
+}
+
+#[test]
+fn test_quiescence_tie_loser_gets_its_own_after_reconnect() {
+	// Crossed `stfu`s: the non-funder (nodes[1], the usual customer of a JIT channel) loses. After a
+	// reconnect its queued `DoNothing` goes out and only then reads `QuiescentForOurProposal`.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	send_payment(&nodes[0], &[&nodes[1]], 100_000);
+
+	nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_id).unwrap();
+	nodes[1].node.maybe_propose_quiescence(&node_id_0, &chan_id).unwrap();
+	let stfu_0 = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	let stfu_1 = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[1].node.handle_stfu(node_id_0, &stfu_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_1);
+	assert_eq!(quiescence_of(&nodes[1], &nodes[0], &chan_id), ChannelQuiescence::Quiescent);
+
+	let mut bs_msgs = reconnect_returning_bs_msgs(&nodes);
+	assert_eq!(bs_msgs.len(), 1, "{bs_msgs:?}");
+	if let MessageSendEvent::SendStfu { msg, .. } = bs_msgs.pop().unwrap() {
+		assert!(msg.initiator);
+		nodes[0].node.handle_stfu(node_id_1, &msg);
+	} else {
+		panic!();
+	}
+	let answer = get_event_msg!(nodes[0], MessageSendEvent::SendStfu, node_id_1);
+	nodes[1].node.handle_stfu(node_id_0, &answer);
+	assert_eq!(
+		quiescence_of(&nodes[1], &nodes[0], &chan_id),
+		ChannelQuiescence::QuiescentForOurProposal
+	);
+	// nodes[0]'s earlier proposal was consumed: it reads only `Quiescent` now.
+	assert_eq!(quiescence_of(&nodes[0], &nodes[1], &chan_id), ChannelQuiescence::Quiescent);
+}
+
+#[test]
+fn test_quiescence_refusal_results_are_exact() {
+	// The two pre-checks in `maybe_propose_quiescence` give their own refusal, and nothing is
+	// queued or sent. Were a pre-check gone, `propose_quiescence` would refuse instead and the call
+	// would return `QuiescenceRefusal::Api`, so this fails on the `Result` alone, also in a build
+	// without debug assertions (`cargo test --release`).
+	use crate::ln::splicing_tests::initiate_splice_out;
+	use bitcoin::{Amount, TxOut};
+
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let node_id_2 = nodes[2].node.get_our_node_id();
+	let (_, _, chan_closing, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 50_000_000);
+	let (_, _, chan_splicing, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 2, 100_000, 50_000_000);
+
+	// Not usable: a channel shutting down.
+	nodes[0].node.close_channel(&chan_closing, &node_id_1).unwrap();
+	get_event_msg!(nodes[0], MessageSendEvent::SendShutdown, node_id_1);
+	assert_eq!(
+		nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_closing),
+		Err(QuiescenceRefusal::ChannelNotUsable)
+	);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Another action queued: our splice, waiting for the peer to come back.
+	nodes[0].node.peer_disconnected(node_id_2);
+	nodes[2].node.peer_disconnected(node_id_0);
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	initiate_splice_out(&nodes[0], &nodes[2], chan_splicing, outputs).unwrap();
+	assert_eq!(
+		nodes[0].node.maybe_propose_quiescence(&node_id_2, &chan_splicing),
+		Err(QuiescenceRefusal::OtherActionQueued)
+	);
+	assert_eq!(
+		quiescence_of(&nodes[0], &nodes[2], &chan_splicing),
+		ChannelQuiescence::NotQuiescent
+	);
+}
