@@ -1047,10 +1047,18 @@ fn test_quiescence_crossing_stfu_is_not_an_answer() {
 		assert!(ours.initiator);
 		nodes[0].node.handle_stfu(node_id_1, &msgs::Stfu { channel_id: chan_id, initiator });
 		assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
-		assert_eq!(quiescence_of(&nodes[0], &nodes[1], &chan_id), expected, "initiator = {initiator}");
+		assert_eq!(
+			quiescence_of(&nodes[0], &nodes[1], &chan_id),
+			expected,
+			"initiator = {initiator}"
+		);
 		// Our `DoNothing` was consumed either way: proposing again changes nothing.
 		nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_id).unwrap();
-		assert_eq!(quiescence_of(&nodes[0], &nodes[1], &chan_id), expected, "initiator = {initiator}");
+		assert_eq!(
+			quiescence_of(&nodes[0], &nodes[1], &chan_id),
+			expected,
+			"initiator = {initiator}"
+		);
 	}
 }
 
