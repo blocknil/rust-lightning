@@ -3389,18 +3389,18 @@ pub enum ChannelQuiescence {
 	/// The channel is not quiescent.
 	NotQuiescent,
 	/// The channel is quiescent, but not because the peer answered a proposal of ours from
-	/// [`ChannelManager::maybe_propose_quiescence`]: we replied to the peer's `stfu`, lost a tie, or
-	/// a splice is under way. Updates we made after the peer's `stfu` may not have reached it.
+	/// [`ChannelManager::maybe_propose_quiescence`]: we replied to the peer's `stfu`, our `stfu`
+	/// crossed the peer's (whichever won the tie), or a splice is under way. Our last messages may
+	/// not have reached the peer when it sent its `stfu`.
 	Quiescent,
-	/// The channel is quiescent because the peer sent `stfu` after our own from
-	/// [`ChannelManager::maybe_propose_quiescence`]. This quiescence ends only on disconnect.
+	/// The channel is quiescent because the peer's `stfu` answered our own from
+	/// [`ChannelManager::maybe_propose_quiescence`] (`initiator = 0`). This quiescence ends only on
+	/// disconnect.
 	///
-	/// **Only against an LDK peer** does this prove that every update we sent before our `stfu`,
-	/// including our last `revoke_and_ack`, has been irrevocably committed by the peer: LDK sends
-	/// `stfu` only once nothing is pending on either side. BOLT #2 only stops a sender with pending
-	/// updates of its own, so a spec-following peer that is not LDK may cross our `stfu` with its own
-	/// while still waiting for our final `revoke_and_ack`, and this reads
-	/// `QuiescentForOurProposal` too early.
+	/// By BOLT #2 alone, the peer sent that answer after receiving our `stfu`, so after every
+	/// message we sent before it, our last `revoke_and_ack` included. Crossed `stfu`s (both
+	/// `initiator = 1`) prove nothing of the kind and never read as this, even for the funder that
+	/// wins the tie.
 	QuiescentForOurProposal,
 }
 
