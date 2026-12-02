@@ -7454,8 +7454,8 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 	quiescent_action: Option<QuiescentAction>,
 
 	/// Blocknil patch (ldk3-quiescence-276): set when we became quiescent as the initiator of a
-	/// [`QuiescentAction::DoNothing`], i.e. on receiving the peer's `stfu` after sending ours;
-	/// cleared whenever quiescence ends. Not persisted: quiescence never survives a reload.
+	/// [`QuiescentAction::DoNothing`] because the peer's `stfu` answered ours (`initiator = 0`), not
+	/// a crossing one; cleared whenever quiescence ends. Not persisted: quiescence never survives a reload.
 	quiescent_for_our_proposal: bool,
 }
 
@@ -15756,18 +15756,15 @@ where
 					return Ok(Some(StfuResponse::SpliceInit(splice_init)));
 				},
 				Some(QuiescentAction::DoNothing) => {
-					// Blocknil patch (ldk3-quiescence-276): we stay quiescent until the peer disconnects,
-					// and record that this quiescence is ours for `is_quiescent_for_our_proposal`.
-					//
-					// What that proves rests on the peer being LDK, not on BOLT #2 alone. An LDK peer
-					// sends `stfu` (whether answering ours or crossing it) only once nothing is pending
-					// on either side, including our last `revoke_and_ack` and its monitor write, so every
-					// update we sent before our `stfu` has been irrevocably committed by it. BOLT #2 only
-					// stops a sender with pending updates *of its own*: a spec-following peer that is not
-					// LDK may send a crossing `stfu` (`msg.initiator`) while still waiting for our final
-					// `revoke_and_ack`. Against such a peer this flag can be set too early. Our provider
-					// is LDK, so we rely on it (bitcoin-wallet#276; see `docs/specs.md`).
-					self.quiescent_for_our_proposal = true;
+					// Blocknil patch (ldk3-quiescence-276): we stay quiescent until the peer disconnects.
+					// The quiescence counts as ours for `is_quiescent_for_our_proposal` only when the
+					// peer's `stfu` answers ours (`initiator = 0`, BOLT #2). The peer then sent it after
+					// receiving our `stfu`, so after every message we sent before it, our last
+					// `revoke_and_ack` included. A crossing `stfu` (`initiator = 1`, a tie we won as the
+					// funder) may have been sent before our last messages reached the peer: BOLT #2
+					// only stops a sender with pending updates of its own. It never sets the flag
+					// (bitcoin-wallet#276; `docs/specs.md`, the BOLT 2 quiescence row).
+					self.quiescent_for_our_proposal = !msg.initiator;
 				},
 			}
 		}
@@ -15865,10 +15862,10 @@ where
 	}
 
 	/// Blocknil patch (ldk3-quiescence-276): whether the channel is quiescent because the peer sent
-	/// `stfu` after our own for a [`QuiescentAction::DoNothing`]. Unlike [`Self::is_quiescent`],
-	/// this excludes a quiescence we only replied to, where updates we made after the peer's `stfu`
-	/// may not have reached it yet. What it proves relies on the peer being LDK: see where it is set
-	/// in [`Self::stfu`].
+	/// `stfu` in answer to our own for a [`QuiescentAction::DoNothing`]. Unlike
+	/// [`Self::is_quiescent`], this excludes a quiescence we only replied to, and crossed `stfu`s,
+	/// where our last messages may not have reached the peer when it sent its `stfu`. See where it is
+	/// set in [`Self::stfu`].
 	pub(super) fn is_quiescent_for_our_proposal(&self) -> bool {
 		self.context.channel_state.is_quiescent() && self.quiescent_for_our_proposal
 	}
