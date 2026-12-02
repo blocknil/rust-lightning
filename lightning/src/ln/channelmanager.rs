@@ -7801,9 +7801,41 @@ impl<
 	/// Errors if the event was not handled in time, in which case the HTLC was automatically failed
 	/// backwards.
 	///
+	/// Fails with `unknown_next_peer`; see [`Self::fail_intercepted_htlc_with_reason`] for another
+	/// reason.
+	///
 	/// [`HTLCIntercepted`]: events::Event::HTLCIntercepted
-	#[rustfmt::skip]
 	pub fn fail_intercepted_htlc(&self, intercept_id: InterceptId) -> Result<(), APIError> {
+		self.fail_intercepted_htlc_with_reason(
+			intercept_id,
+			LocalHTLCFailureReason::UnknownNextPeer,
+		)
+	}
+
+	/// Fails the intercepted HTLC indicated by intercept_id with `reason`, as
+	/// [`Self::fail_intercepted_htlc`] does with `unknown_next_peer`.
+	///
+	/// `reason` is [`LocalHTLCFailureReason::UnknownNextPeer`] (the next hop isn't there, a
+	/// permanent failure for the payer) or [`LocalHTLCFailureReason::TemporaryChannelFailure`] (it
+	/// may be there later: the payer may retry). The latter is sent with an empty `channel_update`
+	/// (a zero `len`): BOLT 4 no longer requires the update itself, but the `len` field must be
+	/// there, and a `temporary_channel_failure` without it is malformed, for which a payer blames
+	/// this node permanently. Any other reason is refused with
+	/// [`APIError::APIMisuseError`], and the HTLC stays intercepted.
+	///
+	/// Blocknil patch (rl-lsps2-temp-fail): an LSPS2 service needs `temporary_channel_failure` for
+	/// a just-in-time channel open its client dropped (bLIP-52 §5).
+	#[rustfmt::skip]
+	pub fn fail_intercepted_htlc_with_reason(
+		&self, intercept_id: InterceptId, reason: LocalHTLCFailureReason,
+	) -> Result<(), APIError> {
+		let data = match reason {
+			LocalHTLCFailureReason::UnknownNextPeer => Vec::new(),
+			LocalHTLCFailureReason::TemporaryChannelFailure => self.get_htlc_inbound_temp_fail_data(reason),
+			_ => return Err(APIError::APIMisuseError {
+				err: format!("An intercepted HTLC can't be failed with {:?}", reason),
+			}),
+		};
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
 		let payment = self.pending_intercepted_htlcs.lock().unwrap().remove(&intercept_id)
@@ -7813,7 +7845,7 @@ impl<
 
 		if let PendingHTLCRouting::Forward { short_channel_id, .. } = payment.forward_info.routing {
 			let htlc_source = HTLCSource::PreviousHopData(payment.htlc_previous_hop_data());
-			let reason = HTLCFailReason::from_failure_code(LocalHTLCFailureReason::UnknownNextPeer);
+			let reason = HTLCFailReason::reason(reason, data);
 			let destination = HTLCHandlingFailureType::InvalidForward { requested_forward_scid: short_channel_id };
 			let hash = payment.forward_info.payment_hash;
 			self.fail_htlc_backwards_internal(&htlc_source, &hash, &reason, destination, None);

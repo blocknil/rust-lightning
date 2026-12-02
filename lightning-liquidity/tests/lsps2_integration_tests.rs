@@ -18,6 +18,7 @@ use lightning::ln::msgs::BaseMessageHandler;
 use lightning::ln::msgs::ChannelMessageHandler;
 use lightning::ln::msgs::Init;
 use lightning::ln::msgs::MessageSendEvent;
+use lightning::ln::onion_utils::LocalHTLCFailureReason;
 use lightning::ln::types::ChannelId;
 
 use lightning_liquidity::events::LiquidityEvent;
@@ -948,6 +949,150 @@ fn channel_open_failed_releases_intercepted_htlcs() {
 		} => assert_eq!(*requested_forward_scid, intercept_scid),
 		other => panic!("Expected HTLCHandlingFailed, got {:?}", other),
 	}
+}
+
+#[test]
+fn channel_open_failed_with_reason_fails_back_with_temporary_channel_failure() {
+	// Blocknil patch (rl-lsps2-temp-fail): bLIP-52 §5 fails the payment parts of an open whose
+	// client disconnected before `funding_signed` with `temporary_channel_failure`. The payer must
+	// see 0x1007 with its (empty) `channel_update` field, so it blames the JIT channel for now, not
+	// the service's node for good. A reason other than the two allowed is refused and changes
+	// nothing.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut service_node_config = test_default_channel_config();
+	service_node_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+
+	let mut client_node_config = test_default_channel_config();
+	client_node_config.channel_config.accept_underpaying_htlcs = true;
+
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(service_node_config), Some(client_node_config), None],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_payer(nodes);
+	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = lsps_nodes;
+
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	create_chan_between_nodes_with_value(&payer_node, &service_node.inner, 2_000_000, 100_000);
+
+	let intercept_scid = service_node.node.get_intercept_scid();
+	let user_channel_id = 43u128;
+	let cltv_expiry_delta: u32 = 144;
+	let payment_size_msat = Some(1_000_000);
+	let fee_base_msat: u64 = 1_000;
+
+	execute_lsps2_dance(
+		&service_node,
+		&client_node,
+		intercept_scid,
+		user_channel_id,
+		cltv_expiry_delta,
+		promise_secret,
+		payment_size_msat,
+		fee_base_msat,
+		128,
+	);
+
+	let invoice = create_jit_invoice(
+		&client_node,
+		service_node_id,
+		intercept_scid,
+		cltv_expiry_delta,
+		payment_size_msat,
+		"channel-open-failed-temporary",
+		3600,
+	)
+	.unwrap();
+
+	// No retry: the failure the payer sees is the one this test makes.
+	let params =
+		OptionalBolt11PaymentParams { retry_strategy: Retry::Attempts(0), ..Default::default() };
+	let payment_hash = PaymentHash(invoice.payment_hash().0);
+	payer_node
+		.node
+		.pay_for_bolt11_invoice(&invoice, PaymentId(payment_hash.0), None, params)
+		.unwrap();
+
+	check_added_monitors(&payer_node, 1);
+	let events = payer_node.node.get_and_clear_pending_msg_events();
+	let ev = SendEvent::from_event(events[0].clone());
+	service_node.inner.node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+	do_commitment_signed_dance(&service_node.inner, &payer_node, &ev.commitment_msg, false, true);
+	service_node.inner.node.process_pending_htlc_forwards();
+
+	let events = service_node.inner.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	let intercept_id = match &events[0] {
+		Event::HTLCIntercepted {
+			intercept_id,
+			requested_next_hop_scid,
+			payment_hash,
+			expected_outbound_amount_msat,
+			inbound_amount_msat,
+			..
+		} => {
+			service_handler
+				.htlc_intercepted(
+					*requested_next_hop_scid,
+					*intercept_id,
+					*expected_outbound_amount_msat,
+					*payment_hash,
+					*inbound_amount_msat,
+				)
+				.unwrap();
+			*intercept_id
+		},
+		other => panic!("Expected HTLCIntercepted, got {:?}", other),
+	};
+	match service_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }) => {},
+		other => panic!("Unexpected event: {:?}", other),
+	};
+
+	// Refused: nothing failed, nothing reset.
+	let refused = service_handler.channel_open_failed_with_reason(
+		&client_node_id,
+		user_channel_id,
+		LocalHTLCFailureReason::TemporaryNodeFailure,
+	);
+	assert!(matches!(refused, Err(APIError::APIMisuseError { .. })), "{:?}", refused);
+	assert!(service_node.inner.node.is_intercepted_htlc_pending(intercept_id));
+
+	service_handler
+		.channel_open_failed_with_reason(
+			&client_node_id,
+			user_channel_id,
+			LocalHTLCFailureReason::TemporaryChannelFailure,
+		)
+		.unwrap();
+	assert!(!service_node.inner.node.is_intercepted_htlc_pending(intercept_id));
+	let fail = HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid };
+	expect_htlc_failure_conditions(service_node.inner.node.get_and_clear_pending_events(), &[fail]);
+	service_node.inner.node.process_pending_htlc_forwards();
+	let update_fail = get_htlc_update_msgs(&service_node.inner, &payer_node_id);
+	check_added_monitors(&service_node.inner, 1);
+	assert_eq!(update_fail.update_fail_htlcs.len(), 1);
+	payer_node.node.handle_update_fail_htlc(service_node_id, &update_fail.update_fail_htlcs[0]);
+	do_commitment_signed_dance(
+		&payer_node,
+		&service_node.inner,
+		&update_fail.commitment_signed,
+		false,
+		false,
+	);
+
+	let conditions = PaymentFailedConditions::new()
+		.blamed_scid(intercept_scid)
+		.blamed_chan_closed(false)
+		.expected_htlc_error_data(LocalHTLCFailureReason::TemporaryChannelFailure, &[0, 0]);
+	expect_payment_failed_conditions(&payer_node, payment_hash, false, conditions);
 }
 
 #[test]
