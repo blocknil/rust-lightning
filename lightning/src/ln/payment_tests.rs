@@ -2315,6 +2315,8 @@ fn abandoned_payment_fulfilled_preserves_fee_paid_msat() {
 enum InterceptTest {
 	Forward,
 	Fail,
+	/// Failed with `temporary_channel_failure` (`fail_intercepted_htlc_with_reason`).
+	FailTemporary,
 	Timeout,
 }
 
@@ -2521,6 +2523,7 @@ fn intercepted_payment() {
 	// payment or (b) fail the payment.
 	do_test_intercepted_payment(InterceptTest::Forward);
 	do_test_intercepted_payment(InterceptTest::Fail);
+	do_test_intercepted_payment(InterceptTest::FailTemporary);
 	// Make sure that intercepted payments will be automatically failed back if too many blocks pass.
 	do_test_intercepted_payment(InterceptTest::Timeout);
 }
@@ -2614,9 +2617,27 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 	);
 	assert_eq!(unknown_chan_id_err, Err(APIError::ChannelUnavailable { err }));
 
-	if test == InterceptTest::Fail {
+	if test == InterceptTest::Fail || test == InterceptTest::FailTemporary {
 		// Ensure we can fail the intercepted payment back.
-		nodes[1].node.fail_intercepted_htlc(intercept_id).unwrap();
+		if test == InterceptTest::Fail {
+			nodes[1].node.fail_intercepted_htlc(intercept_id).unwrap();
+		} else {
+			// Only `unknown_next_peer` and `temporary_channel_failure` are accepted; anything
+			// else is refused and leaves the HTLC intercepted.
+			let refused = nodes[1].node.fail_intercepted_htlc_with_reason(
+				intercept_id,
+				LocalHTLCFailureReason::TemporaryNodeFailure,
+			);
+			assert!(matches!(refused, Err(APIError::APIMisuseError { .. })), "{:?}", refused);
+			assert!(nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+			nodes[1]
+				.node
+				.fail_intercepted_htlc_with_reason(
+					intercept_id,
+					LocalHTLCFailureReason::TemporaryChannelFailure,
+				)
+				.unwrap();
+		}
 		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
 		let fail =
 			HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid };
@@ -2631,10 +2652,20 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		do_commitment_signed_dance(&nodes[0], &nodes[1], commitment, false, false);
 
 		// Ensure the payment fails with the expected error.
-		let fail_conditions = PaymentFailedConditions::new()
-			.blamed_scid(intercept_scid)
-			.expected_htlc_error_data(LocalHTLCFailureReason::UnknownNextPeer, &[]);
-		expect_payment_failed_conditions(&nodes[0], hash, false, fail_conditions);
+		if test == InterceptTest::Fail {
+			let fail_conditions = PaymentFailedConditions::new()
+				.blamed_scid(intercept_scid)
+				.expected_htlc_error_data(LocalHTLCFailureReason::UnknownNextPeer, &[]);
+			expect_payment_failed_conditions(&nodes[0], hash, false, fail_conditions);
+		} else {
+			// 0x1007 with its `channel_update` field, empty (a zero length): well-formed, so the
+			// payer blames the intercept channel, temporarily, not this node for good.
+			let fail_conditions = PaymentFailedConditions::new()
+				.blamed_scid(intercept_scid)
+				.blamed_chan_closed(false)
+				.expected_htlc_error_data(LocalHTLCFailureReason::TemporaryChannelFailure, &[0, 0]);
+			expect_payment_failed_conditions(&nodes[0], hash, false, fail_conditions);
+		}
 	} else if test == InterceptTest::Forward {
 		// Check that we'll fail as expected when sending to a channel that isn't in `ChannelReady` yet.
 		let temp_id = nodes[1].node.create_channel(node_c_id, 100_000, 0, 42, None, None).unwrap();
