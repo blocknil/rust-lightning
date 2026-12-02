@@ -20,9 +20,7 @@
 //! <https://lightning.readthedocs.io/lightning-signmessage.7.html>
 //! <https://api.lightning.community/#signmessage>
 
-use crate::ln::msgs::{
-	UnsignedChannelAnnouncement, UnsignedChannelUpdate, UnsignedNodeAnnouncement,
-};
+use crate::ln::msgs::{UnsignedChannelAnnouncement, UnsignedNodeAnnouncement};
 #[allow(unused)]
 use crate::prelude::*;
 use crate::util::base32;
@@ -41,11 +39,15 @@ static LN_MESSAGE_PREFIX: &[u8] = b"Lightning Signed Message:";
 ///
 /// `node_announcement` and `channel_announcement` serializations both begin with a two-byte
 /// feature vector length, which the "Li" prefix parses as a 0x4c69-byte vector, so every field
-/// that follows, including `channel_announcement`'s `chain_hash`, is caller-controlled. A
-/// `channel_update` serialization instead begins with its `chain_hash`, which would have to start
-/// with "Lightning Signed Message:" for the prefixed message to alias it; it is checked here all the
-/// same so that the refusal is structural rather than relying on no real chain's genesis hash
-/// having that prefix.
+/// that follows, including `channel_announcement`'s `chain_hash`, is caller-controlled.
+///
+/// `channel_update` is not checked. Its serialization begins with its `chain_hash`, so a prefixed
+/// message can only alias a `channel_update` whose chain hash starts with "Lightning Signed
+/// Message:", which gossip processing rejects before checking the signature, as no real chain's
+/// genesis hash starts that way. A round-trip check would also refuse ordinary messages: an
+/// unsigned `channel_update` is 72 fixed bytes followed by `excess_data`, which takes whatever is
+/// left, so any prefixed message of at least 72 bytes round-trips whenever the byte read as
+/// `message_flags` has its low bit set, refusing about half of all messages of 47 bytes or more.
 fn is_gossip_serialization(bytes: &[u8]) -> bool {
 	fn round_trips<T: LengthReadable + Writeable>(bytes: &[u8]) -> bool {
 		match T::read_from_fixed_length_buffer(&mut &bytes[..]) {
@@ -55,7 +57,6 @@ fn is_gossip_serialization(bytes: &[u8]) -> bool {
 	}
 	round_trips::<UnsignedNodeAnnouncement>(bytes)
 		|| round_trips::<UnsignedChannelAnnouncement>(bytes)
-		|| round_trips::<UnsignedChannelUpdate>(bytes)
 }
 
 fn sigrec_encode(sig_rec: RecoverableSignature) -> Vec<u8> {
@@ -209,26 +210,33 @@ mod test {
 	}
 
 	#[test]
-	fn test_sign_refuses_channel_update_serialization() {
+	fn test_sign_accepts_ordinary_long_messages() {
 		let one_key = SecretKey::from_slice(&ONE).unwrap();
+		let pk = PublicKey::from_secret_key(&Secp256k1::signing_only(), &one_key);
 
-		// A `channel_update` serialization begins with its `chain_hash`, so aliasing it requires
-		// the chain hash itself to start with "Lightning Signed Message:". No real chain's
-		// genesis hash does, but the check is applied all the same so that refusing to sign does
-		// not depend on that.
+		// Prefixed, byte 19 of a message is the byte an unsigned `channel_update` reads as its
+		// `message_flags`, and everything from byte 47 on would be its `excess_data`. Messages of
+		// any length, with any value in that byte, must still be signed.
+		for len in [19, 20, 46, 47, 48, 100, 1_000] {
+			for flags in 0..=u8::MAX {
+				let mut msg = vec![b'a'; len];
+				if len > 19 {
+					msg[19] = flags;
+				}
+				let sig = sign(&msg, &one_key).expect("an ordinary message is signed");
+				assert!(verify(&msg, &sig, &pk));
+			}
+		}
+
+		// The shape a `channel_update` alias would take signs too: its chain hash would start
+		// with the prefix, which no real chain's genesis hash does.
 		let mut msg = vec![0; 7]; // completes the prefix into the chain hash
 		msg.extend_from_slice(&0u64.to_be_bytes()); // short_channel_id
 		msg.extend_from_slice(&0u32.to_be_bytes()); // timestamp
 		msg.extend_from_slice(&1u8.to_be_bytes()); // message_flags
-		msg.extend_from_slice(&0u8.to_be_bytes()); // channel_flags
-		msg.extend_from_slice(&0u16.to_be_bytes()); // cltv_expiry_delta
-		msg.extend_from_slice(&0u64.to_be_bytes()); // htlc_minimum_msat
-		msg.extend_from_slice(&0u32.to_be_bytes()); // fee_base_msat
-		msg.extend_from_slice(&0u32.to_be_bytes()); // fee_proportional_millionths
-		msg.extend_from_slice(&0u64.to_be_bytes()); // htlc_maximum_msat
-
-		assert!(is_gossip_serialization(&[LN_MESSAGE_PREFIX, &msg[..]].concat()));
-		assert_eq!(sign(&msg, &one_key), Err(()));
+		msg.extend_from_slice(&[0; 27]); // the rest of the fixed fields
+		assert!(!is_gossip_serialization(&[LN_MESSAGE_PREFIX, &msg[..]].concat()));
+		assert!(sign(&msg, &one_key).is_ok());
 	}
 
 	#[test]
