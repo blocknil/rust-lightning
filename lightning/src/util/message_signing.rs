@@ -241,6 +241,39 @@ mod test {
 		}
 	}
 
+	/// Blocknil test, kept from our Fix (#5727), which upstream #5772 replaces: messages around the
+	/// 47-byte threshold, with every value at byte 19 (the byte an unsigned `channel_update` reads as
+	/// `message_flags`), sign and verify. Upstream's test above checks one message of each kind.
+	#[test]
+	fn test_sign_accepts_ordinary_long_messages() {
+		let one_key = SecretKey::from_slice(&ONE).unwrap();
+		let pk = PublicKey::from_secret_key(&Secp256k1::signing_only(), &one_key);
+
+		// Prefixed, byte 19 of a message is the byte an unsigned `channel_update` reads as its
+		// `message_flags`, and everything from byte 47 on would be its `excess_data`. Messages of
+		// any length, with any value in that byte, must still be signed.
+		for len in [19, 20, 46, 47, 48, 100, 1_000] {
+			for flags in 0..=u8::MAX {
+				let mut msg = vec![b'a'; len];
+				if len > 19 {
+					msg[19] = flags;
+				}
+				let sig = sign(&msg, &one_key).expect("an ordinary message is signed");
+				assert!(verify(&msg, &sig, &pk));
+			}
+		}
+
+		// The shape a `channel_update` alias would take signs too: its chain hash would start
+		// with the prefix, which no real chain's genesis hash does.
+		let mut msg = vec![0; 7]; // completes the prefix into the chain hash
+		msg.extend_from_slice(&0u64.to_be_bytes()); // short_channel_id
+		msg.extend_from_slice(&0u32.to_be_bytes()); // timestamp
+		msg.extend_from_slice(&1u8.to_be_bytes()); // message_flags
+		msg.extend_from_slice(&[0; 27]); // the rest of the fixed fields
+		assert!(!is_gossip_serialization(&[LN_MESSAGE_PREFIX, &msg[..]].concat()));
+		assert!(sign(&msg, &one_key).is_ok());
+	}
+
 	#[test]
 	fn test_verify_ground_truth_ish() {
 		// There are no standard tests vectors for Sign/Verify, using the same tests vectors as c-lightning to see if they are compatible.
