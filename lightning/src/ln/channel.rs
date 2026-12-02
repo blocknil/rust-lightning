@@ -2484,6 +2484,7 @@ where
 					holder_commitment_point,
 					pending_splice: None,
 					quiescent_action: None,
+					quiescent_for_our_proposal: false,
 				};
 				let res = funded_channel.initial_commitment_signed_v2(msg, best_block, signer_provider, logger)
 					.map(|monitor| (Some(monitor), None))
@@ -3679,7 +3680,9 @@ pub(crate) enum QuiescentAction {
 		contribution: FundingContribution,
 		locktime: LockTime,
 	},
-	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+	/// Blocknil patch (ldk3-quiescence-276): no longer test-only. Become quiescent and stay
+	/// quiescent: there is no protocol exit, so the quiescence ends only when the peer disconnects
+	/// (or its own timeout disconnects it).
 	DoNothing,
 }
 
@@ -7449,6 +7452,11 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 	/// initiator we may be able to merge this action into what the counterparty wanted to do (e.g.
 	/// in the case of splicing).
 	quiescent_action: Option<QuiescentAction>,
+
+	/// Blocknil patch (ldk3-quiescence-276): set when we became quiescent as the initiator of a
+	/// [`QuiescentAction::DoNothing`], i.e. on receiving the peer's `stfu` after sending ours;
+	/// cleared whenever quiescence ends. Not persisted: quiescence never survives a reload.
+	quiescent_for_our_proposal: bool,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -7662,7 +7670,6 @@ where
 			QuiescentAction::Splice { contribution, .. } => {
 				Some(SpliceFundingFailed::from_contribution(contribution))
 			},
-			#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 			QuiescentAction::DoNothing => None,
 		}
 	}
@@ -13802,8 +13809,10 @@ where
 		// failure, the refusal releases what the contribution reserved itself.
 		let already_contributing = match self.quiescent_action.as_ref() {
 			Some(QuiescentAction::Splice { .. }) => true,
-			#[cfg(any(test, fuzzing, feature = "_test_utils"))]
-			Some(QuiescentAction::DoNothing) => unreachable!(),
+			// Blocknil patch (ldk3-quiescence-276): a queued `DoNothing` means a quiescence is wanted
+			// first: refuse the contribution rather than queue a second action, as for a queued
+			// splice (upstream this was `unreachable!()`, `DoNothing` being test-only).
+			Some(QuiescentAction::DoNothing) => true,
 			None => self
 				.pending_splice
 				.as_ref()
@@ -15575,7 +15584,6 @@ where
 					SpliceFundingFailed::from_contribution(contribution),
 					NegotiationFailureReason::ChannelClosing,
 				),
-				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				QuiescentAction::DoNothing => QuiescentError::DoNothing,
 			});
 		}
@@ -15591,7 +15599,6 @@ where
 				"Channel already has a pending quiescent action and cannot start another",
 			);
 			return Err(match action {
-				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				QuiescentAction::DoNothing => QuiescentError::DoNothing,
 				QuiescentAction::Splice { contribution, .. } => QuiescentError::FailSplice(
 					SpliceFundingFailed::from_contribution(contribution),
@@ -15748,10 +15755,19 @@ where
 					debug_assert!(self.pending_splice.is_some());
 					return Ok(Some(StfuResponse::SpliceInit(splice_init)));
 				},
-				#[cfg(any(test, fuzzing, feature = "_test_utils"))]
 				Some(QuiescentAction::DoNothing) => {
-					// In quiescence test we want to just hang out here, letting the test manually
-					// leave quiescence.
+					// Blocknil patch (ldk3-quiescence-276): we stay quiescent until the peer disconnects,
+					// and record that this quiescence is ours for `is_quiescent_for_our_proposal`.
+					//
+					// What that proves rests on the peer being LDK, not on BOLT #2 alone. An LDK peer
+					// sends `stfu` (whether answering ours or crossing it) only once nothing is pending
+					// on either side, including our last `revoke_and_ack` and its monitor write, so every
+					// update we sent before our `stfu` has been irrevocably committed by it. BOLT #2 only
+					// stops a sender with pending updates *of its own*: a spec-following peer that is not
+					// LDK may send a crossing `stfu` (`msg.initiator`) while still waiting for our final
+					// `revoke_and_ack`. Against such a peer this flag can be set too early. Our provider
+					// is LDK, so we rely on it (bitcoin-wallet#276; see `docs/specs.md`).
+					self.quiescent_for_our_proposal = true;
 				},
 			}
 		}
@@ -15843,7 +15859,28 @@ where
 		self.mark_response_received();
 		let was_quiescent = self.context.channel_state.is_quiescent();
 		self.context.channel_state.clear_quiescent();
+		// Blocknil patch (ldk3-quiescence-276): every quiescence exit ends ours too.
+		self.quiescent_for_our_proposal = false;
 		was_quiescent
+	}
+
+	/// Blocknil patch (ldk3-quiescence-276): whether the channel is quiescent because the peer sent
+	/// `stfu` after our own for a [`QuiescentAction::DoNothing`]. Unlike [`Self::is_quiescent`],
+	/// this excludes a quiescence we only replied to, where updates we made after the peer's `stfu`
+	/// may not have reached it yet. What it proves relies on the peer being LDK: see where it is set
+	/// in [`Self::stfu`].
+	pub(super) fn is_quiescent_for_our_proposal(&self) -> bool {
+		self.context.channel_state.is_quiescent() && self.quiescent_for_our_proposal
+	}
+
+	/// Blocknil patch (ldk3-quiescence-276): whether the channel is quiescent, for any reason.
+	pub(super) fn is_quiescent(&self) -> bool {
+		self.context.channel_state.is_quiescent()
+	}
+
+	/// Blocknil patch (ldk3-quiescence-276): the [`QuiescentAction`] waiting for quiescence, if any.
+	pub(super) fn queued_quiescent_action(&self) -> Option<&QuiescentAction> {
+		self.quiescent_action.as_ref()
 	}
 
 	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
@@ -16196,6 +16233,7 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 			holder_commitment_point,
 			pending_splice: None,
 			quiescent_action: None,
+			quiescent_for_our_proposal: false,
 		};
 
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
@@ -16533,6 +16571,7 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 			holder_commitment_point,
 			pending_splice: None,
 			quiescent_action: None,
+			quiescent_for_our_proposal: false,
 		};
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
 			|| channel.context.signer_pending_channel_ready;
@@ -18396,6 +18435,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			holder_commitment_point,
 			pending_splice,
 			quiescent_action: None,
+			quiescent_for_our_proposal: false,
 		})
 	}
 }
