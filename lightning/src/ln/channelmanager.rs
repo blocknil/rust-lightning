@@ -55,7 +55,7 @@ use crate::events::{
 };
 use crate::events::{FundingInfo, PaidBolt12Invoice};
 use crate::ln::chan_utils::selected_commitment_sat_per_1000_weight;
-#[cfg(any(test, fuzzing, feature = "_test_utils"))]
+// Blocknil patch (ldk3-quiescence-276): no longer test-only, for `maybe_propose_quiescence`.
 use crate::ln::channel::QuiescentAction;
 use crate::ln::channel::QuiescentError;
 use crate::ln::channel::{
@@ -3366,6 +3366,43 @@ const MAX_PEER_STORAGE_SIZE: usize = 1024;
 /// The maximum number of peers which we do not have a (funded) channel with. Once we reach this
 /// many peers we reject new (inbound) connections.
 const MAX_NO_CHANNEL_PEERS: usize = 250;
+
+/// Blocknil patch (ldk3-quiescence-276): why [`ChannelManager::maybe_propose_quiescence`] did not
+/// propose quiescence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuiescenceRefusal {
+	/// The peer did not signal `option_quiesce` in its `init`.
+	PeerUnsupported,
+	/// The channel is not usable: not yet ready, or shutting down.
+	ChannelNotUsable,
+	/// Another quiescent action (a splice of ours) is already waiting for quiescence.
+	OtherActionQueued,
+	/// The peer or channel is unknown, or the channel is not funded (or, should LDK refuse the
+	/// proposal for a reason not checked first, that refusal: never expected).
+	Api(APIError),
+}
+
+/// Blocknil patch (ldk3-quiescence-276): a channel's quiescence, as returned by
+/// [`ChannelManager::channel_quiescence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelQuiescence {
+	/// The channel is not quiescent.
+	NotQuiescent,
+	/// The channel is quiescent, but not because the peer answered a proposal of ours from
+	/// [`ChannelManager::maybe_propose_quiescence`]: we replied to the peer's `stfu`, lost a tie, or
+	/// a splice is under way. Updates we made after the peer's `stfu` may not have reached it.
+	Quiescent,
+	/// The channel is quiescent because the peer sent `stfu` after our own from
+	/// [`ChannelManager::maybe_propose_quiescence`]. This quiescence ends only on disconnect.
+	///
+	/// **Only against an LDK peer** does this prove that every update we sent before our `stfu`,
+	/// including our last `revoke_and_ack`, has been irrevocably committed by the peer: LDK sends
+	/// `stfu` only once nothing is pending on either side. BOLT #2 only stops a sender with pending
+	/// updates of its own, so a spec-following peer that is not LDK may cross our `stfu` with its own
+	/// while still waiting for our final `revoke_and_ack`, and this reads
+	/// `QuiescentForOurProposal` too early.
+	QuiescentForOurProposal,
+}
 
 /// Used by [`ChannelManager::list_recent_payments`] to express the status of recent payments.
 /// These include payments that have yet to find a successful path, or have unresolved HTLCs.
@@ -14841,9 +14878,26 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		}
 	}
 
-	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
-	#[rustfmt::skip]
-	pub fn maybe_propose_quiescence(&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId) -> Result<(), APIError> {
+	/// Blocknil patch (ldk3-quiescence-276): no longer test-only, with a typed refusal.
+	///
+	/// Proposes quiescence (BOLT #2 "Channel Quiescence") on the channel with no action to take once
+	/// quiescent: the channel just stays quiescent, which tells the caller that both sides' updates
+	/// have all been irrevocably committed. Our `stfu` goes out once nothing is pending on our side.
+	///
+	/// Such a quiescence has no protocol exit: it ends only when the peer disconnects, so the caller
+	/// ends it by disconnecting (either side also disconnects on its own after two timer ticks).
+	/// Follow it with [`Self::channel_quiescence`].
+	///
+	/// While our `DoNothing` is queued (until our `stfu` goes out), a splice of ours or a
+	/// contribution to the peer's is refused: only propose quiescence when the channel is about to
+	/// be left anyway.
+	///
+	/// `Ok(())` when our `stfu` is queued, waits on pending updates, or is already queued from an
+	/// earlier call (calling again is harmless), and also when the channel is quiescent already for
+	/// another reason, in which case our `stfu` goes out once that quiescence ends.
+	pub fn maybe_propose_quiescence(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+	) -> Result<(), QuiescenceRefusal> {
 		let mut result = Ok(());
 		PersistenceNotifierGuard::optionally_notify(self, || {
 			let mut notify = NotifyOption::SkipPersistNoEvents;
@@ -14851,13 +14905,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			let per_peer_state = self.per_peer_state.read().unwrap();
 			let peer_state_mutex_opt = per_peer_state.get(counterparty_node_id);
 			if peer_state_mutex_opt.is_none() {
-				result = Err(APIError::no_such_peer(counterparty_node_id));
+				result = Err(QuiescenceRefusal::Api(APIError::no_such_peer(counterparty_node_id)));
 				return notify;
 			}
 
 			let mut peer_state = peer_state_mutex_opt.unwrap().lock().unwrap();
 			if !peer_state.latest_features.supports_quiescence() {
-				result = Err(APIError::ChannelUnavailable { err: "Peer does not support quiescence".to_owned() });
+				result = Err(QuiescenceRefusal::PeerUnsupported);
 				return notify;
 			}
 
@@ -14865,33 +14919,69 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				hash_map::Entry::Occupied(mut chan_entry) => {
 					if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
 						let logger = WithContext::from(
-							&self.logger, Some(*counterparty_node_id), Some(*channel_id), None
+							&self.logger,
+							Some(*counterparty_node_id),
+							Some(*channel_id),
+							None,
 						);
+
+						// Already quiescent for an earlier proposal of ours: nothing to queue (a
+						// queued `DoNothing` would only start another quiescence after the next
+						// reconnect).
+						if chan.is_quiescent_for_our_proposal() {
+							return notify;
+						}
+						// Checked here so that `propose_quiescence` is only reached when it can
+						// queue the action.
+						match chan.queued_quiescent_action() {
+							Some(QuiescentAction::DoNothing) => return notify,
+							Some(QuiescentAction::Splice { .. }) => {
+								result = Err(QuiescenceRefusal::OtherActionQueued);
+								return notify;
+							},
+							None => {},
+						}
+						if !chan.context.is_usable() {
+							result = Err(QuiescenceRefusal::ChannelNotUsable);
+							return notify;
+						}
 
 						match chan.propose_quiescence(&&logger, QuiescentAction::DoNothing) {
 							Ok(None) => {},
 							Ok(Some(stfu)) => {
 								peer_state.pending_msg_events.push(MessageSendEvent::SendStfu {
-									node_id: *counterparty_node_id, msg: stfu
+									node_id: *counterparty_node_id,
+									msg: stfu,
 								});
 								notify = NotifyOption::SkipPersistHandleEvents;
 							},
 							Err(e) => {
+								// Both refusals `propose_quiescence` can give were checked above, so this is
+								// not expected. Surface it as an API error rather than as one of the typed
+								// refusals, so a broken pre-check shows up as a wrong `Result` too, not only
+								// in debug builds.
+								debug_assert!(false, "Both refusals were checked above");
 								debug_assert!(matches!(e, QuiescentError::DoNothing));
 								log_trace!(logger, "Failed to propose quiescence");
+								result = Err(QuiescenceRefusal::Api(APIError::APIMisuseError {
+									err: format!(
+										"Channel {} refused quiescence unexpectedly",
+										channel_id
+									),
+								}));
 							},
 						}
 					} else {
-						result = Err(APIError::APIMisuseError {
+						result = Err(QuiescenceRefusal::Api(APIError::APIMisuseError {
 							err: format!("Unfunded channel {} cannot be quiescent", channel_id),
-						});
+						}));
 					}
 				},
 				hash_map::Entry::Vacant(_) => {
-					result = Err(APIError::no_such_channel_for_peer(
+					result = Err(QuiescenceRefusal::Api(APIError::no_such_channel_for_peer(
 						channel_id,
 						counterparty_node_id,
-					));
+					)));
 				},
 			}
 
@@ -14899,6 +14989,29 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		});
 
 		result
+	}
+
+	/// Blocknil patch (ldk3-quiescence-276): the channel's quiescence: see [`ChannelQuiescence`].
+	/// Read-only.
+	pub fn channel_quiescence(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+	) -> Result<ChannelQuiescence, APIError> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state
+			.get(counterparty_node_id)
+			.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))?;
+		let peer_state = peer_state_mutex.lock().unwrap();
+		match peer_state.channel_by_id.get(channel_id).and_then(|chan| chan.as_funded()) {
+			Some(chan) if chan.is_quiescent_for_our_proposal() => {
+				Ok(ChannelQuiescence::QuiescentForOurProposal)
+			},
+			Some(chan) if chan.is_quiescent() => Ok(ChannelQuiescence::Quiescent),
+			Some(_) => Ok(ChannelQuiescence::NotQuiescent),
+			None if peer_state.channel_by_id.contains_key(channel_id) => {
+				Ok(ChannelQuiescence::NotQuiescent)
+			},
+			None => Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id)),
+		}
 	}
 
 	#[cfg(any(test, fuzzing, feature = "_test_utils"))]
