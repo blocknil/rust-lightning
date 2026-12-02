@@ -44,6 +44,7 @@ use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
 use lightning::events::HTLCHandlingFailureType;
 use lightning::ln::channelmanager::{AChannelManager, InterceptId};
 use lightning::ln::msgs::{ErrorAction, LightningError};
+use lightning::ln::onion_utils::LocalHTLCFailureReason;
 use lightning::ln::types::ChannelId;
 use lightning::util::errors::APIError;
 use lightning::util::logger::Level;
@@ -1570,10 +1571,46 @@ where
 	/// but only if the channel could not be successfully established. It resets the JIT channel
 	/// state so that the payer may try the payment again.
 	///
+	/// The HTLCs are failed with `unknown_next_peer`; see
+	/// [`Self::channel_open_failed_with_reason`] for another reason.
+	///
 	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
 	pub async fn channel_open_failed(
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
 	) -> Result<(), APIError> {
+		self.channel_open_failed_with_reason(
+			counterparty_node_id,
+			user_channel_id,
+			LocalHTLCFailureReason::UnknownNextPeer,
+		)
+		.await
+	}
+
+	/// As [`Self::channel_open_failed`], failing the HTLCs with `reason`:
+	/// [`LocalHTLCFailureReason::UnknownNextPeer`] or
+	/// [`LocalHTLCFailureReason::TemporaryChannelFailure`] (see
+	/// [`ChannelManager::fail_intercepted_htlc_with_reason`]). Any other reason is refused before
+	/// anything changes.
+	///
+	/// bLIP-52 §5 asks for `temporary_channel_failure` when the client disconnected before the
+	/// channel's `funding_signed`, and `unknown_next_peer` when it rejected the channel.
+	///
+	/// Blocknil patch (rl-lsps2-temp-fail).
+	///
+	/// [`ChannelManager::fail_intercepted_htlc_with_reason`]: lightning::ln::channelmanager::ChannelManager::fail_intercepted_htlc_with_reason
+	pub async fn channel_open_failed_with_reason(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		reason: LocalHTLCFailureReason,
+	) -> Result<(), APIError> {
+		if !matches!(
+			reason,
+			LocalHTLCFailureReason::UnknownNextPeer
+				| LocalHTLCFailureReason::TemporaryChannelFailure
+		) {
+			return Err(APIError::APIMisuseError {
+				err: format!("A failed channel open can't fail its HTLCs with {:?}", reason),
+			});
+		}
 		{
 			let outer_state_lock = self.per_peer_state.read().unwrap();
 
@@ -1612,7 +1649,10 @@ where
 				let intercepted_htlcs = payment_queue.clear();
 				for htlc in intercepted_htlcs {
 					// A missing intercept has already been released; still reset this LSPS2 state.
-					let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
+					let _ = self
+						.channel_manager
+						.get_cm()
+						.fail_intercepted_htlc_with_reason(htlc.intercept_id, reason);
 				}
 
 				jit_channel.state = OutboundJITChannelState::PendingInitialPayment {
@@ -2670,6 +2710,31 @@ where
 		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
 	) -> Result<(), APIError> {
 		let mut fut = pin!(self.inner.channel_open_failed(counterparty_node_id, user_channel_id));
+
+		let mut waker = dummy_waker();
+		let mut ctx = task::Context::from_waker(&mut waker);
+		match fut.as_mut().poll(&mut ctx) {
+			task::Poll::Ready(result) => result,
+			task::Poll::Pending => {
+				// In a sync context, we can't wait for the future to complete.
+				unreachable!("Should not be pending in a sync context");
+			},
+		}
+	}
+
+	/// As [`Self::channel_open_failed`], failing the HTLCs with `reason`.
+	///
+	/// Wraps [`LSPS2ServiceHandler::channel_open_failed_with_reason`]. Blocknil patch
+	/// (rl-lsps2-temp-fail).
+	pub fn channel_open_failed_with_reason(
+		&self, counterparty_node_id: &PublicKey, user_channel_id: u128,
+		reason: LocalHTLCFailureReason,
+	) -> Result<(), APIError> {
+		let mut fut = pin!(self.inner.channel_open_failed_with_reason(
+			counterparty_node_id,
+			user_channel_id,
+			reason
+		));
 
 		let mut waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&mut waker);
