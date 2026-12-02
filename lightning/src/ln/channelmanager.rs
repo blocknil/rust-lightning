@@ -7766,9 +7766,10 @@ impl<
 	///
 	/// `reason` is [`LocalHTLCFailureReason::UnknownNextPeer`] (the next hop isn't there, a
 	/// permanent failure for the payer) or [`LocalHTLCFailureReason::TemporaryChannelFailure`] (it
-	/// may be there later: the payer may retry). The latter is sent with the `channel_update` field
-	/// BOLT 4 requires, empty: a `temporary_channel_failure` without it is malformed, and a payer
-	/// then blames this node permanently. Any other reason is refused with
+	/// may be there later: the payer may retry). The latter is sent with an empty `channel_update`
+	/// (a zero `len`): BOLT 4 no longer requires the update itself, but the `len` field must be
+	/// there, and a `temporary_channel_failure` without it is malformed, for which a payer blames
+	/// this node permanently. Any other reason is refused with
 	/// [`APIError::APIMisuseError`], and the HTLC stays intercepted.
 	///
 	/// Blocknil patch (rl-lsps2-temp-fail): an LSPS2 service needs `temporary_channel_failure` for
