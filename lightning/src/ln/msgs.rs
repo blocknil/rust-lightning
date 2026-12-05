@@ -7076,4 +7076,142 @@ mod tests {
 		do_test_htlc_accountable_from_u8(Some(3), Some(false));
 		do_test_htlc_accountable_from_u8(Some(0), Some(false));
 	}
+
+	// bLIP-36 proof tests, codec part (C1-C4).
+	//
+	// These pin what the codecs do today with the TLVs that bLIP-36 (on-the-fly funding) and
+	// liquidity ads (bolts#1153) put on existing messages: each is an odd type this codec doesn't
+	// know, so it is skipped on read and is not written back. Whoever adds one of these TLVs turns
+	// the matching test round, into a round trip.
+
+	/// One TLV record: type and length as BigSize, then the value.
+	fn blip36_tlv_record(tlv_type: u64, value: &[u8]) -> Vec<u8> {
+		let mut record = BigSize(tlv_type).encode();
+		record.extend_from_slice(&BigSize(value.len() as u64).encode());
+		record.extend_from_slice(value);
+		record
+	}
+
+	/// Reads `msg`'s encoding with `records` appended to its TLV stream, and checks that the
+	/// records are dropped: the read succeeds, the message read is `msg` itself (no field took
+	/// them), and writing it again gives the bytes without them.
+	fn blip36_assert_tlvs_dropped<M>(msg: &M, records: &[Vec<u8>])
+	where
+		M: Writeable + LengthReadable + PartialEq + core::fmt::Debug,
+	{
+		let plain = msg.encode();
+		let mut with_tlvs = plain.clone();
+		for record in records {
+			with_tlvs.extend_from_slice(record);
+		}
+		assert_ne!(with_tlvs, plain);
+
+		let read: M = LengthReadable::read_from_fixed_length_buffer(&mut &with_tlvs[..]).unwrap();
+		assert_eq!(&read, msg);
+		assert_eq!(read.encode(), plain);
+	}
+
+	// A stand-in for a liquidity-ads payload. Its content doesn't matter here: the codec skips
+	// the record by its length without reading the value.
+	const BLIP36_OPAQUE_VALUE: [u8; 12] = [0x36; 12];
+
+	#[test]
+	fn blip36_splice_init_drops_request_funding_tlv() {
+		// C1. `request_funding` on `splice_init`: type 5 in the liquidity-ads text, 1339 in
+		// eclair. Both are dropped today, each alone and both together.
+		let secp_ctx = Secp256k1::new();
+		let (_, pubkey_1) = get_keys_from!(
+			"0101010101010101010101010101010101010101010101010101010101010101",
+			secp_ctx
+		);
+		let splice_init = msgs::SpliceInit {
+			channel_id: ChannelId::from_bytes([2; 32]),
+			funding_contribution_satoshis: -2000,
+			funding_feerate_per_kw: 2000,
+			locktime: 0,
+			funding_pubkey: pubkey_1,
+			require_confirmed_inputs: None,
+		};
+		let tlv_5 = blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE);
+		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);
+		blip36_assert_tlvs_dropped(&splice_init, &[tlv_5.clone()]);
+		blip36_assert_tlvs_dropped(&splice_init, &[tlv_1339.clone()]);
+		blip36_assert_tlvs_dropped(&splice_init, &[tlv_5.clone(), tlv_1339.clone()]);
+
+		// The same after a TLV the codec does know (2, `require_confirmed_inputs`).
+		let splice_init = msgs::SpliceInit { require_confirmed_inputs: Some(()), ..splice_init };
+		blip36_assert_tlvs_dropped(&splice_init, &[tlv_5, tlv_1339]);
+	}
+
+	#[test]
+	fn blip36_splice_ack_drops_provide_funding_tlv() {
+		// C2. `provide_funding` (`will_fund`) on `splice_ack`, type 1339: dropped today.
+		let secp_ctx = Secp256k1::new();
+		let (_, pubkey_1) = get_keys_from!(
+			"0101010101010101010101010101010101010101010101010101010101010101",
+			secp_ctx
+		);
+		let splice_ack = msgs::SpliceAck {
+			channel_id: ChannelId::from_bytes([2; 32]),
+			funding_contribution_satoshis: 50_000,
+			funding_pubkey: pubkey_1,
+			require_confirmed_inputs: None,
+		};
+		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);
+		blip36_assert_tlvs_dropped(&splice_ack, &[tlv_1339.clone()]);
+
+		let splice_ack = msgs::SpliceAck { require_confirmed_inputs: Some(()), ..splice_ack };
+		blip36_assert_tlvs_dropped(&splice_ack, &[tlv_1339]);
+	}
+
+	#[test]
+	fn blip36_init_drops_option_will_fund_tlv() {
+		// C3. `option_will_fund` (the seller's rates) in `init`: type 5 in the liquidity-ads
+		// text, 1339 in eclair. Both are dropped today, each alone and both together.
+		let init = msgs::Init {
+			features: InitFeatures::from_le_bytes(vec![]),
+			networks: Some(vec![ChainHash::using_genesis_block(Network::Bitcoin)]),
+			remote_network_address: Some(SocketAddress::TcpIpV4 {
+				addr: [127, 0, 0, 1],
+				port: 1000,
+			}),
+		};
+		let tlv_5 = blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE);
+		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);
+		blip36_assert_tlvs_dropped(&init, &[tlv_5.clone()]);
+		blip36_assert_tlvs_dropped(&init, &[tlv_1339.clone()]);
+		blip36_assert_tlvs_dropped(&init, &[tlv_5.clone(), tlv_1339.clone()]);
+
+		// The same with no known TLV before them.
+		let init = msgs::Init { networks: None, remote_network_address: None, ..init };
+		blip36_assert_tlvs_dropped(&init, &[tlv_5, tlv_1339]);
+	}
+
+	#[test]
+	fn blip36_update_add_htlc_drops_funding_fee_tlv() {
+		// C4. `funding_fee` on `update_add_htlc`, type 41041: a fee in msat (u64) and the funding
+		// txid it pays for. Dropped today, alone and beside the bLIP-25 skimmed fee (65537) that
+		// follows it in the stream.
+		let mut funding_fee = 3_000_000u64.to_be_bytes().to_vec();
+		funding_fee.extend_from_slice(&[0x24; 32]);
+		let tlv_41041 = blip36_tlv_record(41041, &funding_fee);
+
+		let update_add_htlc = test_update_add_htlc();
+		assert_eq!(update_add_htlc.skimmed_fee_msat, None);
+		blip36_assert_tlvs_dropped(&update_add_htlc, &[tlv_41041.clone()]);
+
+		// With the skimmed fee set, 41041 has to go before 65537 in the stream, so it is put
+		// there by hand rather than appended.
+		let with_skim =
+			msgs::UpdateAddHTLC { skimmed_fee_msat: Some(3_000_000), ..update_add_htlc.clone() };
+		let plain = with_skim.encode();
+		let known_tlvs_at = update_add_htlc.encode().len();
+		let mut with_tlv = plain[..known_tlvs_at].to_vec();
+		with_tlv.extend_from_slice(&tlv_41041);
+		with_tlv.extend_from_slice(&plain[known_tlvs_at..]);
+		let read: msgs::UpdateAddHTLC =
+			LengthReadable::read_from_fixed_length_buffer(&mut &with_tlv[..]).unwrap();
+		assert_eq!(read, with_skim);
+		assert_eq!(read.encode(), plain);
+	}
 }

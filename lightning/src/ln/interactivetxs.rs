@@ -2406,18 +2406,28 @@ mod tests {
 
 	fn do_test_interactive_tx_constructor(session: TestSession) {
 		let entropy_source = TestEntropySource(AtomicCounter::new());
-		do_test_interactive_tx_constructor_internal(session, &&entropy_source);
+		let _ = do_test_interactive_tx_constructor_internal(session, &&entropy_source);
+	}
+
+	/// Runs `session` like [`do_test_interactive_tx_constructor`] and returns the signing sessions
+	/// of node A (the initiator) and node B, for a caller that checks more than the outcome.
+	/// `None` if the session ended in its expected error.
+	fn do_test_interactive_tx_constructor_returning_sessions(
+		session: TestSession,
+	) -> Option<(InteractiveTxSigningSession, InteractiveTxSigningSession)> {
+		let entropy_source = TestEntropySource(AtomicCounter::new());
+		do_test_interactive_tx_constructor_internal(session, &&entropy_source)
 	}
 
 	fn do_test_interactive_tx_constructor_with_entropy_source<ES: EntropySource>(
 		session: TestSession, entropy_source: ES,
 	) {
-		do_test_interactive_tx_constructor_internal(session, &entropy_source);
+		let _ = do_test_interactive_tx_constructor_internal(session, &entropy_source);
 	}
 
 	fn do_test_interactive_tx_constructor_internal<ES: EntropySource>(
 		session: TestSession, entropy_source: &ES,
-	) {
+	) -> Option<(InteractiveTxSigningSession, InteractiveTxSigningSession)> {
 		let channel_id = ChannelId(entropy_source.get_secure_random_bytes());
 		let funding_tx_locktime = AbsoluteLockTime::from_height(1337).unwrap();
 		let holder_node_id = PublicKey::from_secret_key(
@@ -2518,14 +2528,7 @@ mod tests {
 					Ok((msg_send, negotiation_complete)) => {
 						message_send_b = msg_send;
 						if negotiation_complete {
-							final_tx_b = Some(
-								constructor_b
-									.take()
-									.unwrap()
-									.into_signing_session()
-									.unsigned_tx
-									.compute_txid(),
-							);
+							final_tx_b = Some(constructor_b.take().unwrap().into_signing_session());
 						}
 					},
 					Err(abort_reason) => {
@@ -2542,7 +2545,7 @@ mod tests {
 							session.description
 						);
 						assert!(message_send_b.is_none(), "Test: {}", session.description);
-						return;
+						return None;
 					},
 				}
 			}
@@ -2551,14 +2554,7 @@ mod tests {
 					Ok((msg_send, negotiation_complete)) => {
 						message_send_a = msg_send;
 						if negotiation_complete {
-							final_tx_a = Some(
-								constructor_a
-									.take()
-									.unwrap()
-									.into_signing_session()
-									.unsigned_tx
-									.compute_txid(),
-							);
+							final_tx_a = Some(constructor_a.take().unwrap().into_signing_session());
 						}
 					},
 					Err(abort_reason) => {
@@ -2575,20 +2571,22 @@ mod tests {
 							session.description
 						);
 						assert!(message_send_a.is_none(), "Test: {}", session.description);
-						return;
+						return None;
 					},
 				}
 			}
 		}
 		assert!(message_send_a.is_none());
 		assert!(message_send_b.is_none());
-		assert_eq!(final_tx_a.unwrap(), final_tx_b.unwrap());
+		let (session_a, session_b) = (final_tx_a.unwrap(), final_tx_b.unwrap());
+		assert_eq!(session_a.unsigned_tx.compute_txid(), session_b.unsigned_tx.compute_txid());
 		assert!(
 			session.expect_error.is_none(),
 			"Missing expected error {:?}, Test: {}",
 			session.expect_error,
 			session.description,
 		);
+		Some((session_a, session_b))
 	}
 
 	#[derive(Debug, Clone, Copy)]
@@ -3303,6 +3301,140 @@ mod tests {
 			outputs_b: vec![],
 			expect_error: Some((AbortReason::UnexpectedFundingInput, ErrorCulprit::NodeA)),
 		});
+	}
+
+	// bLIP-36 proof tests T5, T6, T6b and T7: what the interactive-tx checks do today with the
+	// splice shapes a liquidity purchase has. Node A is the buyer (the wallet): it initiates the
+	// splice and adds only the shared input and output. Node B is the seller (the provider): it
+	// adds one input, a change output, and 50,000 sats to the channel.
+	//
+	// These pin today's behaviour. T5 is turned round by the fix that stops counting the shared
+	// output as the remote side's contribution; T6, T6b and T7 are the rules the fee-in-splice
+	// design has to live within.
+
+	// The channel before the splice: 100,000 sats, of which the buyer owns 40,000.
+	const BLIP36_PREV_VALUE: u64 = 100_000;
+	const BLIP36_BUYER_OWNED: u64 = 40_000;
+	const BLIP36_SELLER_OWNED: u64 = BLIP36_PREV_VALUE - BLIP36_BUYER_OWNED;
+	// The seller spends a 60,000 sat input: 50,000 into the channel, 8,500 back as change, and
+	// 1,500 in fees for its input and change output.
+	const BLIP36_SELLER_INPUT: u64 = 60_000;
+	const BLIP36_SELLER_ADDED: u64 = 50_000;
+	const BLIP36_SELLER_CHANGE: u64 = 8_500;
+	// What the buyer pays towards the on-chain fee when it pays its share: enough for what the
+	// initiator owes (the common fields, the shared input and the shared output).
+	const BLIP36_BUYER_FEE_SHARE: u64 = 2_000;
+	// A liquidity fee, larger than the seller's own 1,500 sat mining fee.
+	const BLIP36_LIQUIDITY_FEE: u64 = 3_000;
+
+	/// A liquidity purchase's splice, in which the buyer pays `buyer_pays` towards the on-chain
+	/// fee from its channel balance, and the shared output is split with `shift` moved from the
+	/// buyer to the seller.
+	fn blip36_purchase_session(
+		description: &'static str, buyer_pays: u64, shift: u64,
+		expect_error: Option<(AbortReason, ErrorCulprit)>,
+	) -> TestSession {
+		let prev_funding_tx = Transaction {
+			input: Vec::new(),
+			output: vec![TxOut {
+				value: Amount::from_sat(BLIP36_PREV_VALUE),
+				script_pubkey: generate_funding_script_pubkey(),
+			}],
+			lock_time: AbsoluteLockTime::ZERO,
+			version: Version::TWO,
+		};
+		let new_value = BLIP36_PREV_VALUE - buyer_pays + BLIP36_SELLER_ADDED;
+		let buyer_owns = BLIP36_BUYER_OWNED - buyer_pays - shift;
+		let seller_owns = BLIP36_SELLER_OWNED + BLIP36_SELLER_ADDED + shift;
+		assert_eq!(buyer_owns + seller_owns, new_value);
+		TestSession {
+			description,
+			inputs_a: vec![],
+			a_shared_input: Some(generate_shared_input(&prev_funding_tx, 0, BLIP36_BUYER_OWNED)),
+			shared_output_a: generate_funding_txout(new_value, buyer_owns),
+			outputs_a: vec![],
+			inputs_b: generate_inputs(&[TestOutput::P2WPKH(BLIP36_SELLER_INPUT)]),
+			b_shared_input: Some(generate_shared_input(&prev_funding_tx, 0, BLIP36_SELLER_OWNED)),
+			shared_output_b: generate_funding_txout(new_value, seller_owns),
+			outputs_b: generate_outputs(&[TestOutput::P2WPKH(BLIP36_SELLER_CHANGE)]),
+			expect_error,
+		}
+	}
+
+	#[test]
+	fn blip36_shape_zero_contribution_initiator_pays_no_fee() {
+		// T6. A buyer that contributes nothing pays no fee for what the initiator owes, so the
+		// seller fails the negotiation at `tx_complete`.
+		let sessions =
+			do_test_interactive_tx_constructor_returning_sessions(blip36_purchase_session(
+				"bLIP-36 T6: a zero-contribution initiator",
+				0,
+				0,
+				Some((AbortReason::InsufficientFees, ErrorCulprit::NodeA)),
+			));
+		assert!(sessions.is_none());
+	}
+
+	#[test]
+	fn blip36_shape_fee_only_initiator_completes() {
+		// T6b. A buyer that pays its share from its channel balance, adding no input and no output
+		// of its own, completes.
+		let sessions =
+			do_test_interactive_tx_constructor_returning_sessions(blip36_purchase_session(
+				"bLIP-36 T6b: a fee-only initiator",
+				BLIP36_BUYER_FEE_SHARE,
+				0,
+				None,
+			));
+		let (buyer_session, seller_session) = sessions.unwrap();
+		assert_eq!(buyer_session.local_inputs_count(), 0);
+		assert_eq!(seller_session.remote_inputs_count(), 0);
+	}
+
+	#[test]
+	fn blip36_shape_shared_output_counts_as_remote_contribution() {
+		// T5. In a completed splice to which the buyer added only the shared input and the shared
+		// output, the seller still counts the buyer as having contributed: the shared input is
+		// left out of the count of the remote side's inputs, but the shared output is not left
+		// out of the count of its outputs.
+		let (buyer_session, seller_session) =
+			do_test_interactive_tx_constructor_returning_sessions(blip36_purchase_session(
+				"bLIP-36 T5: the shared output in the seller's counts",
+				BLIP36_BUYER_FEE_SHARE,
+				0,
+				None,
+			))
+			.unwrap();
+		assert_eq!(seller_session.remote_inputs_count(), 0);
+		assert_eq!(seller_session.remote_outputs_count(), 1);
+		assert!(seller_session.has_remote_contribution());
+		assert!(seller_session.has_local_contribution());
+		// The buyer's own view: it contributed (the shared output counts as its own), and so
+		// did the seller (an input and a change output).
+		assert_eq!(buyer_session.local_inputs_count(), 0);
+		assert_eq!(buyer_session.local_outputs_count(), 1);
+		assert!(buyer_session.has_local_contribution());
+		assert_eq!(buyer_session.remote_inputs_count(), 1);
+		assert_eq!(buyer_session.remote_outputs_count(), 1);
+		assert!(buyer_session.has_remote_contribution());
+	}
+
+	#[test]
+	fn blip36_shape_fee_in_shared_output_split_aborts() {
+		// T7. The completed splice of T6b, with a liquidity fee moved from the buyer to the seller
+		// inside the split of the shared output. The buyer then sees the seller take out more
+		// than it put in and fails the negotiation.
+		assert!(
+			BLIP36_LIQUIDITY_FEE > BLIP36_SELLER_INPUT - BLIP36_SELLER_ADDED - BLIP36_SELLER_CHANGE
+		);
+		let sessions =
+			do_test_interactive_tx_constructor_returning_sessions(blip36_purchase_session(
+				"bLIP-36 T7: a liquidity fee inside the shared-output split",
+				BLIP36_BUYER_FEE_SHARE,
+				BLIP36_LIQUIDITY_FEE,
+				Some((AbortReason::OutputsValueExceedsInputsValue, ErrorCulprit::NodeB)),
+			));
+		assert!(sessions.is_none());
 	}
 
 	#[test]
