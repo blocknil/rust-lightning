@@ -25,8 +25,8 @@ use crate::ln::channel::{
 };
 use crate::ln::channel_state::{SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails};
 use crate::ln::channelmanager::{
-	provided_init_features, PaymentId, RAACommitmentOrder, SpliceContributionError,
-	BREAKDOWN_TIMEOUT,
+	provided_init_features, ChannelQuiescence, PaymentId, RAACommitmentOrder,
+	SpliceContributionError, BREAKDOWN_TIMEOUT,
 };
 use crate::ln::functional_test_utils::*;
 use crate::ln::funding::{
@@ -19378,6 +19378,218 @@ fn blip36_buyer_cancels_awaiting_splice_ack() {
 	wallet.node.handle_tx_abort(provider_id, &tx_abort_echo);
 	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
 	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+/// The channel's quiescence as `node` sees it.
+#[cfg(test)]
+fn blip36_quiescence<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, peer: &'a Node<'b, 'c, 'd>, channel_id: &ChannelId,
+) -> ChannelQuiescence {
+	node.node.channel_quiescence(&peer.node.get_our_node_id(), channel_id).unwrap()
+}
+
+#[test]
+fn blip36_buyer_cancels_after_seller_signed() {
+	// T11. A wallet that starts a splice is asked to sign it, even when it added no input of its
+	// own, and can call the round off until it has. So the round can still be lost after the
+	// provider has signed and sent its `commitment_signed`: the wallet cancels at its own signing
+	// event, and `tx_abort` goes out. The provider, which has not seen a `commitment_signed` from
+	// the wallet, does not close the channel: it drops the round, gets its coin back
+	// (`DiscardFunding`), is told the round failed (`SpliceNegotiationFailed`, aborted by the
+	// counterparty) and echoes the `tx_abort`. Payments then flow both ways.
+	//
+	// A provider that records a payment as funded when it signs can't take the round for done
+	// at that point: this is a way to lose it that needs no disconnect.
+	//
+	// Run with the provider's `commitment_signed` reaching the wallet before it cancels, and
+	// after.
+	do_blip36_buyer_cancels_after_seller_signed(true);
+	do_blip36_buyer_cancels_after_seller_signed(false);
+}
+
+#[cfg(test)]
+fn do_blip36_buyer_cancels_after_seller_signed(commit_sig_arrives_before_cancel: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+
+	let handshake = blip36_wallet_starts_splice(
+		provider,
+		wallet,
+		channel_id,
+		Blip36WalletSplice::Out,
+		Some(Amount::from_sat(50_000)),
+	);
+	assert_ne!(handshake.splice_ack.funding_contribution_satoshis, 0);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		handshake.provider_contribution.clone(),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+
+	// The provider signs. Its `commitment_signed` goes out, and its `tx_signatures` are ready
+	// to follow the wallet's `commitment_signed`.
+	blip36_sign_funding_transaction(provider);
+	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
+	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+
+	// The wallet added no input, and is asked to sign all the same.
+	let (wallet_inputs, _) = handshake.wallet_contribution.clone().into_tx_parts();
+	assert!(wallet_inputs.is_empty());
+	let _signing_event = get_event!(wallet, Event::FundingTransactionReadyForSigning);
+
+	if commit_sig_arrives_before_cancel {
+		wallet
+			.node
+			.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
+		check_added_monitors(wallet, 0);
+		assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	}
+
+	// Instead of signing, the wallet cancels.
+	wallet.node.cancel_funding_contributed(&channel_id, &provider_id).unwrap();
+	let reason = NegotiationFailureReason::LocallyCanceled;
+	expect_splice_failed_events(wallet, &channel_id, handshake.wallet_contribution, reason);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+
+	if !commit_sig_arrives_before_cancel {
+		// The provider's `commitment_signed` was on its way: the wallet ignores it.
+		wallet
+			.node
+			.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
+		check_added_monitors(wallet, 0);
+		assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+		assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	}
+
+	// The provider had signed. It loses the round, and keeps the channel.
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
+	provider.node.handle_tx_abort(wallet_id, &tx_abort);
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(matches!(events[0], Event::DiscardFunding { .. }), "{events:?}");
+	match &events[1] {
+		Event::SpliceNegotiationFailed { reason, .. } => assert_eq!(
+			*reason,
+			NegotiationFailureReason::CounterpartyAborted {
+				msg: UntrustedString(tx_abort_data(&tx_abort)),
+			}
+		),
+		_ => panic!("Unexpected event {:?}", events[1]),
+	}
+	let tx_abort_echo = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
+	check_added_monitors(provider, 0);
+	assert!(provider.tx_broadcaster.txn_broadcast().is_empty());
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
+	assert_eq!(provider.node.list_channels().len(), 1);
+	assert!(provider.node.list_channels()[0].splice_details.is_none());
+
+	wallet.node.handle_tx_abort(provider_id, &tx_abort_echo);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_tx_abort_with_no_splice_pending_is_not_echoed() {
+	// T12. A provider that is quiescent for the wallet's splice, and has no splice of its own
+	// under way, gets a `tx_abort`: it sends no `tx_abort` back, raises no event, and stays
+	// quiescent. The wallet left quiescence when it cancelled, so the two sides now disagree.
+	// Nothing ends the provider's quiescence but a disconnect, which the provider makes itself
+	// after `DISCONNECT_PEER_AWAITING_RESPONSE_TICKS` timer ticks. After a reconnect payments
+	// flow again.
+	//
+	// The state is the nearest today's code can reach to a seller that holds a funding request
+	// and hasn't answered it: both sides are quiescent, the wallet has sent `splice_init`, and
+	// the provider never gets it (if it did, it would answer at once and have a splice pending,
+	// which is T10).
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: wallet.wallet_source.get_change_script().unwrap(),
+	}];
+	let wallet_contribution = initiate_splice_out(wallet, provider, channel_id, outputs).unwrap();
+	let stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	provider.node.handle_stfu(wallet_id, &stfu_wallet);
+	let stfu_provider = get_event_msg!(provider, MessageSendEvent::SendStfu, wallet_id);
+	wallet.node.handle_stfu(provider_id, &stfu_provider);
+	// The wallet's `splice_init` is not delivered.
+	let _splice_init = get_event_msg!(wallet, MessageSendEvent::SendSpliceInit, provider_id);
+
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::Quiescent);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
+	assert!(provider.node.list_channels()[0].splice_details.is_none());
+
+	// The wallet gives up.
+	wallet.node.cancel_funding_contributed(&channel_id, &provider_id).unwrap();
+	let reason = NegotiationFailureReason::LocallyCanceled;
+	expect_splice_failed_events(wallet, &channel_id, wallet_contribution, reason);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+
+	// The provider has nothing to abort: no echo, no event, and it is still quiescent.
+	provider.node.handle_tx_abort(wallet_id, &tx_abort);
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+
+	// Only the timeout ends it: the provider disconnects, the wallet has no reason to.
+	let is_disconnect = |msg_event: &MessageSendEvent| {
+		matches!(
+			msg_event,
+			MessageSendEvent::HandleError {
+				action: msgs::ErrorAction::DisconnectPeerWithWarning { .. }
+					| msgs::ErrorAction::DisconnectPeer { .. },
+				..
+			}
+		)
+	};
+	for tick in 1..=DISCONNECT_PEER_AWAITING_RESPONSE_TICKS {
+		provider.node.timer_tick_occurred();
+		wallet.node.timer_tick_occurred();
+		let provider_disconnects =
+			provider.node.get_and_clear_pending_msg_events().iter().any(is_disconnect);
+		assert_eq!(provider_disconnects, tick == DISCONNECT_PEER_AWAITING_RESPONSE_TICKS);
+		assert!(!wallet.node.get_and_clear_pending_msg_events().iter().any(is_disconnect));
+		if !provider_disconnects {
+			let quiescence = blip36_quiescence(provider, wallet, &channel_id);
+			assert_eq!(quiescence, ChannelQuiescence::Quiescent);
+		}
+	}
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let mut reconnect_args = ReconnectArgs::new(provider, wallet);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
 
 	blip36_assert_payments_flow(provider, wallet);
 }
