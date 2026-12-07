@@ -2592,6 +2592,7 @@ mod tests {
 					features: nodes[j].node.init_features(),
 					networks: None,
 					remote_network_address: None,
+					option_will_fund: Default::default(),
 				};
 				nodes[i]
 					.node
@@ -2601,6 +2602,7 @@ mod tests {
 					features: nodes[i].node.init_features(),
 					networks: None,
 					remote_network_address: None,
+					option_will_fund: Default::default(),
 				};
 				nodes[j]
 					.node

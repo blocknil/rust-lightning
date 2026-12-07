@@ -122,6 +122,8 @@ pub struct Init {
 	/// public IPv4 address (NAT) and use that for a [`NodeAnnouncement`] update message containing
 	/// the new address.
 	pub remote_network_address: Option<SocketAddress>,
+	/// The rates at which the sender sells inbound liquidity (liquidity ads), if it does.
+	pub option_will_fund: crate::ln::liquidity_ads::InitWillFundRates,
 }
 
 /// An [`error`] message to be sent to or received from a peer.
@@ -3299,6 +3301,7 @@ impl LengthReadable for Init {
 			features: features | global_features,
 			networks: networks.map(|n| n.0),
 			remote_network_address,
+			option_will_fund: Default::default(),
 		})
 	}
 }
@@ -6380,12 +6383,14 @@ mod tests {
 			features: InitFeatures::from_le_bytes(vec![0xFF, 0xFF, 0xFF]),
 			networks: Some(vec![mainnet_hash]),
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		}.encode(), <Vec<u8>>::from_hex("00023fff0003ffffff01206fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000").unwrap());
 		assert_eq!(
 			msgs::Init {
 				features: InitFeatures::from_le_bytes(vec![0xFF]),
 				networks: None,
 				remote_network_address: None,
+				option_will_fund: Default::default(),
 			}
 			.encode(),
 			<Vec<u8>>::from_hex("0001ff0001ff").unwrap()
@@ -6395,6 +6400,7 @@ mod tests {
 				features: InitFeatures::from_le_bytes(vec![]),
 				networks: Some(vec![mainnet_hash]),
 				remote_network_address: None,
+				option_will_fund: Default::default(),
 			}
 			.encode(),
 			<Vec<u8>>::from_hex(
@@ -6406,6 +6412,7 @@ mod tests {
 			features: InitFeatures::from_le_bytes(vec![]),
 			networks: Some(vec![ChainHash::from(&[1; 32]), ChainHash::from(&[2; 32])]),
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		}.encode(), <Vec<u8>>::from_hex("00000000014001010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202").unwrap());
 		let init_msg = msgs::Init {
 			features: InitFeatures::from_le_bytes(vec![]),
@@ -6414,6 +6421,7 @@ mod tests {
 				addr: [127, 0, 0, 1],
 				port: 1000,
 			}),
+			option_will_fund: Default::default(),
 		};
 		let encoded_value = init_msg.encode();
 		let target_value = <Vec<u8>>::from_hex("0000000001206fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d61900000000000307017f00000103e8").unwrap();
@@ -7305,6 +7313,7 @@ mod tests {
 				addr: [127, 0, 0, 1],
 				port: 1000,
 			}),
+			option_will_fund: Default::default(),
 		};
 		let tlv_5 = blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE);
 		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);

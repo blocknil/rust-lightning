@@ -1094,6 +1094,7 @@ fn stale_webhooks() {
 	let init_msg = Init {
 		features: lightning_types::features::InitFeatures::empty(),
 		remote_network_address: None,
+		option_will_fund: Default::default(),
 		networks: None,
 	};
 	service_node.liquidity_manager.peer_connected(client_node_id, &init_msg, false).unwrap();
@@ -1390,6 +1391,7 @@ fn test_notifications_and_peer_connected_reset_is_throttled() {
 	let init_msg = Init {
 		features: lightning_types::features::InitFeatures::empty(),
 		remote_network_address: None,
+		option_will_fund: Default::default(),
 		networks: None,
 	};
 	service_node.liquidity_manager.peer_connected(client_node_id, &init_msg, false).unwrap();

@@ -3888,6 +3888,7 @@ pub(crate) mod tests {
 				features: InitFeatures::empty(),
 				networks: None,
 				remote_network_address: None,
+				option_will_fund: Default::default(),
 			};
 			gossip_sync.peer_connected(node_id_1, &init_msg, true).unwrap();
 			let events = gossip_sync.get_and_clear_pending_msg_events();
@@ -3898,7 +3899,12 @@ pub(crate) mod tests {
 		{
 			let mut features = InitFeatures::empty();
 			features.set_gossip_queries_optional();
-			let init_msg = Init { features, networks: None, remote_network_address: None };
+			let init_msg = Init {
+				features,
+				networks: None,
+				remote_network_address: None,
+				option_will_fund: Default::default(),
+			};
 			gossip_sync.peer_connected(node_id_1, &init_msg, true).unwrap();
 			let events = gossip_sync.get_and_clear_pending_msg_events();
 			assert_eq!(events.len(), 1);
