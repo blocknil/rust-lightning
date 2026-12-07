@@ -197,6 +197,13 @@ pub enum NegotiationFailureReason {
 	/// The reason was not available (e.g., from an older serialization).
 	Unknown,
 	/// The peer disconnected during negotiation. Wait for the peer to reconnect, then retry.
+	///
+	/// A contribution built with [`FundingTemplate::fee_only`] also fails with this reason when
+	/// it was only queued, or is handed in while the peer is disconnected. It was for a splice
+	/// started at that moment, so whether one is still wanted after the reconnection is a new
+	/// decision, not a retry.
+	///
+	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	PeerDisconnected,
 	/// The counterparty explicitly aborted the negotiation by sending `tx_abort`. Retrying with
 	/// the same parameters is unlikely to succeed — consider adjusting the contribution or
@@ -239,7 +246,13 @@ pub enum NegotiationFailureReason {
 	/// confirmed). The channel remains operational — start a new splice with
 	/// [`ChannelManager::splice_channel`] if further changes are needed.
 	///
+	/// Also the reason for a contribution built with [`FundingTemplate::fee_only`] that could
+	/// only have waited: handed in while a splice is pending on the channel (build a new one
+	/// once that splice has locked), or still queued when the counterparty started a splice or
+	/// a replacement of one itself.
+	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
+	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	CannotInitiateRbf,
 }
 
