@@ -648,7 +648,9 @@ pub struct ChannelConfig {
 	//  TODO: link to bLIP when it's merged
 	pub accept_underpaying_htlcs: bool,
 	/// The minimum number of confirmations we will wait for before sending `splice_locked` for a
-	/// splice which we do not contribute any inputs or outputs to.
+	/// splice which we do not contribute any inputs or outputs to. The shared funding input and
+	/// output a counterparty adds as the splice's initiator don't count as its contribution, so a
+	/// splice it starts adding nothing else is not held to this depth.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
 	/// funding transaction confirms, so RBFing splices will not be possible.
