@@ -16768,7 +16768,6 @@ impl<
 					hash_map::Entry::Occupied(e) => {
 						let mut peer_state = e.get().lock().unwrap();
 						peer_state.latest_features = init_msg.features.clone();
-						peer_state.will_fund_rates = init_msg.option_will_fund.rates().cloned();
 
 						let best_block_height = self.best_block.read().unwrap().height;
 						if inbound_peer_limited
@@ -16787,6 +16786,9 @@ impl<
 							"A peer shouldn't be connected twice"
 						);
 						peer_state.is_connected = true;
+						// Stored only once the connection is accepted: a peer refused above stays
+						// disconnected, and a disconnected peer holds no rates.
+						peer_state.will_fund_rates = init_msg.option_will_fund.rates().cloned();
 					},
 				}
 			}
@@ -21969,6 +21971,139 @@ mod tests {
 	use bitcoin::secp256k1::ecdh::SharedSecret;
 	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 	use core::sync::atomic::Ordering;
+
+	fn liquidity_ads_rates(basis: u16) -> crate::ln::liquidity_ads::WillFundRates {
+		use crate::ln::liquidity_ads::{FundingRate, PaymentType, PaymentTypes, WillFundRates};
+		WillFundRates {
+			funding_rates: vec![FundingRate {
+				min_funding_amount_sat: 50_000,
+				max_funding_amount_sat: 2_000_000,
+				funding_weight: 668,
+				funding_fee_basis: basis,
+				funding_fee_base_sat: 0,
+				channel_creation_fee_sat: 0,
+			}],
+			payment_types: PaymentTypes::new(&[PaymentType::FromFutureHtlc]),
+		}
+	}
+
+	fn liquidity_ads_init(
+		node: &Node, rates: crate::ln::liquidity_ads::InitWillFundRates,
+	) -> msgs::Init {
+		msgs::Init {
+			features: node.node.init_features(),
+			networks: None,
+			remote_network_address: None,
+			option_will_fund: rates,
+		}
+	}
+
+	/// The peer's rates as stored, read past `peer_will_fund_rates`'s `is_connected` check.
+	fn stored_peer_rates(
+		node: &Node, counterparty_node_id: &PublicKey,
+	) -> Option<crate::ln::liquidity_ads::WillFundRates> {
+		let per_peer_state = node.node.per_peer_state.read().unwrap();
+		let peer_state = per_peer_state.get(counterparty_node_id).unwrap().lock().unwrap();
+		peer_state.will_fund_rates.clone()
+	}
+
+	#[test]
+	fn test_liquidity_ads_peer_rates_with_a_channel() {
+		// With a channel, a peer's state outlives a disconnect, so every reconnect updates the
+		// state it already has (and so does the first connect after a restart). The rates are
+		// replaced at each reconnect, even by none, and cleared at each disconnect. The stored
+		// field is checked as well as the getter, so neither the clear nor the getter's
+		// `is_connected` check hides the other's loss.
+		use crate::ln::liquidity_ads::InitWillFundRates;
+		use crate::util::ser::Writeable;
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let persister;
+		let new_chain_monitor;
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes_1_deserialized;
+		let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let node_id_0 = nodes[0].node.get_our_node_id();
+		let node_id_1 = nodes[1].node.get_our_node_id();
+		let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+		let with_50 =
+			liquidity_ads_init(&nodes[0], InitWillFundRates::both(liquidity_ads_rates(50)));
+		let only_1339 = liquidity_ads_init(
+			&nodes[0],
+			InitWillFundRates { tlv_5: None, tlv_1339: Some(liquidity_ads_rates(70)) },
+		);
+
+		nodes[1].node.peer_disconnected(node_id_0);
+		assert_eq!(stored_peer_rates(&nodes[1], &node_id_0), None);
+		nodes[1].node.peer_connected(node_id_0, &with_50, false).unwrap();
+		assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), Some(liquidity_ads_rates(50)));
+
+		nodes[1].node.peer_disconnected(node_id_0);
+		assert_eq!(stored_peer_rates(&nodes[1], &node_id_0), None);
+		assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), None);
+		// The getter answers none for a disconnected peer even if rates were left stored.
+		{
+			let per_peer_state = nodes[1].node.per_peer_state.read().unwrap();
+			let mut peer_state = per_peer_state.get(&node_id_0).unwrap().lock().unwrap();
+			peer_state.will_fund_rates = Some(liquidity_ads_rates(50));
+		}
+		assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), None);
+		// And a reconnect without rates replaces what was left with none.
+		let without = liquidity_ads_init(&nodes[0], InitWillFundRates::default());
+		nodes[1].node.peer_connected(node_id_0, &without, false).unwrap();
+		assert_eq!(stored_peer_rates(&nodes[1], &node_id_0), None);
+		nodes[1].node.peer_disconnected(node_id_0);
+
+		nodes[1].node.peer_connected(node_id_0, &only_1339, false).unwrap();
+		assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), Some(liquidity_ads_rates(70)));
+		nodes[1].node.peer_disconnected(node_id_0);
+		assert_eq!(stored_peer_rates(&nodes[1], &node_id_0), None);
+
+		// Reconnecting without rates replaces nothing left over, and stores none.
+		nodes[1].node.peer_connected(node_id_0, &with_50, false).unwrap();
+		nodes[1].node.peer_disconnected(node_id_0);
+		nodes[1].node.peer_connected(node_id_0, &without, false).unwrap();
+		assert_eq!(stored_peer_rates(&nodes[1], &node_id_0), None);
+		assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), None);
+
+		// After a restart: our own rates aren't persisted, the rebuilt peer has none, and its
+		// first connect stores what it sends.
+		nodes[1].node.get_and_clear_pending_msg_events();
+		let mon = get_monitor!(nodes[1], chan_id).encode();
+		let encoded = nodes[1].node.encode();
+		nodes[0].node.peer_disconnected(node_id_1);
+		reload_node!(
+			nodes[1],
+			encoded,
+			&[&mon],
+			persister,
+			new_chain_monitor,
+			nodes_1_deserialized
+		);
+		assert_eq!(nodes[1].node.will_fund_rates(), None);
+		assert_eq!(stored_peer_rates(&nodes[1], &node_id_0), None);
+		nodes[1].node.set_will_fund_rates(Some(liquidity_ads_rates(80)));
+		nodes[1].node.peer_connected(node_id_0, &with_50, false).unwrap();
+		assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), Some(liquidity_ads_rates(50)));
+		assert_eq!(
+			nodes[1].node.provided_will_fund_rates(node_id_0),
+			Some(liquidity_ads_rates(80))
+		);
+		nodes[1].node.get_and_clear_pending_msg_events();
+		nodes[0].node.get_and_clear_pending_msg_events();
+	}
+
+	#[test]
+	#[should_panic(expected = "liquidity ads rates are set before any peer connects")]
+	fn test_liquidity_ads_rates_set_while_connected_panics() {
+		// Rates are fixed for the node's life: setting them with a peer connected is a bug.
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		nodes[0].node.set_will_fund_rates(Some(liquidity_ads_rates(50)));
+	}
 
 	#[test]
 	#[rustfmt::skip]

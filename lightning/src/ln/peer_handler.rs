@@ -4414,9 +4414,23 @@ mod tests {
 		establish_connection(&peers[0], &peers[1]);
 
 		let received_by_1 = cfgs[1].chan_handler.received_will_fund_rates.lock().unwrap().clone();
-		assert_eq!(received_by_1, Some(InitWillFundRates::both(rates)));
+		assert_eq!(received_by_1, Some(InitWillFundRates::both(rates.clone())));
 		let received_by_0 = cfgs[0].chan_handler.received_will_fund_rates.lock().unwrap().clone();
 		assert_eq!(received_by_0, Some(InitWillFundRates::default()));
+
+		// Both sides with rates, so the outbound side's `init` (sent on act two) is checked as well
+		// as the inbound side's (sent on act three).
+		let cfgs = create_peermgr_cfgs(2);
+		let mut other_rates = rates.clone();
+		other_rates.funding_rates[0].funding_fee_basis = 70;
+		*cfgs[0].chan_handler.will_fund_rates.lock().unwrap() = Some(rates.clone());
+		*cfgs[1].chan_handler.will_fund_rates.lock().unwrap() = Some(other_rates.clone());
+		let peers = create_network(2, &cfgs);
+		establish_connection(&peers[0], &peers[1]);
+		let received_by_1 = cfgs[1].chan_handler.received_will_fund_rates.lock().unwrap().clone();
+		assert_eq!(received_by_1, Some(InitWillFundRates::both(rates)));
+		let received_by_0 = cfgs[0].chan_handler.received_will_fund_rates.lock().unwrap().clone();
+		assert_eq!(received_by_0, Some(InitWillFundRates::both(other_rates)));
 	}
 
 	#[test]
