@@ -2606,6 +2606,11 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		_ => panic!(),
 	};
 	assert!(nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+	// The next hop's onion can be read while the HTLC is intercepted; it's checked against the one
+	// forwarded below. Not within a blinded path, so no blinding point.
+	let next_hop = nodes[1].node.intercepted_htlc_next_hop(intercept_id).unwrap();
+	assert_eq!(next_hop.blinding_point, None);
+	assert_eq!(nodes[1].node.intercepted_htlc_next_hop(intercept_id), Some(next_hop.clone()));
 
 	// Check for unknown channel id error.
 	let chan_id = ChannelId::from_bytes([42; 32]);
@@ -2639,6 +2644,7 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 				.unwrap();
 		}
 		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+		assert_eq!(nodes[1].node.intercepted_htlc_next_hop(intercept_id), None);
 		let fail =
 			HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid };
 		expect_htlc_failure_conditions(nodes[1].node.get_and_clear_pending_events(), &[fail]);
@@ -2687,6 +2693,7 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 			.forward_intercepted_htlc(intercept_id, &chan_id, node_c_id, outbound_amt)
 			.unwrap();
 		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+		assert_eq!(nodes[1].node.intercepted_htlc_next_hop(intercept_id), None);
 		expect_and_process_pending_htlcs(&nodes[1], false);
 
 		let payment_event = {
@@ -2700,6 +2707,8 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 			SendEvent::from_event(events.remove(0))
 		};
 		assert_eq!(payment_event.msgs[0].cltv_expiry, expected_cltv);
+		assert_eq!(payment_event.msgs[0].onion_routing_packet, next_hop.onion_packet);
+		assert_eq!(payment_event.msgs[0].blinding_point, None);
 		nodes[2].node.handle_update_add_htlc(node_b_id, &payment_event.msgs[0]);
 		let commitment = &payment_event.commitment_msg;
 		do_commitment_signed_dance(&nodes[2], &nodes[1], commitment, false, true);
@@ -2747,6 +2756,7 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		expect_and_process_pending_htlcs_and_htlc_handling_failed(&nodes[1], &[fail_type]);
 		check_added_monitors(&nodes[1], 1);
 		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+		assert_eq!(nodes[1].node.intercepted_htlc_next_hop(intercept_id), None);
 
 		let htlc_fail = get_htlc_update_msgs(&nodes[1], &node_a_id);
 		assert!(htlc_fail.update_add_htlcs.is_empty());
