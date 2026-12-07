@@ -6309,22 +6309,43 @@ fn claimable_update_add_custom_tlvs(
 
 #[test]
 fn intercepted_htlc_forwarded_with_custom_tlvs() {
+	do_intercepted_htlc_forwarded_with_custom_tlvs(None);
+	do_intercepted_htlc_forwarded_with_custom_tlvs(Some(false));
+	do_intercepted_htlc_forwarded_with_custom_tlvs(Some(true));
+}
+
+fn do_intercepted_htlc_forwarded_with_custom_tlvs(reload_after_forward: Option<bool>) {
 	// Blocknil patch (blip36-c9): an intercepted HTLC forwarded with records beyond the ones
 	// `update_add_htlc` defines (bLIP-36's `funding_fee`, type 41041) carries them to the next
 	// hop, which lists them on its `PaymentClaimable`. Records the API can't send are refused,
 	// and the HTLC stays intercepted.
+	//
+	// With `reload_after_forward`, the forwarding node reloads after the forward call and before
+	// the HTLC is added to the next channel. `Some(false)` reloads as LDK does today: the
+	// forward is kept, no second `HTLCIntercepted` is raised, and the HTLC goes out with its
+	// records. `Some(true)` rebuilds the pending HTLCs from the channels, as LDK plans to: the
+	// forward is lost, `HTLCIntercepted` is raised again with the same `intercept_id`, and
+	// forwarding it again with the records works. So an application must forward a repeated
+	// `intercept_id` again, not skip it as already forwarded.
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let persister;
+	let chain_monitor;
+	let node_b_reload;
 	let mut intercept_config = test_default_channel_config();
 	intercept_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
 	let configs = [None, Some(intercept_config), None];
 	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &configs);
-	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let mut nodes = create_network(3, &node_cfgs, &node_chanmgrs);
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
 	let node_c_id = nodes[2].node.get_our_node_id();
 	create_announced_chan_between_nodes(&nodes, 0, 1);
 	let chan_bc = create_announced_chan_between_nodes(&nodes, 1, 2).2;
+	if reload_after_forward.is_some() {
+		// A first payment over both channels, so that a reconnect resends no `channel_ready`.
+		send_payment(&nodes[0], &[&nodes[1], &nodes[2]], 1_000_000);
+	}
 
 	let amt_msat = 100_000;
 	let intercept_scid = nodes[1].node.get_intercept_scid();
@@ -6388,6 +6409,45 @@ fn intercepted_htlc_forwarded_with_custom_tlvs() {
 			custom_tlvs.clone(),
 		)
 		.unwrap();
+	if let Some(rebuild) = reload_after_forward {
+		nodes[0].node.peer_disconnected(node_b_id);
+		nodes[2].node.peer_disconnected(node_b_id);
+		let chan_ids =
+			nodes[1].node.list_channels().iter().map(|c| c.channel_id).collect::<Vec<_>>();
+		let mons =
+			chan_ids.iter().map(|id| get_monitor!(nodes[1], *id).encode()).collect::<Vec<_>>();
+		let mons = mons.iter().map(|m| &m[..]).collect::<Vec<_>>();
+		let node_b_ser = nodes[1].node.encode();
+		reload_node!(
+			nodes[1],
+			&node_b_ser,
+			&mons,
+			persister,
+			chain_monitor,
+			node_b_reload,
+			Some(rebuild)
+		);
+		reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
+		reconnect_nodes(ReconnectArgs::new(&nodes[1], &nodes[2]));
+		assert!(!nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+		if rebuild {
+			expect_and_process_pending_htlcs(&nodes[1], false);
+			match &nodes[1].node.get_and_clear_pending_events()[..] {
+				[Event::HTLCIntercepted { intercept_id: id, .. }] => assert_eq!(*id, intercept_id),
+				events => panic!("Unexpected events {events:?}"),
+			}
+			nodes[1]
+				.node
+				.forward_intercepted_htlc_with_custom_tlvs(
+					intercept_id,
+					&chan_bc,
+					node_c_id,
+					amt_msat,
+					custom_tlvs.clone(),
+				)
+				.unwrap();
+		}
+	}
 	expect_and_process_pending_htlcs(&nodes[1], false);
 	check_added_monitors(&nodes[1], 1);
 	let payment_event = SendEvent::from_node(&nodes[1]);
