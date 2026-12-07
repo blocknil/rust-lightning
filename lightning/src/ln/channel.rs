@@ -14073,6 +14073,8 @@ where
 			locktime,
 			funding_pubkey,
 			require_confirmed_inputs: None,
+			// We don't buy inbound liquidity in a splice yet.
+			request_funding: None,
 		}
 	}
 
@@ -14482,6 +14484,8 @@ where
 			funding_contribution_satoshis: our_funding_contribution.to_sat(),
 			funding_pubkey: new_funding_pubkey,
 			require_confirmed_inputs: None,
+			// We don't sell inbound liquidity in a splice yet.
+			provide_funding: None,
 		})
 	}
 

@@ -14323,6 +14323,7 @@ fn test_splice_init_before_quiescence_sends_warning() {
 		locktime: 0,
 		funding_pubkey,
 		require_confirmed_inputs: None,
+		request_funding: None,
 	};
 	nodes[0].node.handle_splice_init(node_id_1, &splice_init);
 
