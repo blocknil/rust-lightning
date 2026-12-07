@@ -2370,6 +2370,7 @@ pub fn fail_backward_pending_htlc_upon_channel_failure() {
 			blinding_point: None,
 			hold_htlc: None,
 			accountable: None,
+			custom_tlvs: Vec::new(),
 		};
 		nodes[0].node.handle_update_add_htlc(node_b_id, &update_add_htlc);
 	}

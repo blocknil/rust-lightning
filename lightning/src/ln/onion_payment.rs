@@ -991,6 +991,7 @@ mod tests {
 			blinding_point: None,
 			hold_htlc: None,
 			accountable: None,
+			custom_tlvs: Vec::new(),
 		}
 	}
 

@@ -759,6 +759,16 @@ pub struct UpdateAddHTLC {
 	///
 	/// [`experimental`]: https://github.com/lightning/blips/blob/master/blip-0004.md
 	pub accountable: Option<bool>,
+	/// TLV records of this message that this implementation doesn't know, as `(type, value)`.
+	///
+	/// On read, every unknown odd ("it's OK to be odd", BOLT 1) record is kept here instead of
+	/// being dropped, in the order received (ascending type); an unknown even record still fails
+	/// the read. On write, they're written among the known records in type order. So it holds
+	/// only odd types, none of them a type this message knows, ascending and unique.
+	///
+	/// Blocknil patch (blip36-c7): bLIP-36's `funding_fee` (type 41041) travels as such a
+	/// record, and LDK doesn't know it.
+	pub custom_tlvs: Vec<(u64, Vec<u8>)>,
 }
 
 struct AccountableBool<T>(T);
@@ -3549,21 +3559,87 @@ impl Readable for OnionPacket {
 	}
 }
 
-impl_writeable_msg!(UpdateAddHTLC, {
-	channel_id,
-	htlc_id,
-	amount_msat,
-	payment_hash,
-	cltv_expiry,
-	onion_routing_packet,
-}, {
-	(0, blinding_point, option),
-	(65537, skimmed_fee_msat, option),
-	// TODO: currently we may fail to read the `ChannelManager` if we write a new even TLV in this message
-	// and then downgrade. Once this is fixed, update the type here to match BOLTs PR 989.
-	(75537, hold_htlc, option),
-	(106823, accountable, (option, encoding: (bool, AccountableBool))),
-});
+// Blocknil patch (blip36-c7): written by hand rather than with `impl_writeable_msg!` so that
+// `custom_tlvs`, unknown odd records, are kept on read and written back in type order among the
+// known ones. Without custom records, the encoding is byte-for-byte the macro's.
+impl Writeable for UpdateAddHTLC {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.channel_id.write(w)?;
+		self.htlc_id.write(w)?;
+		self.amount_msat.write(w)?;
+		self.payment_hash.write(w)?;
+		self.cltv_expiry.write(w)?;
+		self.onion_routing_packet.write(w)?;
+		// A TLV stream is in ascending type order (BOLT 1), so each known record is preceded by
+		// the custom records whose types are below its own.
+		let mut custom_tlvs = self.custom_tlvs.iter().peekable();
+		let mut write_custom_tlvs_below = |w: &mut W, bound: u64| -> Result<(), io::Error> {
+			while let Some((typ, value)) = custom_tlvs.next_if(|(typ, _)| *typ < bound) {
+				encode_tlv_stream!(w, { (*typ, value, required_vec) });
+			}
+			Ok(())
+		};
+		encode_tlv_stream!(w, { (0, &self.blinding_point, option) });
+		write_custom_tlvs_below(w, 65537)?;
+		encode_tlv_stream!(w, { (65537, &self.skimmed_fee_msat, option) });
+		write_custom_tlvs_below(w, 75537)?;
+		// TODO: currently we may fail to read the `ChannelManager` if we write a new even TLV in this message
+		// and then downgrade. Once this is fixed, update the type here to match BOLTs PR 989.
+		encode_tlv_stream!(w, { (75537, &self.hold_htlc, option) });
+		write_custom_tlvs_below(w, 106823)?;
+		encode_tlv_stream!(w, {
+			(106823, &self.accountable, (option, encoding: (bool, AccountableBool)))
+		});
+		for (typ, value) in custom_tlvs {
+			encode_tlv_stream!(w, { (*typ, value, required_vec) });
+		}
+		Ok(())
+	}
+}
+
+impl LengthReadable for UpdateAddHTLC {
+	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
+		let channel_id = Readable::read(r)?;
+		let htlc_id = Readable::read(r)?;
+		let amount_msat = Readable::read(r)?;
+		let payment_hash = Readable::read(r)?;
+		let cltv_expiry = Readable::read(r)?;
+		let onion_routing_packet = Readable::read(r)?;
+		let mut blinding_point = None;
+		let mut skimmed_fee_msat = None;
+		let mut hold_htlc = None;
+		let mut accountable = None;
+		let mut custom_tlvs = Vec::new();
+		decode_tlv_stream_with_custom_tlv_decode!(r, {
+			(0, blinding_point, option),
+			(65537, skimmed_fee_msat, option),
+			(75537, hold_htlc, option),
+			(106823, accountable, (option, encoding: (bool, AccountableBool))),
+		}, |typ: u64, reader: &mut FixedLengthReader<_>| -> Result<bool, DecodeError> {
+			// An unknown even record is left to the stream decoder, which refuses it.
+			if typ % 2 == 0 {
+				return Ok(false);
+			}
+			let mut value = Vec::new();
+			reader.read_to_limit(&mut value, u64::MAX)?;
+			custom_tlvs.push((typ, value));
+			Ok(true)
+		});
+		Ok(Self {
+			channel_id,
+			htlc_id,
+			amount_msat,
+			payment_hash,
+			cltv_expiry,
+			onion_routing_packet,
+			blinding_point,
+			skimmed_fee_msat,
+			hold_htlc,
+			accountable,
+			custom_tlvs,
+		})
+	}
+}
 
 impl LengthReadable for OnionMessage {
 	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
@@ -6126,6 +6202,7 @@ mod tests {
 			blinding_point: None,
 			hold_htlc: None,
 			accountable: None,
+			custom_tlvs: Vec::new(),
 		};
 		let encoded_value = update_add_htlc.encode();
 		let target_value = <Vec<u8>>::from_hex("020202020202020202020202020202020202020202020202020202020202020200083a840000034d32144668701144760101010101010101010101010101010101010101010101010101010101010101000c89d4ff031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202").unwrap();
@@ -7027,6 +7104,7 @@ mod tests {
 			blinding_point: None,
 			hold_htlc: None,
 			accountable: None,
+			custom_tlvs: Vec::new(),
 		}
 	}
 
@@ -7188,17 +7266,26 @@ mod tests {
 	}
 
 	#[test]
-	fn blip36_update_add_htlc_drops_funding_fee_tlv() {
-		// C4. `funding_fee` on `update_add_htlc`, type 41041: a fee in msat (u64) and the funding
-		// txid it pays for. Dropped today, alone and beside the bLIP-25 skimmed fee (65537) that
-		// follows it in the stream.
+	fn blip36_update_add_htlc_keeps_funding_fee_tlv() {
+		// C4, turned round by C7. `funding_fee` on `update_add_htlc`, type 41041: a fee in msat
+		// (u64) and the funding txid it pays for. Kept in `custom_tlvs` and written back as
+		// received, alone and beside the bLIP-25 skimmed fee (65537) that follows it in the stream.
 		let mut funding_fee = 3_000_000u64.to_be_bytes().to_vec();
 		funding_fee.extend_from_slice(&[0x24; 32]);
 		let tlv_41041 = blip36_tlv_record(41041, &funding_fee);
 
 		let update_add_htlc = test_update_add_htlc();
 		assert_eq!(update_add_htlc.skimmed_fee_msat, None);
-		blip36_assert_tlvs_dropped(&update_add_htlc, &[tlv_41041.clone()]);
+		let mut with_tlv = update_add_htlc.encode();
+		with_tlv.extend_from_slice(&tlv_41041);
+		let read: msgs::UpdateAddHTLC =
+			LengthReadable::read_from_fixed_length_buffer(&mut &with_tlv[..]).unwrap();
+		let expected = msgs::UpdateAddHTLC {
+			custom_tlvs: vec![(41041, funding_fee.clone())],
+			..update_add_htlc.clone()
+		};
+		assert_eq!(read, expected);
+		assert_eq!(read.encode(), with_tlv);
 
 		// With the skimmed fee set, 41041 has to go before 65537 in the stream, so it is put
 		// there by hand rather than appended.
@@ -7211,7 +7298,68 @@ mod tests {
 		with_tlv.extend_from_slice(&plain[known_tlvs_at..]);
 		let read: msgs::UpdateAddHTLC =
 			LengthReadable::read_from_fixed_length_buffer(&mut &with_tlv[..]).unwrap();
-		assert_eq!(read, with_skim);
-		assert_eq!(read.encode(), plain);
+		let expected =
+			msgs::UpdateAddHTLC { custom_tlvs: vec![(41041, funding_fee)], ..with_skim.clone() };
+		assert_eq!(read, expected);
+		assert_eq!(read.encode(), with_tlv);
+	}
+
+	#[test]
+	fn update_add_htlc_custom_tlvs_round_trip_in_type_order() {
+		// Unknown odd records below, between and above every known record, with every known
+		// record set: written in ascending type order (the reader refuses any other order), and
+		// read back unchanged.
+		let secp_ctx = Secp256k1::new();
+		let (_, blinding_point) = get_keys_from!(
+			"0101010101010101010101010101010101010101010101010101010101010101",
+			secp_ctx
+		);
+		let custom_tlvs = vec![
+			(1, vec![1]),
+			(41041, vec![2; 40]),
+			(65539, vec![]),
+			(75539, vec![3; 3]),
+			(106825, vec![4]),
+			(1 << 40 | 1, vec![5; 300]),
+		];
+		let msg = msgs::UpdateAddHTLC {
+			blinding_point: Some(blinding_point),
+			skimmed_fee_msat: Some(1000),
+			hold_htlc: Some(()),
+			accountable: Some(true),
+			custom_tlvs,
+			..test_update_add_htlc()
+		};
+		let encoded = msg.encode();
+		let read: msgs::UpdateAddHTLC =
+			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+		assert_eq!(read, msg);
+		assert_eq!(read.encode(), encoded);
+
+		// Without custom records the encoding is the one with none of them in it.
+		let msg_without = msgs::UpdateAddHTLC { custom_tlvs: Vec::new(), ..msg.clone() };
+		let encoded_without = msg_without.encode();
+		assert!(encoded_without.len() < encoded.len());
+		let read: msgs::UpdateAddHTLC =
+			LengthReadable::read_from_fixed_length_buffer(&mut &encoded_without[..]).unwrap();
+		assert_eq!(read, msg_without);
+	}
+
+	#[test]
+	fn update_add_htlc_unknown_even_tlv_refused() {
+		// An unknown even record is not kept: the read fails ("it's OK to be odd", BOLT 1),
+		// alone and after an unknown odd record that is kept.
+		let mut encoded = test_update_add_htlc().encode();
+		encoded.extend_from_slice(&blip36_tlv_record(41040, &[1; 8]));
+		let res: Result<msgs::UpdateAddHTLC, _> =
+			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]);
+		assert_eq!(res, Err(msgs::DecodeError::UnknownRequiredFeature));
+
+		let mut encoded = test_update_add_htlc().encode();
+		encoded.extend_from_slice(&blip36_tlv_record(41041, &[1; 8]));
+		encoded.extend_from_slice(&blip36_tlv_record(41042, &[1; 8]));
+		let res: Result<msgs::UpdateAddHTLC, _> =
+			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]);
+		assert_eq!(res, Err(msgs::DecodeError::UnknownRequiredFeature));
 	}
 }
