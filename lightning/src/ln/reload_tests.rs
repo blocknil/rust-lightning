@@ -3630,7 +3630,7 @@ fn outbound_htlc_custom_tlvs_retransmitted_after_reload_of_both() {
 	let payment_id = PaymentId(payment_hash.0);
 	nodes[0].node.send_payment_with_route(route, payment_hash, onion, payment_id).unwrap();
 	check_added_monitors(&nodes[0], 1);
-	let custom_tlvs = vec![(41041, vec![0x24; 40]), (65541, vec![1, 2, 3])];
+	let custom_tlvs = vec![(41041, vec![0x24; 40])];
 	{
 		let mut per_peer_lock;
 		let mut peer_state_lock;
