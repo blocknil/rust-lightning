@@ -22882,10 +22882,13 @@ mod tests {
 			features: nodes[0].node.init_features(), networks: None, remote_network_address: None,
 			option_will_fund: Default::default(),
 		}, true).unwrap();
+		// The refused peer sends liquidity ads rates: its state survives, but holds none, as a
+		// disconnected peer's state must.
 		nodes[1].node.peer_connected(nodes[0].node.get_our_node_id(), &msgs::Init {
 			features: nodes[0].node.init_features(), networks: None, remote_network_address: None,
-			option_will_fund: Default::default(),
+			option_will_fund: crate::ln::liquidity_ads::InitWillFundRates::both(liquidity_ads_rates(50)),
 		}, true).unwrap_err();
+		assert_eq!(stored_peer_rates(&nodes[1], &nodes[0].node.get_our_node_id()), None);
 
 		// but of course if the connection is outbound its allowed...
 		nodes[1].node.peer_connected(nodes[0].node.get_our_node_id(), &msgs::Init {
