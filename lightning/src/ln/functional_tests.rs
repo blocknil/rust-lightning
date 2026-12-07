@@ -10478,3 +10478,80 @@ fn test_dup_htlc_claim_onchain_and_offchain() {
 	// which calls claim_funds_internal a second time.
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY);
 }
+
+#[test]
+fn test_liquidity_ads_rates_through_init() {
+	// A node's liquidity ads rates reach its peer through `init`; the peer keeps them while
+	// connected and drops them on disconnect. A node with no rates sends none. When TLVs 5 and
+	// 1339 disagree, TLV 5 is used and one line is logged.
+	use crate::ln::liquidity_ads::{
+		FundingRate, InitWillFundRates, PaymentType, PaymentTypes, WillFundRates,
+	};
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let rates = |basis| WillFundRates {
+		funding_rates: vec![FundingRate {
+			min_funding_amount_sat: 50_000,
+			max_funding_amount_sat: 2_000_000,
+			funding_weight: 668,
+			funding_fee_basis: basis,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+		}],
+		payment_types: PaymentTypes::new(&[
+			PaymentType::FromFutureHtlc,
+			PaymentType::FromChannelBalanceForFutureHtlc,
+		]),
+	};
+	let disconnect = || {
+		nodes[0].node.peer_disconnected(node_id_1);
+		nodes[1].node.peer_disconnected(node_id_0);
+		nodes[0].onion_messenger.peer_disconnected(node_id_1);
+		nodes[1].onion_messenger.peer_disconnected(node_id_0);
+	};
+
+	// Connected without rates.
+	assert_eq!(nodes[0].node.provided_will_fund_rates(node_id_1), None);
+	assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), None);
+
+	// Rates are set before peers connect.
+	disconnect();
+	nodes[0].node.set_will_fund_rates(Some(rates(50)));
+	assert_eq!(nodes[0].node.will_fund_rates(), Some(rates(50)));
+	assert_eq!(nodes[0].node.provided_will_fund_rates(node_id_1), Some(rates(50)));
+	connect_nodes(&nodes[0], &nodes[1]);
+	assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), Some(rates(50)));
+	assert_eq!(nodes[0].node.peer_will_fund_rates(&node_id_1), None);
+
+	disconnect();
+	assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), None);
+
+	// The two TLVs disagree: TLV 5 is used, and the disagreement logged once.
+	let init = msgs::Init {
+		features: nodes[0].node.init_features(),
+		networks: None,
+		remote_network_address: None,
+		option_will_fund: InitWillFundRates { tlv_5: Some(rates(50)), tlv_1339: Some(rates(70)) },
+	};
+	nodes[1].node.peer_connected(node_id_0, &init, false).unwrap();
+	assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), Some(rates(50)));
+	nodes[1].logger.assert_log(
+		"lightning::ln::channelmanager",
+		format!(
+			"Peer {} sent different liquidity ads rates at init TLVs 5 and 1339; using TLV 5's",
+			node_id_0
+		),
+		1,
+	);
+	nodes[1].node.peer_disconnected(node_id_0);
+
+	// A peer that stops sending rates has none.
+	let init = msgs::Init { option_will_fund: Default::default(), ..init };
+	nodes[1].node.peer_connected(node_id_0, &init, false).unwrap();
+	assert_eq!(nodes[1].node.peer_will_fund_rates(&node_id_0), None);
+}

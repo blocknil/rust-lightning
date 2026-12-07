@@ -5102,17 +5102,26 @@ pub fn connect_nodes<'a, 'b: 'a, 'c: 'b>(node_a: &Node<'a, 'b, 'c>, node_b: &Nod
 	let node_id_a = node_a.node.get_our_node_id();
 	let node_id_b = node_b.node.get_our_node_id();
 
+	// As the peer handler builds them: each node's liquidity ads rates at both TLVs.
 	let init_a = msgs::Init {
 		features: node_a.init_features(node_id_b),
 		networks: None,
 		remote_network_address: None,
-		option_will_fund: Default::default(),
+		option_will_fund: node_a
+			.node
+			.will_fund_rates()
+			.map(crate::ln::liquidity_ads::InitWillFundRates::both)
+			.unwrap_or_default(),
 	};
 	let init_b = msgs::Init {
 		features: node_b.init_features(node_id_a),
 		networks: None,
 		remote_network_address: None,
-		option_will_fund: Default::default(),
+		option_will_fund: node_b
+			.node
+			.will_fund_rates()
+			.map(crate::ln::liquidity_ads::InitWillFundRates::both)
+			.unwrap_or_default(),
 	};
 
 	node_a.node.peer_connected(node_id_b, &init_b, true).unwrap();

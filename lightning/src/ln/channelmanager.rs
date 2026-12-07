@@ -69,6 +69,7 @@ use crate::ln::channel_state::ChannelDetails;
 use crate::ln::funding::{FundingContribution, FundingTemplate};
 use crate::ln::inbound_payment;
 use crate::ln::interactivetxs::InteractiveTxMessageSend;
+use crate::ln::liquidity_ads::WillFundRates;
 use crate::ln::msgs;
 use crate::ln::msgs::{
 	BaseMessageHandler, ChannelMessageHandler, CommitmentUpdate, DecodeError, LightningError,
@@ -1921,6 +1922,9 @@ pub(super) struct PeerState<SP: SignerProvider> {
 	pub(super) inbound_channel_request_by_id: HashMap<ChannelId, InboundChannelRequest>,
 	/// The latest `InitFeatures` we heard from the peer.
 	latest_features: InitFeatures,
+	/// The rates the peer sells inbound liquidity at (liquidity ads), from its latest `init`;
+	/// `None` while it is disconnected.
+	will_fund_rates: Option<WillFundRates>,
 	/// Messages to send to the peer - pushed to in the same lock that they are generated in (except
 	/// for broadcast messages, where ordering isn't as strict).
 	pub(super) pending_msg_events: Vec<MessageSendEvent>,
@@ -3036,6 +3040,10 @@ pub struct ChannelManager<
 
 	our_network_pubkey: PublicKey,
 
+	/// The rates we sell inbound liquidity at (liquidity ads), sent in `init`. Set once, before
+	/// any peer connects; see [`Self::set_will_fund_rates`].
+	will_fund_rates: RwLock<Option<WillFundRates>>,
+
 	inbound_payment_key: inbound_payment::ExpandedKey,
 
 	/// LDK puts the [fake scids] that it generates into namespaces, to identify the type of an
@@ -4039,6 +4047,7 @@ impl<
 
 		ChannelManager {
 			config: RwLock::new(config),
+			will_fund_rates: RwLock::new(None),
 			chain_hash,
 			fee_estimator: LowerBoundedFeeEstimator::new(fee_est),
 			chain_monitor,
@@ -10939,6 +10948,36 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		}
 	}
 
+	/// Sets the rates we sell inbound liquidity at (liquidity ads), sent to every peer in `init`.
+	/// `None` sends none.
+	///
+	/// Call it once, before any peer connects. A buyer uses the rates it received in our `init`,
+	/// and we refuse a rate we don't offer, so rates changed while peers are connected would
+	/// make their purchases fail until they reconnected. A change takes effect at the next start.
+	pub fn set_will_fund_rates(&self, rates: Option<WillFundRates>) {
+		debug_assert!(
+			!self.per_peer_state.read().unwrap().values().any(|p| p.lock().unwrap().is_connected),
+			"liquidity ads rates are set before any peer connects"
+		);
+		*self.will_fund_rates.write().unwrap() = rates;
+	}
+
+	/// The rates we sell inbound liquidity at, as set by [`Self::set_will_fund_rates`].
+	pub fn will_fund_rates(&self) -> Option<WillFundRates> {
+		self.will_fund_rates.read().unwrap().clone()
+	}
+
+	/// The rates a connected peer sells inbound liquidity at, from its latest `init`: TLV 5's if
+	/// it sent them, else TLV 1339's. `None` if it sent none or isn't connected.
+	pub fn peer_will_fund_rates(&self, counterparty_node_id: &PublicKey) -> Option<WillFundRates> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state = per_peer_state.get(counterparty_node_id)?.lock().unwrap();
+		if !peer_state.is_connected {
+			return None;
+		}
+		peer_state.will_fund_rates.clone()
+	}
+
 	/// Gets the node_id held by this ChannelManager
 	pub fn get_our_node_id(&self) -> PublicKey {
 		self.our_network_pubkey
@@ -16714,6 +16753,7 @@ impl<
 					});
 					debug_assert!(peer_state.is_connected, "A disconnected peer cannot disconnect");
 					peer_state.is_connected = false;
+					peer_state.will_fund_rates = None;
 					peer_state.ok_to_remove(true)
 				} else {
 					debug_assert!(false, "Unconnected peer disconnected");
@@ -16747,6 +16787,13 @@ impl<
 		&self, counterparty_node_id: PublicKey, init_msg: &msgs::Init, inbound: bool,
 	) -> Result<(), ()> {
 		let logger = WithContext::from(&self.logger, Some(counterparty_node_id), None, None);
+		if init_msg.option_will_fund.disagree() {
+			log_info!(
+				logger,
+				"Peer {} sent different liquidity ads rates at init TLVs 5 and 1339; using TLV 5's",
+				log_pubkey!(counterparty_node_id)
+			);
+		}
 		if !init_msg.features.supports_static_remote_key() {
 			log_debug!(
 				logger,
@@ -16780,6 +16827,7 @@ impl<
 							channel_by_id: new_hash_map(),
 							inbound_channel_request_by_id: new_hash_map(),
 							latest_features: init_msg.features.clone(),
+							will_fund_rates: init_msg.option_will_fund.rates().cloned(),
 							pending_msg_events: Vec::new(),
 							in_flight_monitor_updates: BTreeMap::new(),
 							monitor_update_blocked_actions: BTreeMap::new(),
@@ -16792,6 +16840,7 @@ impl<
 					hash_map::Entry::Occupied(e) => {
 						let mut peer_state = e.get().lock().unwrap();
 						peer_state.latest_features = init_msg.features.clone();
+						peer_state.will_fund_rates = init_msg.option_will_fund.rates().cloned();
 
 						let best_block_height = self.best_block.read().unwrap().height;
 						if inbound_peer_limited
@@ -18061,6 +18110,10 @@ impl<
 
 	fn get_chain_hashes(&self) -> Option<Vec<ChainHash>> {
 		Some(vec![self.chain_hash])
+	}
+
+	fn provided_will_fund_rates(&self, _their_node_id: PublicKey) -> Option<WillFundRates> {
+		self.will_fund_rates()
 	}
 
 	fn handle_tx_add_input(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAddInput) {
@@ -20215,6 +20268,7 @@ impl<
 			channel_by_id: new_hash_map(),
 			inbound_channel_request_by_id: new_hash_map(),
 			latest_features: InitFeatures::empty(),
+			will_fund_rates: None,
 			pending_msg_events: Vec::new(),
 			in_flight_monitor_updates: BTreeMap::new(),
 			monitor_update_blocked_actions: BTreeMap::new(),
@@ -21522,6 +21576,7 @@ impl<
 
 			logger: args.logger,
 			config: RwLock::new(args.config),
+			will_fund_rates: RwLock::new(None),
 		};
 
 		let mut processed_claims: HashSet<Vec<MPPClaimHTLCSource>> = new_hash_set();

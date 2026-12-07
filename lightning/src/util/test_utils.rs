@@ -1350,6 +1350,10 @@ pub struct TestChannelMessageHandler {
 	expected_recv_msgs: Mutex<Option<Vec<wire::Message<()>>>>,
 	pub conn_tracker: ConnectionTracker,
 	chain_hash: ChainHash,
+	/// The liquidity ads rates this handler provides for our `init`.
+	pub will_fund_rates: Mutex<Option<crate::ln::liquidity_ads::WillFundRates>>,
+	/// The liquidity ads rates in the latest `init` received.
+	pub received_will_fund_rates: Mutex<Option<crate::ln::liquidity_ads::InitWillFundRates>>,
 }
 
 impl TestChannelMessageHandler {
@@ -1365,6 +1369,8 @@ impl TestChannelMessageHandler {
 			expected_recv_msgs: Mutex::new(None),
 			conn_tracker: ConnectionTracker::new(),
 			chain_hash,
+			will_fund_rates: Mutex::new(None),
+			received_will_fund_rates: Mutex::new(None),
 		}
 	}
 
@@ -1493,6 +1499,12 @@ impl msgs::ChannelMessageHandler for TestChannelMessageHandler {
 		Some(vec![self.chain_hash])
 	}
 
+	fn provided_will_fund_rates(
+		&self, _their_node_id: PublicKey,
+	) -> Option<crate::ln::liquidity_ads::WillFundRates> {
+		self.will_fund_rates.lock().unwrap().clone()
+	}
+
 	fn handle_open_channel_v2(&self, _their_node_id: PublicKey, msg: &msgs::OpenChannelV2) {
 		self.received_msg(wire::Message::OpenChannelV2(msg.clone()));
 	}
@@ -1555,10 +1567,11 @@ impl msgs::BaseMessageHandler for TestChannelMessageHandler {
 		self.conn_tracker.peer_disconnected(their_node_id)
 	}
 	fn peer_connected(
-		&self, their_node_id: PublicKey, _msg: &msgs::Init, _inbound: bool,
+		&self, their_node_id: PublicKey, msg: &msgs::Init, _inbound: bool,
 	) -> Result<(), ()> {
 		// Don't bother with `received_msg` for Init as its auto-generated and we don't want to
 		// bother re-generating the expected Init message in all tests.
+		*self.received_will_fund_rates.lock().unwrap() = Some(msg.option_will_fund.clone());
 		self.conn_tracker.peer_connected(their_node_id)
 	}
 	fn provided_node_features(&self) -> NodeFeatures {

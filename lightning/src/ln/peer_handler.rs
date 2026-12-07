@@ -19,6 +19,7 @@ use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
 
 use crate::blinded_path::message::{AsyncPaymentsContext, DNSResolverContext, OffersContext};
+use crate::ln::liquidity_ads::InitWillFundRates;
 use crate::ln::msgs;
 use crate::ln::msgs::{
 	BaseMessageHandler, ChannelMessageHandler, Init, LightningError, MessageSendEvent,
@@ -2053,7 +2054,12 @@ impl<
 								remote_network_address: filter_addresses(
 									peer.their_socket_address.clone(),
 								),
-								option_will_fund: Default::default(),
+								option_will_fund: self
+									.message_handler
+									.chan_handler
+									.provided_will_fund_rates(their_node_id)
+									.map(InitWillFundRates::both)
+									.unwrap_or_default(),
 							};
 							let msg = Message::Init(resp);
 							self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
@@ -2075,7 +2081,12 @@ impl<
 								remote_network_address: filter_addresses(
 									peer.their_socket_address.clone(),
 								),
-								option_will_fund: Default::default(),
+								option_will_fund: self
+									.message_handler
+									.chan_handler
+									.provided_will_fund_rates(their_node_id)
+									.map(InitWillFundRates::both)
+									.unwrap_or_default(),
 							};
 							let msg = Message::Init(resp);
 							self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
@@ -4427,6 +4438,38 @@ mod tests {
 
 		thrd_a.join().unwrap();
 		thrd_b.join().unwrap();
+	}
+
+	#[test]
+	fn test_will_fund_rates_in_init() {
+		// Liquidity ads: the channel handler's rates go out in our `init`, at TLV 5 and 1339; a
+		// handler with none sends neither.
+		use crate::ln::liquidity_ads::{
+			FundingRate, InitWillFundRates, PaymentType, PaymentTypes, WillFundRates,
+		};
+		let cfgs = create_peermgr_cfgs(2);
+		let rates = WillFundRates {
+			funding_rates: vec![FundingRate {
+				min_funding_amount_sat: 50_000,
+				max_funding_amount_sat: 2_000_000,
+				funding_weight: 668,
+				funding_fee_basis: 50,
+				funding_fee_base_sat: 0,
+				channel_creation_fee_sat: 0,
+			}],
+			payment_types: PaymentTypes::new(&[
+				PaymentType::FromFutureHtlc,
+				PaymentType::FromChannelBalanceForFutureHtlc,
+			]),
+		};
+		*cfgs[0].chan_handler.will_fund_rates.lock().unwrap() = Some(rates.clone());
+		let peers = create_network(2, &cfgs);
+		establish_connection(&peers[0], &peers[1]);
+
+		let received_by_1 = cfgs[1].chan_handler.received_will_fund_rates.lock().unwrap().clone();
+		assert_eq!(received_by_1, Some(InitWillFundRates::both(rates)));
+		let received_by_0 = cfgs[0].chan_handler.received_will_fund_rates.lock().unwrap().clone();
+		assert_eq!(received_by_0, Some(InitWillFundRates::default()));
 	}
 
 	#[test]
