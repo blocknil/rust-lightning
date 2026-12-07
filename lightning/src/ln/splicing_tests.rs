@@ -19073,6 +19073,155 @@ fn blip36_wallet_splice_out_held_to_providers_inbound_depth() {
 	lock_splice_after_blocks(provider, wallet, 1);
 }
 
+/// A node that needs no confirmations for its own coins and six for a counterparty's (outbound
+/// depth 0, inbound 6) starts a splice-in with `locktime`, to which its counterparty adds nothing.
+/// Returns the splice transaction and whether the node sent `splice_locked` when the signatures
+/// were exchanged.
+#[cfg(test)]
+fn blip36_own_splice_in_with_locktime<'a, 'b, 'c>(
+	nodes: &Vec<Node<'a, 'b, 'c>>, channel_id: ChannelId, locktime: u32,
+) -> (Transaction, bool) {
+	let (initiator, acceptor) = (&nodes[0], &nodes[1]);
+	let acceptor_id = acceptor.node.get_our_node_id();
+	let funding_template = initiator.node.splice_channel(&channel_id, &acceptor_id).unwrap();
+	let feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64);
+	let wallet = WalletSync::new(Arc::clone(&initiator.wallet_source), initiator.logger);
+	let contribution = funding_template
+		.splice_in_sync(Amount::from_sat(20_000), feerate, FeeRate::MAX, &wallet)
+		.unwrap();
+	initiator
+		.node
+		.funding_contributed(&channel_id, &acceptor_id, contribution.clone(), Some(locktime))
+		.unwrap();
+	negotiate_splice_tx(initiator, acceptor, channel_id, contribution);
+
+	// Take the initiator's messages apart by hand: whether `splice_locked` is among them is what
+	// the callers check.
+	let initiator_id = initiator.node.get_our_node_id();
+	let event = get_event!(initiator, Event::FundingTransactionReadyForSigning);
+	if let Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } = event {
+		let partially_signed_tx = initiator.wallet_source.sign_tx(unsigned_transaction).unwrap();
+		initiator
+			.node
+			.funding_transaction_signed(&channel_id, &acceptor_id, partially_signed_tx)
+			.unwrap();
+	} else {
+		panic!();
+	}
+	let msg_events = initiator.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = &msg_events[0] {
+		acceptor.node.handle_commitment_signed(initiator_id, &updates.commitment_signed[0]);
+	} else {
+		panic!();
+	}
+	expect_splice_commitments_signed_event(acceptor, &initiator_id);
+	let msg_events = acceptor.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = &msg_events[0] {
+		initiator.node.handle_commitment_signed(acceptor_id, &updates.commitment_signed[0]);
+		expect_splice_commitments_signed_event(initiator, &acceptor_id);
+	} else {
+		panic!();
+	}
+	if let MessageSendEvent::SendTxSignatures { ref msg, .. } = &msg_events[1] {
+		initiator.node.handle_tx_signatures(acceptor_id, msg);
+	} else {
+		panic!();
+	}
+	let msg_events = initiator.node.get_and_clear_pending_msg_events();
+	if let MessageSendEvent::SendTxSignatures { ref msg, .. } = &msg_events[0] {
+		acceptor.node.handle_tx_signatures(initiator_id, msg);
+	} else {
+		panic!();
+	}
+	let sent_splice_locked = match &msg_events[1..] {
+		[] => false,
+		[MessageSendEvent::SendSpliceLocked { .. }] => true,
+		other => panic!("{other:?}"),
+	};
+	check_added_monitors(initiator, 1);
+	check_added_monitors(acceptor, 1);
+	expect_splice_pending_event(initiator, &acceptor_id);
+	assert!(acceptor.node.get_and_clear_pending_events().is_empty());
+
+	let splice_tx = {
+		let mut txn = initiator.tx_broadcaster.txn_broadcast();
+		assert_eq!(txn.len(), 1);
+		acceptor.tx_broadcaster.clear();
+		txn.remove(0)
+	};
+	assert_eq!(splice_tx.lock_time.to_consensus_u32(), locktime);
+	(splice_tx, sent_splice_locked)
+}
+
+#[cfg(test)]
+fn blip36_own_splice_nodes_config() -> UserConfig {
+	let mut config = test_default_channel_config();
+	config.channel_config.inbound_splice_min_depth = 6;
+	config.channel_config.outbound_splice_min_depth = 0;
+	config
+}
+
+#[test]
+fn blip36_own_splice_with_final_locktime_locks_at_once() {
+	// Beside C1: the depth is taken from the negotiated transaction's own locktime and our own
+	// best block. A splice only we add to, whose transaction can be mined in the next block
+	// (locktime at our best block), needs no confirmations at outbound depth 0.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = blip36_own_splice_nodes_config();
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config), None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_open_channel(&nodes);
+
+	let height = nodes[0].best_block_info().1;
+	let (_, sent_splice_locked) = blip36_own_splice_in_with_locktime(&nodes, channel_id, height);
+	assert!(sent_splice_locked);
+}
+
+#[test]
+fn blip36_own_splice_with_locktime_past_our_best_block_held_to_inbound_depth() {
+	// Beside C1: the same splice with a locktime one block past our best block is held to the
+	// inbound depth (six), though only we add to it: as far as we know its transaction can't be
+	// mined in the next block. This is the rule that keeps a counterparty, which chooses the
+	// locktime of a splice it starts, from having a transaction that can't be mined yet locked
+	// with no confirmations.
+	//
+	// The chain is one block ahead of what the node has been told (the test broadcaster refuses
+	// a transaction that really can't be mined), so the depth is shown to come from the node's
+	// own best block and the negotiated transaction's locktime.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = blip36_own_splice_nodes_config();
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config), None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_open_channel(&nodes);
+
+	let height = nodes[0].best_block_info().1;
+	let unseen_block = create_dummy_block(nodes[0].best_block_hash(), height + 1, Vec::new());
+	nodes[0].blocks.lock().unwrap().push((unseen_block.clone(), height + 1));
+	connect_block(&nodes[1], &unseen_block);
+	assert_eq!(nodes[0].node.current_best_block().height, height);
+
+	let (splice_tx, sent_splice_locked) =
+		blip36_own_splice_in_with_locktime(&nodes, channel_id, height + 1);
+	assert!(!sent_splice_locked);
+
+	// Nor when the node learns of the block, nor at five confirmations.
+	connect_block(&nodes[0], &unseen_block);
+	assert_eq!(nodes[0].node.current_best_block().height, height + 1);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	connect_blocks(&nodes[0], 4);
+	connect_blocks(&nodes[1], 4);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// At six it locks.
+	lock_splice_after_blocks(&nodes[0], &nodes[1], 1);
+}
+
 #[test]
 fn blip36_queuing_contribution_sends_stfu() {
 	// T2. With no splice under way, a contribution the provider queues makes the provider propose

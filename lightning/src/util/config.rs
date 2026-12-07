@@ -661,7 +661,9 @@ pub struct ChannelConfig {
 	/// The minimum number of confirmations we will wait for before sending `splice_locked` for a
 	/// splice which we contribute inputs or outputs to. It alone applies to a splice our
 	/// counterparty starts and only we add inputs or outputs to, so setting it to zero locks such
-	/// a splice in before it confirms although the counterparty chose its feerate.
+	/// a splice in before it confirms although the counterparty chose its feerate. A splice whose
+	/// transaction can't be mined in the next block, because its locktime is not final yet, is
+	/// held to [`Self::inbound_splice_min_depth`] as well, whoever started it.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
 	/// funding transaction confirms, so RBFing splices will not be possible.
