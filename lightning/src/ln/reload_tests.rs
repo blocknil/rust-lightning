@@ -3606,3 +3606,149 @@ fn test_claim_replay_with_stale_partially_claimable_mpp() {
 	nodes[3].node.process_pending_htlc_forwards();
 	assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
 }
+
+#[test]
+fn outbound_htlc_custom_tlvs_retransmitted_after_reload_of_both() {
+	// Blocknil patch (blip36-c8): an outbound HTLC's `update_add_htlc` records beyond the known
+	// ones are stored with it. Its first `update_add_htlc` is lost, both nodes reload, and the
+	// retransmission after the reconnect still carries them.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_a, persister_b);
+	let (chain_monitor_a, chain_monitor_b);
+	let (node_a_reload, node_b_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+	let amt_msat = 100_000;
+	let (route, payment_hash, payment_preimage, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], amt_msat);
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
+	let payment_id = PaymentId(payment_hash.0);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, payment_id).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let custom_tlvs = vec![(41041, vec![0x24; 40]), (65541, vec![1, 2, 3])];
+	{
+		let mut per_peer_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, chan_id);
+		chan.as_funded_mut().unwrap().set_outbound_htlc_custom_tlvs(&payment_hash, custom_tlvs.clone());
+	}
+	// The first `update_add_htlc` and `commitment_signed` never reach node B.
+	let lost = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	assert_eq!(lost.update_add_htlcs.len(), 1);
+	assert!(lost.update_add_htlcs[0].custom_tlvs.is_empty());
+
+	nodes[0].node.peer_disconnected(node_b_id);
+	nodes[1].node.peer_disconnected(node_a_id);
+	let monitor_a = get_monitor!(nodes[0], chan_id).encode();
+	reload_node!(nodes[0], nodes[0].node.encode(), &[&monitor_a], persister_a, chain_monitor_a, node_a_reload);
+	let monitor_b = get_monitor!(nodes[1], chan_id).encode();
+	reload_node!(nodes[1], nodes[1].node.encode(), &[&monitor_b], persister_b, chain_monitor_b, node_b_reload);
+
+	let init_b = msgs::Init {
+		features: nodes[1].node.init_features(),
+		networks: None,
+		remote_network_address: None,
+	};
+	nodes[0].node.peer_connected(node_b_id, &init_b, true).unwrap();
+	let reestablish_a = get_chan_reestablish_msgs!(nodes[0], nodes[1]);
+	let init_a = msgs::Init {
+		features: nodes[0].node.init_features(),
+		networks: None,
+		remote_network_address: None,
+	};
+	nodes[1].node.peer_connected(node_a_id, &init_a, false).unwrap();
+	let reestablish_b = get_chan_reestablish_msgs!(nodes[1], nodes[0]);
+	nodes[1].node.handle_channel_reestablish(node_a_id, &reestablish_a[0]);
+	handle_chan_reestablish_msgs!(nodes[1], nodes[0]);
+	nodes[0].node.handle_channel_reestablish(node_b_id, &reestablish_b[0]);
+	let commitment_update = handle_chan_reestablish_msgs!(nodes[0], nodes[1]).2;
+	let commitment_update = commitment_update.unwrap();
+	assert_eq!(commitment_update.update_add_htlcs.len(), 1);
+	let update_add = &commitment_update.update_add_htlcs[0];
+	assert_eq!(update_add.payment_hash, payment_hash);
+	assert_eq!(update_add.custom_tlvs, custom_tlvs);
+
+	// The payment then completes as usual.
+	nodes[1].node.handle_update_add_htlc(node_a_id, update_add);
+	let commitment = &commitment_update.commitment_signed;
+	do_commitment_signed_dance(&nodes[1], &nodes[0], commitment, false, false);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	expect_payment_claimable!(nodes[1], payment_hash, payment_secret, amt_msat);
+	claim_payment(&nodes[0], &[&nodes[1]], payment_preimage);
+}
+
+#[test]
+fn holding_cell_htlc_custom_tlvs_sent_when_freed() {
+	// Blocknil patch (blip36-c8): an HTLC added while we await the peer's `revoke_and_ack` waits
+	// in the holding cell with its `update_add_htlc` records beyond the known ones, and the
+	// `update_add_htlc` sent when the cell is freed carries them.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+	let amt_msat = 100_000;
+	let (route_1, payment_hash_1, payment_preimage_1, payment_secret_1) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], amt_msat);
+	let onion = RecipientOnionFields::secret_only(payment_secret_1, amt_msat);
+	let payment_id = PaymentId(payment_hash_1.0);
+	nodes[0].node.send_payment_with_route(route_1, payment_hash_1, onion, payment_id).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let updates_1 = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	nodes[1].node.handle_update_add_htlc(node_a_id, &updates_1.update_add_htlcs[0]);
+	nodes[1].node.handle_commitment_signed_batch_test(node_a_id, &updates_1.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	let (raa_b, cs_b) = get_revoke_commit_msgs(&nodes[1], &node_a_id);
+
+	// Node A awaits B's `revoke_and_ack`, so the second payment goes to the holding cell.
+	let (route_2, payment_hash_2, payment_preimage_2, payment_secret_2) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], amt_msat);
+	let onion = RecipientOnionFields::secret_only(payment_secret_2, amt_msat);
+	let payment_id = PaymentId(payment_hash_2.0);
+	nodes[0].node.send_payment_with_route(route_2, payment_hash_2, onion, payment_id).unwrap();
+	check_added_monitors(&nodes[0], 0);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	let custom_tlvs = vec![(41041, vec![0x42; 40])];
+	{
+		let mut per_peer_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, chan_id);
+		chan.as_funded_mut().unwrap().set_outbound_htlc_custom_tlvs(&payment_hash_2, custom_tlvs.clone());
+	}
+
+	// B's `revoke_and_ack` frees the cell.
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &raa_b);
+	check_added_monitors(&nodes[0], 1);
+	let updates_2 = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	assert_eq!(updates_2.update_add_htlcs.len(), 1);
+	assert_eq!(updates_2.update_add_htlcs[0].payment_hash, payment_hash_2);
+	assert_eq!(updates_2.update_add_htlcs[0].custom_tlvs, custom_tlvs);
+
+	// Both payments then complete as usual.
+	nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &cs_b);
+	check_added_monitors(&nodes[0], 1);
+	let raa_a = get_event_msg!(nodes[0], MessageSendEvent::SendRevokeAndACK, node_b_id);
+	nodes[1].node.handle_revoke_and_ack(node_a_id, &raa_a);
+	check_added_monitors(&nodes[1], 1);
+	nodes[1].node.handle_update_add_htlc(node_a_id, &updates_2.update_add_htlcs[0]);
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &updates_2.commitment_signed, false, false);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2);
+	for (event, hash) in events.iter().zip([payment_hash_1, payment_hash_2]) {
+		match event {
+			Event::PaymentClaimable { payment_hash, .. } => assert_eq!(*payment_hash, hash),
+			_ => panic!("Unexpected event {:?}", event),
+		}
+	}
+	claim_payment(&nodes[0], &[&nodes[1]], payment_preimage_1);
+	claim_payment(&nodes[0], &[&nodes[1]], payment_preimage_2);
+}
