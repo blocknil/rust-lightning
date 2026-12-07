@@ -4020,11 +4020,13 @@ fn duplicate_forward_is_credited_once_after_reconnect() {
 			features: client_node.inner.node.init_features(),
 			networks: None,
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		};
 		let service_init = Init {
 			features: service_node.inner.node.init_features(),
 			networks: None,
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		};
 		service_node.inner.node.peer_connected(client_node_id, &client_init, true).unwrap();
 		client_node.inner.node.peer_connected(service_node_id, &service_init, false).unwrap();

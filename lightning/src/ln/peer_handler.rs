@@ -2004,6 +2004,7 @@ impl<
 								remote_network_address: filter_addresses(
 									peer.their_socket_address.clone(),
 								),
+								option_will_fund: Default::default(),
 							};
 							let msg = Message::Init(resp);
 							self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;
@@ -2025,6 +2026,7 @@ impl<
 								remote_network_address: filter_addresses(
 									peer.their_socket_address.clone(),
 								),
+								option_will_fund: Default::default(),
 							};
 							let msg = Message::Init(resp);
 							self.enqueue_message(peer, msg).map_err(|()| PeerHandleError {})?;

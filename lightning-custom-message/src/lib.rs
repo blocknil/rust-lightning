@@ -583,8 +583,12 @@ mod tests {
 			0x5B, 0x16, 0xF8, 0x17, 0x98,
 		];
 		let pk = PublicKey::from_slice(&pk_bytes).unwrap();
-		let init =
-			Init { features: InitFeatures::empty(), networks: None, remote_network_address: None };
+		let init = Init {
+			features: InitFeatures::empty(),
+			networks: None,
+			remote_network_address: None,
+			option_will_fund: Default::default(),
+		};
 
 		let result = composite.peer_connected(pk, &init, true);
 		assert!(result.is_err(), "Composite must propagate the inner Err");

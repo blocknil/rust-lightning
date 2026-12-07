@@ -190,6 +190,17 @@ impl Readable for WillFundRates {
 	}
 }
 
+/// A seller's rates as an `init` message carries them. Liquidity ads puts them at TLV 5
+/// (`option_will_fund`); eclair sends them at 1339. Each is kept as read, so a round trip is
+/// exact and a disagreement between the two can be seen.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InitWillFundRates {
+	/// The rates at TLV 5.
+	pub tlv_5: Option<WillFundRates>,
+	/// The rates at TLV 1339.
+	pub tlv_1339: Option<WillFundRates>,
+}
+
 /// What a request says about how the fee is paid: one TLV record whose type is the payment type
 /// (liquidity ads' `payment_type`, "encoded using the TLV format").
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
