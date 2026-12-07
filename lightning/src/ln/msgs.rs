@@ -468,6 +468,8 @@ pub struct SpliceInit {
 	pub require_confirmed_inputs: Option<()>,
 	/// A request to buy inbound liquidity from the acceptor in this splice (liquidity ads'
 	/// `request_funding`, as bLIP-36 uses it on `splice_init`).
+	///
+	/// Read and written only: LDK doesn't set it yet and ignores it when received.
 	pub request_funding: Option<crate::ln::liquidity_ads::RequestFunds>,
 }
 
@@ -487,6 +489,8 @@ pub struct SpliceAck {
 	pub require_confirmed_inputs: Option<()>,
 	/// The acceptor's answer to a request to buy inbound liquidity: the rate and its signature
 	/// over the purchase (liquidity ads' `will_fund`, as bLIP-36 uses it on `splice_ack`).
+	///
+	/// Read and written only: LDK doesn't set it yet and ignores it when received.
 	pub provide_funding: Option<crate::ln::liquidity_ads::WillFund>,
 }
 
@@ -7398,13 +7402,17 @@ mod tests {
 			assert_eq!(splice_ack.encode(), expected);
 			blip36_assert_round_trip(&expected, &splice_ack);
 		}
+
+		// Type 5 is not `will_fund` on `splice_ack` and is still dropped, opaque or well formed.
+		blip36_assert_tlvs_dropped(&plain, &[blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE)]);
+		blip36_assert_tlvs_dropped(&plain, &[blip36_tlv_record(5, &will_fund.encode())]);
 	}
 
 	#[test]
 	fn blip36_splice_messages_refuse_malformed_liquidity_ads() {
 		// A known type that doesn't parse fails the message (BOLT 1): a value that isn't the
 		// record, and the record followed by bytes its length still covers.
-		use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds, WillFund};
 		let secp_ctx = Secp256k1::new();
 		let (_, pubkey_1) = get_keys_from!(
 			"0101010101010101010101010101010101010101010101010101010101010101",
@@ -7433,26 +7441,40 @@ mod tests {
 		}
 		.encode();
 		request.push(0);
-		for value in [&BLIP36_OPAQUE_VALUE[..], &request[..]] {
+		let mut will_fund = WillFund {
+			funding_rate: blip36_eclair_splice_rate(),
+			funding_script: ScriptBuf::from(vec![0x00, 0x14, 0xaa, 0xbb]),
+			signature: bitcoin::secp256k1::ecdsa::Signature::from_compact(&[0x01; 64]).unwrap(),
+		}
+		.encode();
+		will_fund.push(0);
+
+		let read_init = |value: &[u8]| -> Result<msgs::SpliceInit, msgs::DecodeError> {
 			let mut bytes = splice_init.encode();
 			bytes.extend_from_slice(&blip36_tlv_record(1339, value));
-			let read: Result<msgs::SpliceInit, _> =
-				LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..]);
-			assert!(read.is_err());
+			LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..])
+		};
+		let read_ack = |value: &[u8]| -> Result<msgs::SpliceAck, msgs::DecodeError> {
 			let mut bytes = splice_ack.encode();
 			bytes.extend_from_slice(&blip36_tlv_record(1339, value));
-			let read: Result<msgs::SpliceAck, _> =
-				LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..]);
-			assert!(read.is_err());
-		}
+			LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..])
+		};
+		// Too short to be the record.
+		assert_eq!(read_init(&BLIP36_OPAQUE_VALUE), Err(msgs::DecodeError::ShortRead));
+		assert_eq!(read_ack(&BLIP36_OPAQUE_VALUE), Err(msgs::DecodeError::ShortRead));
+		// The record, then a byte its length still covers.
+		assert_eq!(read_init(&request), Err(msgs::DecodeError::InvalidValue));
+		assert_eq!(read_ack(&will_fund), Err(msgs::DecodeError::InvalidValue));
 	}
 
 	#[test]
 	fn blip36_splice_messages_match_eclair() {
 		// eclair's d.1 and d.2 (`LightningMessageCodecsSpec.scala:431` and `:437`), whole
-		// messages with their types, read and written back byte for byte.
+		// messages with their types, read through the wire dispatch and written back byte for
+		// byte.
 		use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds, WillFund};
-		use crate::ln::wire::Encode;
+		use crate::ln::peer_handler::IgnoringMessageHandler;
+		use crate::ln::wire::{self, Encode};
 		let channel_id = ChannelId::from_bytes([0xaa; 32]);
 		let funding_pubkey = PublicKey::from_slice(
 			&<Vec<u8>>::from_hex(
@@ -7484,6 +7506,10 @@ mod tests {
 		assert_eq!(msgs::SpliceInit::TYPE, 0x0050);
 		blip36_assert_round_trip(&d_1[2..], &splice_init);
 		assert_eq!(message(msgs::SpliceInit::TYPE, splice_init.encode()), d_1);
+		match wire::read(&mut &d_1[..], &IgnoringMessageHandler {}).unwrap() {
+			wire::Message::SpliceInit(read) => assert_eq!(read, splice_init),
+			_ => panic!("d.1 is not read as splice_init"),
+		}
 
 		let d_2 = <Vec<u8>>::from_hex("0051aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000061a80279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798fd053b5a000186a0000186a00190009600000000000000000004deadbeef00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap();
 		let splice_ack = msgs::SpliceAck {
@@ -7500,6 +7526,10 @@ mod tests {
 		assert_eq!(msgs::SpliceAck::TYPE, 0x0051);
 		blip36_assert_round_trip(&d_2[2..], &splice_ack);
 		assert_eq!(message(msgs::SpliceAck::TYPE, splice_ack.encode()), d_2);
+		match wire::read(&mut &d_2[..], &IgnoringMessageHandler {}).unwrap() {
+			wire::Message::SpliceAck(read) => assert_eq!(read, splice_ack),
+			_ => panic!("d.2 is not read as splice_ack"),
+		}
 	}
 
 	fn blip36_init_rates() -> crate::ln::liquidity_ads::WillFundRates {
