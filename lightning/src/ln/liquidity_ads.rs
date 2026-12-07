@@ -1,0 +1,615 @@
+// This file is Copyright its original authors, visible in version control
+// history.
+//
+// This file is licensed under the Apache License, Version 2.0 <LICENSE-APACHE
+// or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// You may not use this file except in accordance with one or both of these
+// licenses.
+
+//! Liquidity ads: a node's rates for adding funds to a channel, a peer's request to buy at one of
+//! them, and the seller's signed answer.
+//!
+//! Blocknil patch (liquidity ads, for bLIP-36). The spec is lightning/bolts#1153 ("Extensible
+//! Liquidity Ads", open), read at `t-bast/bolts` `910c07091ce30feddcf84f9cc7cd217bc05499ca`,
+//! `07-routing-gossip.md` "Liquidity Ads"; the payment types 128 and 130 are bLIP-36's
+//! (lightning/blips#36, `9dd08ea0dc7a9dab33b87e01c93f6007cb5e592c`, "Liquidity Ads HTLC payment
+//! types"). The design is infra `docs/notes/blip36-stage-e-design.md`. Nothing in LDK acts on
+//! these types yet: a seller's answer and a buyer's request come with bLIP-36's stage F.
+
+use bitcoin::secp256k1::ecdsa::Signature;
+use bitcoin::ScriptBuf;
+
+use crate::io::{self, Read};
+use crate::ln::msgs::DecodeError;
+use crate::prelude::*;
+use crate::types::payment::PaymentHash;
+use crate::util::ser::{BigSize, FixedLengthReader, Readable, Writeable, Writer};
+
+/// A seller's price for adding funds to a channel: the amounts it will add at this price, and the
+/// fee it charges for them (liquidity ads' `funding_rate`).
+///
+/// Encoded as 20 bytes, big-endian, in the order of the fields. Two rates are the same rate only
+/// if every field is equal: a seller rejects a request whose rate isn't one it offers, and a buyer
+/// rejects an answer whose rate isn't the one it asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FundingRate {
+	/// The smallest amount the seller will add at this rate.
+	pub min_funding_amount_sat: u32,
+	/// The largest amount the seller will add at this rate.
+	pub max_funding_amount_sat: u32,
+	/// The weight of the seller's own inputs and outputs it charges for, at the funding feerate.
+	pub funding_weight: u16,
+	/// The proportional fee, in basis points (1/10_000) of the funds paid for.
+	pub funding_fee_basis: u16,
+	/// The fixed fee.
+	pub funding_fee_base_sat: u32,
+	/// The extra fixed fee when the funds open a new channel.
+	pub channel_creation_fee_sat: u32,
+}
+
+impl Writeable for FundingRate {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.min_funding_amount_sat.write(w)?;
+		self.max_funding_amount_sat.write(w)?;
+		self.funding_weight.write(w)?;
+		self.funding_fee_basis.write(w)?;
+		self.funding_fee_base_sat.write(w)?;
+		self.channel_creation_fee_sat.write(w)
+	}
+}
+
+impl Readable for FundingRate {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		Ok(Self {
+			min_funding_amount_sat: Readable::read(r)?,
+			max_funding_amount_sat: Readable::read(r)?,
+			funding_weight: Readable::read(r)?,
+			funding_fee_basis: Readable::read(r)?,
+			funding_fee_base_sat: Readable::read(r)?,
+			channel_creation_fee_sat: Readable::read(r)?,
+		})
+	}
+}
+
+/// How the buyer pays the fee: the payment types we know.
+///
+/// Type 129 (`from_future_htlc_with_preimage`) is not one of them: we never offer it (the buyer
+/// would reveal a preimage before holding the money), so a request that uses it reads as
+/// [`PaymentDetails::Unknown`] and is rejected like any type not offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaymentType {
+	/// Type 0, `from_channel_balance`: the fee moves from the buyer's balance during the funding.
+	FromChannelBalance,
+	/// Type 128, `from_future_htlc` (bLIP-36): the fee is taken from the payments relayed once the
+	/// funds are added.
+	FromFutureHtlc,
+	/// Type 130, `from_channel_balance_for_future_htlc` (bLIP-36): as type 0, for payments that are
+	/// relayed once the funds are added.
+	FromChannelBalanceForFutureHtlc,
+}
+
+impl PaymentType {
+	/// The type's number, which is also its bit in [`PaymentTypes`].
+	pub fn number(&self) -> u16 {
+		match self {
+			PaymentType::FromChannelBalance => 0,
+			PaymentType::FromFutureHtlc => 128,
+			PaymentType::FromChannelBalanceForFutureHtlc => 130,
+		}
+	}
+}
+
+/// The payment types a seller supports: a bitfield where the bit numbered after a type is set
+/// (liquidity ads' `payment_types`).
+///
+/// The bits are in BOLT 9 order: bit `n` is bit `n % 8` of byte `len - 1 - n / 8`. The bitfield is
+/// kept exactly as received, bits we don't know included, so it is written back byte for byte; a
+/// buyer MUST ignore types it doesn't know, which [`Self::supports`] does by answering only for
+/// [`PaymentType`]s.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PaymentTypes(Vec<u8>);
+
+impl PaymentTypes {
+	/// The bitfield with exactly these types set, in the fewest bytes.
+	pub fn new(types: &[PaymentType]) -> Self {
+		let len = types.iter().map(|t| t.number() as usize / 8 + 1).max().unwrap_or(0);
+		let mut bytes = vec![0u8; len];
+		for t in types {
+			let n = t.number() as usize;
+			bytes[len - 1 - n / 8] |= 1 << (n % 8);
+		}
+		Self(bytes)
+	}
+
+	/// Whether the bit of `payment_type` is set.
+	pub fn supports(&self, payment_type: PaymentType) -> bool {
+		let n = payment_type.number() as usize;
+		let len = self.0.len();
+		n / 8 < len && self.0[len - 1 - n / 8] & (1 << (n % 8)) != 0
+	}
+
+	/// The bitfield's bytes, as they are written.
+	pub fn as_bytes(&self) -> &[u8] {
+		&self.0
+	}
+}
+
+impl Writeable for PaymentTypes {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		// The length is a u16 on the wire; a bitfield we build is at most 17 bytes, and one we
+		// read came with a u16 length.
+		(self.0.len() as u16).write(w)?;
+		w.write_all(&self.0)
+	}
+}
+
+impl Readable for PaymentTypes {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let len: u16 = Readable::read(r)?;
+		let mut bytes = vec![0u8; len as usize];
+		r.read_exact(&mut bytes)?;
+		Ok(Self(bytes))
+	}
+}
+
+/// A seller's rates and the payment types it supports (liquidity ads' `will_fund_rates`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WillFundRates {
+	/// The rates, each for a range of amounts.
+	pub funding_rates: Vec<FundingRate>,
+	/// The payment types the seller supports.
+	pub payment_types: PaymentTypes,
+}
+
+impl Writeable for WillFundRates {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		// A u16 count on the wire. A seller offers a handful of rates; more than u16::MAX could
+		// not fit a message anyway.
+		(self.funding_rates.len() as u16).write(w)?;
+		for rate in &self.funding_rates {
+			rate.write(w)?;
+		}
+		self.payment_types.write(w)
+	}
+}
+
+impl Readable for WillFundRates {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let count: u16 = Readable::read(r)?;
+		// Read one by one rather than allocating `count` up front: each rate is backed by 20
+		// bytes actually read.
+		let mut funding_rates = Vec::new();
+		for _ in 0..count {
+			funding_rates.push(Readable::read(r)?);
+		}
+		Ok(Self { funding_rates, payment_types: Readable::read(r)? })
+	}
+}
+
+/// What a request says about how the fee is paid: one TLV record whose type is the payment type
+/// (liquidity ads' `payment_type`, "encoded using the TLV format").
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PaymentDetails {
+	/// Type 0, `from_channel_balance`. Its value is empty.
+	FromChannelBalance,
+	/// Type 128, `from_future_htlc`: the payments whose relay pays the fee.
+	FromFutureHtlc {
+		/// The payments' hashes.
+		payment_hashes: Vec<PaymentHash>,
+	},
+	/// Type 130, `from_channel_balance_for_future_htlc`: the payments the funds are added for.
+	FromChannelBalanceForFutureHtlc {
+		/// The payments' hashes.
+		payment_hashes: Vec<PaymentHash>,
+	},
+	/// Any other type, 129 included, kept as read. It is read rather than refused so that a seller
+	/// can reject the funding attempt, as liquidity ads says, instead of failing the message.
+	Unknown {
+		/// The payment type.
+		payment_type: u64,
+		/// The record's value, as read.
+		data: Vec<u8>,
+	},
+}
+
+impl PaymentDetails {
+	/// The payment type this record carries.
+	pub fn payment_type(&self) -> u64 {
+		match self {
+			PaymentDetails::FromChannelBalance => 0,
+			PaymentDetails::FromFutureHtlc { .. } => 128,
+			PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => 130,
+			PaymentDetails::Unknown { payment_type, .. } => *payment_type,
+		}
+	}
+}
+
+impl Writeable for PaymentDetails {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		BigSize(self.payment_type()).write(w)?;
+		match self {
+			PaymentDetails::FromChannelBalance => BigSize(0).write(w),
+			PaymentDetails::FromFutureHtlc { payment_hashes }
+			| PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes } => {
+				BigSize(payment_hashes.len() as u64 * 32).write(w)?;
+				for hash in payment_hashes {
+					w.write_all(&hash.0)?;
+				}
+				Ok(())
+			},
+			PaymentDetails::Unknown { data, .. } => {
+				BigSize(data.len() as u64).write(w)?;
+				w.write_all(data)
+			},
+		}
+	}
+}
+
+impl Readable for PaymentDetails {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let payment_type = BigSize::read(r)?.0;
+		let len = BigSize::read(r)?.0;
+		let mut value = FixedLengthReader::new(r, len);
+		let details = match payment_type {
+			0 => {
+				if len != 0 {
+					return Err(DecodeError::InvalidValue);
+				}
+				PaymentDetails::FromChannelBalance
+			},
+			128 | 130 => {
+				if len % 32 != 0 {
+					return Err(DecodeError::InvalidValue);
+				}
+				// One hash at a time, each backed by 32 bytes read, rather than allocating from
+				// the length a peer sent.
+				let mut payment_hashes = Vec::new();
+				while value.bytes_remain() {
+					let mut hash = [0u8; 32];
+					value.read_exact(&mut hash)?;
+					payment_hashes.push(PaymentHash(hash));
+				}
+				if payment_type == 128 {
+					PaymentDetails::FromFutureHtlc { payment_hashes }
+				} else {
+					PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes }
+				}
+			},
+			_ => {
+				let mut data = Vec::new();
+				let mut chunk = [0u8; 64];
+				while value.bytes_remain() {
+					let n = value.read(&mut chunk)?;
+					if n == 0 {
+						return Err(DecodeError::ShortRead);
+					}
+					data.extend_from_slice(&chunk[..n]);
+				}
+				PaymentDetails::Unknown { payment_type, data }
+			},
+		};
+		Ok(details)
+	}
+}
+
+/// A buyer's request: an amount, at one of the seller's rates, paid by one of its payment types
+/// (liquidity ads' `request_funds`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RequestFunds {
+	/// The amount the buyer pays for.
+	pub requested_sats: u64,
+	/// The seller's rate the buyer chose.
+	pub funding_rate: FundingRate,
+	/// How the fee is paid.
+	pub payment_details: PaymentDetails,
+}
+
+impl Writeable for RequestFunds {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.requested_sats.write(w)?;
+		self.funding_rate.write(w)?;
+		self.payment_details.write(w)
+	}
+}
+
+impl Readable for RequestFunds {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		Ok(Self {
+			requested_sats: Readable::read(r)?,
+			funding_rate: Readable::read(r)?,
+			payment_details: Readable::read(r)?,
+		})
+	}
+}
+
+/// A seller's answer to a request: the rate, the script of the funding output, and the seller's
+/// signature over both with its node key (liquidity ads' `will_fund`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WillFund {
+	/// The rate of the request.
+	pub funding_rate: FundingRate,
+	/// The script of the funding output the funds go to.
+	pub funding_script: ScriptBuf,
+	/// The seller's signature over the rate and the script.
+	pub signature: Signature,
+}
+
+impl Writeable for WillFund {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.funding_rate.write(w)?;
+		// A u16 length, then the script: `ScriptBuf`'s own encoding.
+		self.funding_script.write(w)?;
+		self.signature.write(w)
+	}
+}
+
+impl Readable for WillFund {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		Ok(Self {
+			funding_rate: Readable::read(r)?,
+			funding_script: Readable::read(r)?,
+			signature: Readable::read(r)?,
+		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bitcoin::hex::FromHex;
+
+	fn hex(s: &str) -> Vec<u8> {
+		let s: String = s.split_whitespace().collect();
+		Vec::<u8>::from_hex(&s).unwrap()
+	}
+
+	fn assert_round_trip<T: Readable + Writeable + PartialEq + core::fmt::Debug>(
+		bytes: &[u8], expected: &T,
+	) {
+		let mut reader = bytes;
+		let read: T = Readable::read(&mut reader).unwrap();
+		assert!(reader.is_empty(), "bytes left after reading");
+		assert_eq!(&read, expected);
+		assert_eq!(read.encode(), bytes);
+	}
+
+	fn read_fails<T: Readable + core::fmt::Debug>(bytes: &[u8]) -> DecodeError {
+		<T as Readable>::read(&mut &bytes[..]).unwrap_err()
+	}
+
+	// The two rates of bolts#1153's `liquidity-ads.json` (`node_announcement`), which eclair's
+	// codec tests also use (`LightningMessageCodecsSpec.scala:491-500`).
+	fn rate_1() -> FundingRate {
+		FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 500_000,
+			funding_weight: 550,
+			funding_fee_basis: 100,
+			funding_fee_base_sat: 5_000,
+			channel_creation_fee_sat: 1_000,
+		}
+	}
+	fn rate_2() -> FundingRate {
+		FundingRate {
+			min_funding_amount_sat: 500_000,
+			max_funding_amount_sat: 5_000_000,
+			funding_weight: 1100,
+			funding_fee_basis: 75,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 1_500,
+		}
+	}
+
+	// eclair's two payment hashes (`LightningMessageCodecsSpec.scala:530-533`).
+	fn hashes() -> Vec<PaymentHash> {
+		vec![
+			PaymentHash(
+				<[u8; 32]>::from_hex(
+					"80417c0c91deb72606958425ea1552a045a55a250e91870231b486dcb2106734",
+				)
+				.unwrap(),
+			),
+			PaymentHash(
+				<[u8; 32]>::from_hex(
+					"d662b36d54c6d1c2a0227cdc114d12c578c25ab6ec664eebaa440d7e493eba47",
+				)
+				.unwrap(),
+			),
+		]
+	}
+
+	#[test]
+	fn funding_rates_match_the_spec_vectors() {
+		assert_round_trip(&hex("000186a0 0007a120 0226 0064 00001388 000003e8"), &rate_1());
+		assert_round_trip(&hex("0007a120 004c4b40 044c 004b 00000000 000005dc"), &rate_2());
+		assert_eq!(rate_1().encode().len(), 20);
+	}
+
+	#[test]
+	fn will_fund_rates_match_the_spec_vector() {
+		// bolts#1153 `liquidity-ads.json`: the `option_will_fund` value of the node announcement
+		// (TLV `05 2d`): two rates, and a one-byte bitfield with type 0.
+		let rates = WillFundRates {
+			funding_rates: vec![rate_1(), rate_2()],
+			payment_types: PaymentTypes::new(&[PaymentType::FromChannelBalance]),
+		};
+		assert_round_trip(
+			&hex("0002 000186a00007a1200226006400001388000003e8 0007a120004c4b40044c004b00000000000005dc 0001 01"),
+			&rates,
+		);
+	}
+
+	#[test]
+	fn payment_types_keep_unknown_bits() {
+		// eclair e.2 (`LightningMessageCodecsSpec.scala:572`): one rate and a 27-byte bitfield
+		// with bits 0, 75 and 211. It reads, re-encodes byte for byte, and answers only for the
+		// types we know.
+		let bytes = hex("0001 000186a00007a120022600640000138800000000 001b 080000000000000000000000000000000008000000000000000001");
+		let read: WillFundRates = Readable::read(&mut &bytes[..]).unwrap();
+		assert_eq!(read.encode(), bytes);
+		assert_eq!(read.payment_types.as_bytes().len(), 27);
+		assert!(read.payment_types.supports(PaymentType::FromChannelBalance));
+		assert!(!read.payment_types.supports(PaymentType::FromFutureHtlc));
+		assert!(!read.payment_types.supports(PaymentType::FromChannelBalanceForFutureHtlc));
+
+		// eclair c.2's bitfield: 0, 128, 129, 130 and 211.
+		let bytes = hex("001b 080000000000000000000700000000000000000000000000000001");
+		let read: PaymentTypes = Readable::read(&mut &bytes[..]).unwrap();
+		assert_eq!(read.encode(), bytes);
+		assert!(read.supports(PaymentType::FromChannelBalance));
+		assert!(read.supports(PaymentType::FromFutureHtlc));
+		assert!(read.supports(PaymentType::FromChannelBalanceForFutureHtlc));
+
+		// A bit beyond the bitfield's end is not set.
+		assert!(!PaymentTypes::new(&[]).supports(PaymentType::FromChannelBalance));
+		let short = PaymentTypes(vec![0x01]);
+		assert!(!short.supports(PaymentType::FromFutureHtlc));
+	}
+
+	#[test]
+	fn payment_types_built_in_the_fewest_bytes() {
+		// The types bLIP-36 needs, 128 and 130: byte 0 of 17 holds bits 128-135.
+		let types = PaymentTypes::new(&[
+			PaymentType::FromFutureHtlc,
+			PaymentType::FromChannelBalanceForFutureHtlc,
+		]);
+		let mut expected = vec![0u8; 17];
+		expected[0] = 0b101;
+		assert_eq!(types.as_bytes(), &expected[..]);
+		assert!(!types.supports(PaymentType::FromChannelBalance));
+		assert_eq!(PaymentTypes::new(&[]).as_bytes(), &[] as &[u8]);
+	}
+
+	#[test]
+	fn zero_rates_and_an_empty_bitfield_are_valid() {
+		// eclair `LiquidityAdsSpec.scala:68-71`.
+		let rates =
+			WillFundRates { funding_rates: Vec::new(), payment_types: PaymentTypes::new(&[]) };
+		assert_round_trip(&hex("0000 0000"), &rates);
+	}
+
+	#[test]
+	fn request_funds_match_the_spec_vectors() {
+		// bolts#1153 `liquidity-ads.json`: the `request_funding` of `open_channel2` (TLV `05 1e`),
+		// 750,000 sats at the second rate, paid from the channel balance.
+		assert_round_trip(
+			&hex("00000000000b71b0 0007a120004c4b40044c004b00000000000005dc 0000"),
+			&RequestFunds {
+				requested_sats: 750_000,
+				funding_rate: rate_2(),
+				payment_details: PaymentDetails::FromChannelBalance,
+			},
+		);
+		// eclair d.1 (`LightningMessageCodecsSpec.scala:431`): the value of `splice_init`'s TLV
+		// 1339, 100,000 sats at a rate of its fixture.
+		let splice_rate = FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 100_000,
+			funding_weight: 400,
+			funding_fee_basis: 150,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+		};
+		assert_round_trip(
+			&hex("00000000000186a0 000186a0000186a00190009600000000 00000000 0000"),
+			&RequestFunds {
+				requested_sats: 100_000,
+				funding_rate: splice_rate,
+				payment_details: PaymentDetails::FromChannelBalance,
+			},
+		);
+	}
+
+	#[test]
+	fn payment_details_128_and_130_match_eclair() {
+		// eclair d.6 and d.7 (`LightningMessageCodecsSpec.scala:537` and `:553`): the value of
+		// `open_channel2`'s TLV 1339, 500,000 sats at the first rate, for two payment hashes.
+		let request = |payment_details| RequestFunds {
+			requested_sats: 500_000,
+			funding_rate: rate_1(),
+			payment_details,
+		};
+		let hash_bytes = "80417c0c91deb72606958425ea1552a045a55a250e91870231b486dcb2106734d662b36d54c6d1c2a0227cdc114d12c578c25ab6ec664eebaa440d7e493eba47";
+		assert_round_trip(
+			&hex(&format!(
+				"000000000007a120 000186a00007a1200226006400001388000003e8 8040{}",
+				hash_bytes
+			)),
+			&request(PaymentDetails::FromFutureHtlc { payment_hashes: hashes() }),
+		);
+		assert_round_trip(
+			&hex(&format!(
+				"000000000007a120 000186a00007a1200226006400001388000003e8 8240{}",
+				hash_bytes
+			)),
+			&request(PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: hashes() }),
+		);
+	}
+
+	#[test]
+	fn other_payment_types_are_kept() {
+		// Ours (eclair has no 129 vector): type 129 with one preimage reads as unknown and is
+		// written back as read. So does any other type.
+		let preimage = [0x42; 32];
+		let mut bytes = hex("8120");
+		bytes.extend_from_slice(&preimage);
+		assert_round_trip(
+			&bytes,
+			&PaymentDetails::Unknown { payment_type: 129, data: preimage.to_vec() },
+		);
+		// A type that needs a three-byte BigSize, with a value over one read chunk.
+		let mut bytes = hex("fd2710 46");
+		bytes.extend_from_slice(&[7u8; 70]);
+		assert_round_trip(
+			&bytes,
+			&PaymentDetails::Unknown { payment_type: 10_000, data: vec![7u8; 70] },
+		);
+	}
+
+	#[test]
+	fn malformed_payment_details_are_refused() {
+		// Ours: a 128 value that isn't whole hashes, a 0 with a value, and a value shorter than
+		// its length.
+		let mut bytes = hex("8021");
+		bytes.extend_from_slice(&[0u8; 33]);
+		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::InvalidValue);
+		assert_eq!(read_fails::<PaymentDetails>(&hex("0001 00")), DecodeError::InvalidValue);
+		let mut bytes = hex("8240");
+		bytes.extend_from_slice(&[0u8; 40]);
+		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::ShortRead);
+		assert_eq!(read_fails::<PaymentDetails>(&hex("c8 05 0102")), DecodeError::ShortRead);
+	}
+
+	#[test]
+	fn will_fund_matches_the_spec_vectors() {
+		// bolts#1153 `liquidity-ads.json`: the `provide_funding` of `accept_channel2` (TLV `05 78`).
+		let bytes = hex("0007a120004c4b40044c004b00000000000005dc 0022 00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c c57cf393f6bd534472ec08cbfbbc7268501b32f563a21cdf02a99127c4f25168249acd6509f96b2e93843c3b838ee4808c75d0a15ff71ba886fda980b8ca954f");
+		let expected = WillFund {
+			funding_rate: rate_2(),
+			funding_script: ScriptBuf::from(hex(
+				"00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c",
+			)),
+			signature: Signature::from_compact(&hex("c57cf393f6bd534472ec08cbfbbc7268501b32f563a21cdf02a99127c4f25168249acd6509f96b2e93843c3b838ee4808c75d0a15ff71ba886fda980b8ca954f")).unwrap(),
+		};
+		assert_round_trip(&bytes, &expected);
+
+		// eclair d.2 (`LightningMessageCodecsSpec.scala:437`): the value of `splice_ack`'s TLV
+		// 1339, with a four-byte placeholder script and the zero signature (a codec vector).
+		let mut bytes = hex("000186a0000186a00190009600000000 00000000 0004 deadbeef");
+		bytes.extend_from_slice(&[0u8; 64]);
+		let expected = WillFund {
+			funding_rate: FundingRate {
+				min_funding_amount_sat: 100_000,
+				max_funding_amount_sat: 100_000,
+				funding_weight: 400,
+				funding_fee_basis: 150,
+				funding_fee_base_sat: 0,
+				channel_creation_fee_sat: 0,
+			},
+			funding_script: ScriptBuf::from(hex("deadbeef")),
+			signature: Signature::from_compact(&[0u8; 64]).unwrap(),
+		};
+		assert_round_trip(&bytes, &expected);
+	}
+}

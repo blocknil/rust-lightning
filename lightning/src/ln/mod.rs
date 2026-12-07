@@ -20,6 +20,7 @@ pub mod channelmanager;
 mod features;
 pub mod funding;
 pub mod inbound_payment;
+pub mod liquidity_ads;
 pub mod msgs;
 pub mod onion_payment;
 pub mod our_peer_storage;
