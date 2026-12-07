@@ -796,8 +796,8 @@ mod tests {
 		let mut bytes = hex("80 fd0020");
 		bytes.extend_from_slice(&[0u8; 32]);
 		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::InvalidValue);
-		// Huge lengths are read against the bytes there, never allocated: a hash list, an
-		// unknown value, and a count of rates.
+		// Huge lengths are read against the bytes there, never allocated: a hash list and an
+		// unknown value. A count of rates with nothing behind it is a short read.
 		let mut bytes = hex("80 ff ffffffffffffffe0");
 		bytes.extend_from_slice(&[0u8; 40]);
 		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::ShortRead);
@@ -806,6 +806,37 @@ mod tests {
 			DecodeError::ShortRead
 		);
 		assert_eq!(read_fails::<WillFundRates>(&hex("ffff")), DecodeError::ShortRead);
+	}
+
+	#[test]
+	fn unknown_writes_other_types_and_the_most_rates_a_count_holds() {
+		// The two debug_asserts' other side: neither fires here.
+		for payment_type in [1, 129, 131] {
+			let _ = PaymentDetails::Unknown { payment_type, data: vec![] }.encode();
+		}
+		let rates = WillFundRates {
+			funding_rates: vec![rate_1(); u16::MAX as usize],
+			payment_types: PaymentTypes::new(&[]),
+		};
+		assert_eq!(rates.encode()[..2], [0xff, 0xff]);
+	}
+
+	#[test]
+	#[cfg(debug_assertions)]
+	#[should_panic]
+	fn unknown_never_writes_a_known_type() {
+		let _ = PaymentDetails::Unknown { payment_type: 128, data: vec![] }.encode();
+	}
+
+	#[test]
+	#[cfg(debug_assertions)]
+	#[should_panic]
+	fn will_fund_rates_never_write_more_rates_than_their_count_holds() {
+		let rates = WillFundRates {
+			funding_rates: vec![rate_1(); u16::MAX as usize + 1],
+			payment_types: PaymentTypes::new(&[]),
+		};
+		let _ = rates.encode();
 	}
 
 	#[test]
