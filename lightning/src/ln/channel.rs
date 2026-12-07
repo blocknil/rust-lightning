@@ -549,6 +549,9 @@ struct OutboundHTLCOutput {
 	send_timestamp: Option<Duration>,
 	hold_htlc: Option<()>,
 	accountable: bool,
+	/// Blocknil patch (blip36-c8): the `update_add_htlc` records ours carries beyond the known
+	/// ones (see [`msgs::UpdateAddHTLC::custom_tlvs`]), kept so a retransmission carries them too.
+	custom_tlvs: Vec<(u64, Vec<u8>)>,
 }
 
 /// See AwaitingRemoteRevoke ChannelState for more info
@@ -568,6 +571,8 @@ enum HTLCUpdateAwaitingACK {
 		blinding_point: Option<PublicKey>,
 		hold_htlc: Option<()>,
 		accountable: bool,
+		// Blocknil patch (blip36-c8): see `OutboundHTLCOutput::custom_tlvs`.
+		custom_tlvs: Vec<(u64, Vec<u8>)>,
 	},
 	ClaimHTLC {
 		payment_preimage: PaymentPreimage,
@@ -9476,6 +9481,7 @@ where
 						blinding_point,
 						hold_htlc,
 						accountable,
+						ref custom_tlvs,
 					} => {
 						match self.send_htlc(
 							amount_msat,
@@ -9488,6 +9494,7 @@ where
 							blinding_point,
 							hold_htlc.is_some(),
 							accountable,
+							custom_tlvs.clone(),
 							fee_estimator,
 							logger,
 						) {
@@ -10957,7 +10964,7 @@ where
 					blinding_point: htlc.blinding_point,
 					hold_htlc: htlc.hold_htlc,
 					accountable: Some(htlc.accountable),
-					custom_tlvs: Vec::new(),
+					custom_tlvs: htlc.custom_tlvs.clone(),
 				});
 			}
 		}
@@ -14988,7 +14995,7 @@ where
 	pub fn queue_add_htlc<F: FeeEstimator, L: Logger>(
 		&mut self, amount_msat: u64, payment_hash: PaymentHash, cltv_expiry: u32,
 		source: HTLCSource, onion_routing_packet: msgs::OnionPacket, skimmed_fee_msat: Option<u64>,
-		blinding_point: Option<PublicKey>, accountable: bool,
+		blinding_point: Option<PublicKey>, accountable: bool, custom_tlvs: Vec<(u64, Vec<u8>)>,
 		fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L,
 	) -> Result<(), (LocalHTLCFailureReason, String)> {
 		self.send_htlc(
@@ -15003,6 +15010,7 @@ where
 			// This method is only called for forwarded HTLCs, which are never held at the next hop
 			false,
 			accountable,
+			custom_tlvs,
 			fee_estimator,
 			logger,
 		)
@@ -15011,6 +15019,29 @@ where
 			debug_assert!(err.0.is_temporary(), "Queuing HTLC should return temporary error");
 			err
 		})
+	}
+
+	/// Sets the `update_add_htlc` records beyond the known ones on our not-yet-removed outbound
+	/// HTLCs and holding-cell adds with `payment_hash`, as if they had been added with them.
+	#[cfg(test)]
+	pub(super) fn set_outbound_htlc_custom_tlvs(
+		&mut self, payment_hash: &PaymentHash, custom_tlvs: Vec<(u64, Vec<u8>)>,
+	) {
+		for htlc in self.context.pending_outbound_htlcs.iter_mut() {
+			if htlc.payment_hash == *payment_hash {
+				htlc.custom_tlvs = custom_tlvs.clone();
+			}
+		}
+		for htlc in self.context.holding_cell_htlc_updates.iter_mut() {
+			if let HTLCUpdateAwaitingACK::AddHTLC {
+				payment_hash: hash, custom_tlvs: tlvs, ..
+			} = htlc
+			{
+				if hash == payment_hash {
+					*tlvs = custom_tlvs.clone();
+				}
+			}
+		}
 	}
 
 	/// Adds a pending outbound HTLC to this channel, note that you probably want
@@ -15034,7 +15065,8 @@ where
 		&mut self, amount_msat: u64, payment_hash: PaymentHash, cltv_expiry: u32,
 		source: HTLCSource, onion_routing_packet: msgs::OnionPacket, mut force_holding_cell: bool,
 		skimmed_fee_msat: Option<u64>, blinding_point: Option<PublicKey>, hold_htlc: bool,
-		accountable: bool, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L,
+		accountable: bool, custom_tlvs: Vec<(u64, Vec<u8>)>,
+		fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L,
 	) -> Result<bool, (LocalHTLCFailureReason, String)> {
 		if !matches!(self.context.channel_state, ChannelState::ChannelReady(_))
 			|| self.context.channel_state.is_local_shutdown_sent()
@@ -15118,6 +15150,7 @@ where
 				blinding_point,
 				hold_htlc: hold_htlc.then(|| ()),
 				accountable,
+				custom_tlvs,
 			});
 			return Ok(false);
 		}
@@ -15141,6 +15174,7 @@ where
 			send_timestamp,
 			hold_htlc: hold_htlc.then(|| ()),
 			accountable,
+			custom_tlvs,
 		});
 		self.context.next_holder_htlc_id += 1;
 
@@ -15391,6 +15425,8 @@ where
 			None,
 			hold_htlc,
 			accountable,
+			// Our own payments carry no records beyond the known ones.
+			Vec::new(),
 			fee_estimator,
 			logger,
 		);
@@ -17189,6 +17225,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 		let mut pending_outbound_blinding_points: Vec<Option<PublicKey>> = Vec::new();
 		let mut pending_outbound_held_htlc_flags: Vec<Option<()>> = Vec::new();
 		let mut pending_outbound_accountable: Vec<bool> = Vec::new();
+		let mut pending_outbound_custom_tlvs: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
 
 		(self.context.pending_outbound_htlcs.len() as u64).write(writer)?;
 		for htlc in self.context.pending_outbound_htlcs.iter() {
@@ -17233,6 +17270,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			pending_outbound_blinding_points.push(htlc.blinding_point);
 			pending_outbound_held_htlc_flags.push(htlc.hold_htlc);
 			pending_outbound_accountable.push(htlc.accountable);
+			pending_outbound_custom_tlvs.push(htlc.custom_tlvs.clone());
 		}
 
 		let holding_cell_htlc_update_count = self.context.holding_cell_htlc_updates.len();
@@ -17246,6 +17284,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			Vec::with_capacity(holding_cell_htlc_update_count);
 		let mut holding_cell_accountable_flags: Vec<bool> =
 			Vec::with_capacity(holding_cell_htlc_update_count);
+		let mut holding_cell_custom_tlvs: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
 		// Vec of (htlc_id, failure_code, sha256_of_onion)
 		let mut malformed_htlcs: Vec<(u64, u16, [u8; 32])> = Vec::new();
 		(holding_cell_htlc_update_count as u64).write(writer)?;
@@ -17261,6 +17300,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 					skimmed_fee_msat,
 					hold_htlc,
 					accountable,
+					ref custom_tlvs,
 				} => {
 					0u8.write(writer)?;
 					amount_msat.write(writer)?;
@@ -17273,6 +17313,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 					holding_cell_blinding_points.push(blinding_point);
 					holding_cell_held_htlc_flags.push(hold_htlc);
 					holding_cell_accountable_flags.push(accountable);
+					holding_cell_custom_tlvs.push(custom_tlvs.clone());
 				},
 				&HTLCUpdateAwaitingACK::ClaimHTLC {
 					ref payment_preimage,
@@ -17483,6 +17524,20 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 		let expecting_peer_commitment_signed =
 			self.context.expecting_peer_commitment_signed.then_some(());
 
+		// Blocknil patch (blip36-c8): written only when some HTLC has records, so a channel
+		// without any writes exactly what it did before. Odd types, so a build that doesn't know
+		// them skips them; the numbers are far above upstream's (which adds channel fields one
+		// odd number at a time, now at 79), so a future upstream field can't take them.
+		let any_custom_tlvs = |tlvs: Vec<Vec<(u64, Vec<u8>)>>| {
+			if tlvs.iter().any(|t| !t.is_empty()) {
+				Some(tlvs)
+			} else {
+				None
+			}
+		};
+		let pending_outbound_custom_tlvs = any_custom_tlvs(pending_outbound_custom_tlvs);
+		let holding_cell_custom_tlvs = any_custom_tlvs(holding_cell_custom_tlvs);
+
 		write_tlv_fields!(writer, {
 			(0, self.context.announcement_sigs, option),
 			// minimum_depth and counterparty_selected_channel_reserve_satoshis used to have a
@@ -17545,6 +17600,8 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			(79, pending_outbound_accountable, optional_vec), // Added in 0.3
 			(81, expecting_peer_commitment_signed, option), // Added in 0.3
 			(83, self.context.unmonitored_signed_splice_txids, optional_vec), // Added in 0.3+backported
+			(410411, pending_outbound_custom_tlvs, option), // Blocknil patch (blip36-c8)
+			(410413, holding_cell_custom_tlvs, option), // Blocknil patch (blip36-c8)
 		});
 
 		Ok(())
@@ -17714,6 +17771,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				send_timestamp: None,
 				hold_htlc: None,
 				accountable: false,
+				custom_tlvs: Vec::new(),
 			});
 		}
 
@@ -17734,6 +17792,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 					blinding_point: None,
 					hold_htlc: None,
 					accountable: false,
+					custom_tlvs: Vec::new(),
 				},
 				1 => HTLCUpdateAwaitingACK::ClaimHTLC {
 					payment_preimage: Readable::read(reader)?,
@@ -17935,6 +17994,8 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		let mut inbound_committed_update_adds_opt: Option<Vec<InboundUpdateAdd>> = None;
 		let mut holding_cell_accountable: Option<Vec<bool>> = None;
 		let mut pending_outbound_accountable: Option<Vec<bool>> = None;
+		let mut pending_outbound_custom_tlvs: Option<Vec<Vec<(u64, Vec<u8>)>>> = None;
+		let mut holding_cell_custom_tlvs: Option<Vec<Vec<(u64, Vec<u8>)>>> = None;
 
 		let mut monitor_pending_tx_signatures: Option<()> = None;
 		let mut expecting_peer_commitment_signed: Option<()> = None;
@@ -17994,6 +18055,8 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			(79, pending_outbound_accountable, optional_vec), // Added in 0.3
 			(81, expecting_peer_commitment_signed, option), // Added in 0.3
 			(83, unmonitored_signed_splice_txids, optional_vec), // Added in 0.3+backported
+			(410411, pending_outbound_custom_tlvs, option), // Blocknil patch (blip36-c8)
+			(410413, holding_cell_custom_tlvs, option), // Blocknil patch (blip36-c8)
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -18150,6 +18213,29 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				htlc.accountable = iter.next().ok_or(DecodeError::InvalidValue)?;
 			}
 			// We expect all accountable HTLC signals to be consumed above
+			if iter.next().is_some() {
+				return Err(DecodeError::InvalidValue);
+			}
+		}
+		// Blocknil patch (blip36-c8): one entry per outbound HTLC, or per holding-cell add, in
+		// order, as for the skimmed fees above.
+		if let Some(custom_tlvs) = pending_outbound_custom_tlvs {
+			let mut iter = custom_tlvs.into_iter();
+			for htlc in pending_outbound_htlcs.iter_mut() {
+				htlc.custom_tlvs = iter.next().ok_or(DecodeError::InvalidValue)?;
+			}
+			if iter.next().is_some() {
+				return Err(DecodeError::InvalidValue);
+			}
+		}
+		if let Some(custom_tlvs) = holding_cell_custom_tlvs {
+			let mut iter = custom_tlvs.into_iter();
+			for htlc in holding_cell_htlc_updates.iter_mut() {
+				if let HTLCUpdateAwaitingACK::AddHTLC { custom_tlvs: ref mut htlc_tlvs, .. } = htlc
+				{
+					*htlc_tlvs = iter.next().ok_or(DecodeError::InvalidValue)?;
+				}
+			}
 			if iter.next().is_some() {
 				return Err(DecodeError::InvalidValue);
 			}
@@ -19209,6 +19295,7 @@ mod tests {
 			send_timestamp: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		});
 
 		// Make sure when Node A calculates their local commitment transaction, none of the HTLCs pass
@@ -19725,6 +19812,7 @@ mod tests {
 			send_timestamp: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		};
 		let mut pending_outbound_htlcs = vec![dummy_outbound_output.clone(); 10];
 		for (idx, htlc) in pending_outbound_htlcs.iter_mut().enumerate() {
@@ -19752,6 +19840,7 @@ mod tests {
 			blinding_point: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		};
 		let dummy_holding_cell_claim_htlc = |attribution_data| HTLCUpdateAwaitingACK::ClaimHTLC {
 			payment_preimage: PaymentPreimage([42; 32]),
@@ -19824,6 +19913,65 @@ mod tests {
 				.unwrap();
 		assert_eq!(decoded_chan.context.pending_outbound_htlcs, pending_outbound_htlcs);
 		assert_eq!(decoded_chan.context.holding_cell_htlc_updates, holding_cell_htlc_updates);
+
+		// Blocknil patch (blip36-c8): `update_add_htlc` records beyond the known ones, on some
+		// outbound HTLCs and some holding-cell adds (the others have none), are read back on the
+		// HTLCs they were on. The round trip above, with none anywhere, read none.
+		let decode = |encoded: &Vec<u8>| {
+			let mut s = crate::io::Cursor::new(encoded);
+			let mut reader = crate::util::ser::FixedLengthReader::new(&mut s, encoded.len() as u64);
+			FundedChannel::read(&mut reader, (&&keys_provider, &&keys_provider, &features))
+		};
+		let custom_tlvs = |n: u8| vec![(41041, vec![n; 40]), (75539 + 2 * n as u64, vec![n])];
+		for (idx, htlc) in pending_outbound_htlcs.iter_mut().enumerate() {
+			if idx % 4 == 1 {
+				htlc.custom_tlvs = custom_tlvs(idx as u8);
+			}
+		}
+		chan.context.pending_outbound_htlcs = pending_outbound_htlcs.clone();
+		let mut adds = 0;
+		for htlc in holding_cell_htlc_updates.iter_mut() {
+			if let HTLCUpdateAwaitingACK::AddHTLC { custom_tlvs: ref mut tlvs, .. } = htlc {
+				adds += 1;
+				if adds % 2 == 0 {
+					*tlvs = custom_tlvs(100 + adds);
+				}
+			}
+		}
+		chan.context.holding_cell_htlc_updates = holding_cell_htlc_updates.clone();
+		let encoded_with_tlvs = chan.encode();
+		let decoded_chan = decode(&encoded_with_tlvs).unwrap();
+		assert_eq!(decoded_chan.context.pending_outbound_htlcs, pending_outbound_htlcs);
+		assert_eq!(decoded_chan.context.holding_cell_htlc_updates, holding_cell_htlc_updates);
+		assert_eq!(decoded_chan.encode(), encoded_with_tlvs);
+
+		// Records on the holding cell's adds only, then on the outbound HTLCs only: each list is
+		// written and read on its own.
+		let no_tlvs = |htlc: &mut OutboundHTLCOutput| htlc.custom_tlvs = Vec::new();
+		chan.context.pending_outbound_htlcs.iter_mut().for_each(no_tlvs);
+		let decoded_chan = decode(&chan.encode()).unwrap();
+		assert_eq!(
+			decoded_chan.context.pending_outbound_htlcs,
+			chan.context.pending_outbound_htlcs
+		);
+		assert_eq!(decoded_chan.context.holding_cell_htlc_updates, holding_cell_htlc_updates);
+		chan.context.pending_outbound_htlcs = pending_outbound_htlcs.clone();
+		chan.context.holding_cell_htlc_updates = holding_cell_htlc_updates
+			.iter()
+			.cloned()
+			.map(|mut htlc| {
+				if let HTLCUpdateAwaitingACK::AddHTLC { custom_tlvs: ref mut tlvs, .. } = htlc {
+					*tlvs = Vec::new();
+				}
+				htlc
+			})
+			.collect();
+		let decoded_chan = decode(&chan.encode()).unwrap();
+		assert_eq!(decoded_chan.context.pending_outbound_htlcs, pending_outbound_htlcs);
+		assert_eq!(
+			decoded_chan.context.holding_cell_htlc_updates,
+			chan.context.holding_cell_htlc_updates
+		);
 	}
 
 	#[cfg(ldk_test_vectors)]
@@ -20129,6 +20277,7 @@ mod tests {
 			send_timestamp: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		});
 
 		let payment_preimage_3 =
@@ -20145,6 +20294,7 @@ mod tests {
 			send_timestamp: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		});
 
 		let payment_preimage_4 =
@@ -20561,6 +20711,7 @@ mod tests {
 			send_timestamp: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		});
 
 		chan.context.pending_outbound_htlcs.push(OutboundHTLCOutput {
@@ -20575,6 +20726,7 @@ mod tests {
 			send_timestamp: None,
 			hold_htlc: None,
 			accountable: false,
+			custom_tlvs: Vec::new(),
 		});
 
 		test_commitment!("304402207d0870964530f97b62497b11153c551dca0a1e226815ef0a336651158da0f82402200f5378beee0e77759147b8a0a284decd11bfd2bc55c8fafa41c134fe996d43c8",
@@ -20817,6 +20969,7 @@ mod tests {
 				send_timestamp: None,
 				hold_htlc: None,
 				accountable: false,
+				custom_tlvs: Vec::new(),
 			}),
 		);
 
@@ -20881,6 +21034,7 @@ mod tests {
 				send_timestamp: None,
 				hold_htlc: None,
 				accountable: false,
+				custom_tlvs: Vec::new(),
 			}),
 		);
 
@@ -20964,6 +21118,7 @@ mod tests {
 					send_timestamp: None,
 					hold_htlc: None,
 					accountable: false,
+					custom_tlvs: Vec::new(),
 				}
 			}),
 		);
@@ -21021,6 +21176,7 @@ mod tests {
 				send_timestamp: None,
 				hold_htlc: None,
 				accountable: false,
+				custom_tlvs: Vec::new(),
 			}),
 		);
 
@@ -21058,6 +21214,7 @@ mod tests {
 					send_timestamp: None,
 					hold_htlc: None,
 					accountable: false,
+					custom_tlvs: Vec::new(),
 				},
 			),
 		);
@@ -21096,6 +21253,7 @@ mod tests {
 					send_timestamp: None,
 					hold_htlc: None,
 					accountable: false,
+					custom_tlvs: Vec::new(),
 				},
 			),
 		);
@@ -21134,6 +21292,7 @@ mod tests {
 					send_timestamp: None,
 					hold_htlc: None,
 					accountable: false,
+					custom_tlvs: Vec::new(),
 				},
 			),
 		);
@@ -21195,6 +21354,7 @@ mod tests {
 				send_timestamp: None,
 				hold_htlc: None,
 				accountable: false,
+				custom_tlvs: Vec::new(),
 			}),
 		);
 

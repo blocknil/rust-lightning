@@ -8765,6 +8765,7 @@ impl<
 						*skimmed_fee_msat,
 						next_blinding_point,
 						*incoming_accountable,
+						Vec::new(),
 						&self.fee_estimator,
 						&&logger,
 					) {
