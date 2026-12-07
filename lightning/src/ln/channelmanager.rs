@@ -700,15 +700,18 @@ impl InterceptId {
 	}
 }
 
-/// What an intercepted HTLC would carry to the next hop if it were forwarded: its onion and, within
-/// a blinded path, the blinding point for the next hop. Returned by
+/// What an intercepted HTLC would carry to the next hop if it were forwarded: its expiry, its onion
+/// and, within a blinded path, the blinding point for the next hop. Returned by
 /// [`ChannelManager::intercepted_htlc_next_hop`].
 ///
-/// Blocknil patch (blip36-c5): bLIP-36's `will_add_htlc` carries the onion and the blinding point
-/// of the HTLC it offers, so a node that holds an intercepted HTLC while it adds funding must be
-/// able to read them before it forwards.
+/// Blocknil patch (blip36-c5): bLIP-36's `will_add_htlc` carries the `cltv_expiry`, the onion and
+/// the blinding point of the HTLC it offers, so a node that holds an intercepted HTLC while it adds
+/// funding must be able to read them before it forwards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterceptedNextHop {
+	/// The next hop's [`msgs::UpdateAddHTLC::cltv_expiry`], as
+	/// [`ChannelManager::forward_intercepted_htlc`] would send it.
+	pub cltv_expiry: u32,
 	/// The onion to put in the next hop's [`msgs::UpdateAddHTLC::onion_routing_packet`], as
 	/// [`ChannelManager::forward_intercepted_htlc`] would send it.
 	pub onion_packet: msgs::OnionPacket,
@@ -7904,8 +7907,10 @@ impl<
 		&self, intercept_id: InterceptId,
 	) -> Option<InterceptedNextHop> {
 		let intercepts = self.pending_intercepted_htlcs.lock().unwrap();
-		match &intercepts.get(&intercept_id)?.forward_info.routing {
+		let forward_info = &intercepts.get(&intercept_id)?.forward_info;
+		match &forward_info.routing {
 			PendingHTLCRouting::Forward { onion_packet, blinded, .. } => Some(InterceptedNextHop {
+				cltv_expiry: forward_info.outgoing_cltv_value,
 				onion_packet: onion_packet.clone(),
 				blinding_point: self.next_blinding_point(*blinded),
 			}),
