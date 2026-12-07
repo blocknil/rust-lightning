@@ -354,6 +354,59 @@ impl Readable for WillFund {
 	}
 }
 
+/// The fee a buyer pays for funds bought at a [`FundingRate`], in sats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fees {
+	/// The seller's on-chain cost: its `funding_weight` at the funding feerate.
+	pub mining_sat: u64,
+	/// The fixed and proportional fees.
+	pub service_sat: u64,
+}
+
+impl Fees {
+	/// The whole fee.
+	pub fn total_sat(&self) -> u64 {
+		// Both parts are bounded by `fees` well below u64::MAX / 2.
+		self.mining_sat + self.service_sat
+	}
+}
+
+/// The fee for funds bought at `rate`, as liquidity ads' "Computing liquidity fees" writes it:
+///
+/// ```text
+/// proportional = min(funding_amount, requested_sats) * funding_fee_basis / 10_000
+/// mining       = funding_weight * funding_feerate_perkw / 1_000
+/// service      = funding_fee_base_sat (+ channel_creation_fee_sat for a new channel) + proportional
+/// ```
+///
+/// Each division rounds down on its own, as the spec writes them; a buyer and a seller must
+/// compute the same fee to the sat, so this is the only place it is computed. For a splice,
+/// `funding_amount_sat` is the seller's contribution and `funding_feerate_per_kw` the feerate of
+/// `splice_init`; `is_channel_creation` is false.
+///
+/// Returns `Err` if `requested_sats` or `funding_amount_sat` is above 21 million bitcoin: such an
+/// amount can't be funded, and the product could overflow. Every other input is bounded by its
+/// width, so the fee always fits.
+pub fn fees(
+	rate: &FundingRate, funding_feerate_per_kw: u32, requested_sats: u64, funding_amount_sat: u64,
+	is_channel_creation: bool,
+) -> Result<Fees, ()> {
+	let max_money = bitcoin::Amount::MAX_MONEY.to_sat();
+	if requested_sats > max_money || funding_amount_sat > max_money {
+		return Err(());
+	}
+	let paid_funding_contribution = core::cmp::min(funding_amount_sat, requested_sats);
+	// At most 21e14 * 65_535 / 10_000, about 1.4e16: fits a u64 after the division, not before.
+	let proportional =
+		(paid_funding_contribution as u128 * rate.funding_fee_basis as u128 / 10_000) as u64;
+	let mining = rate.funding_weight as u64 * funding_feerate_per_kw as u64 / 1_000;
+	let mut service = rate.funding_fee_base_sat as u64 + proportional;
+	if is_channel_creation {
+		service += rate.channel_creation_fee_sat as u64;
+	}
+	Ok(Fees { mining_sat: mining, service_sat: service })
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -611,5 +664,113 @@ mod tests {
 			signature: Signature::from_compact(&[0u8; 64]).unwrap(),
 		};
 		assert_round_trip(&bytes, &expected);
+	}
+
+	/// The fixed fee table: liquidity ads' worked example, eclair's own fee assertions, and ours.
+	///
+	/// EVERY LATER RELEASE MUST PASS THIS TABLE UNCHANGED. A buyer and a seller on different
+	/// releases must compute the same fee to the sat, or they disagree about the channel's
+	/// balances. Changing a row is a protocol change and needs Esra's go (infra
+	/// `docs/notes/blip36-stage-e-design.md` §4; `blip36-rlc-fee-in-splice.md` §4).
+	#[test]
+	fn fees_fixed_table() {
+		let spec = FundingRate {
+			min_funding_amount_sat: 0,
+			max_funding_amount_sat: 0,
+			funding_weight: 444,
+			funding_fee_basis: 22,
+			funding_fee_base_sat: 233,
+			channel_creation_fee_sat: 500,
+		};
+		let eclair = FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 1_000_000,
+			funding_weight: 500,
+			funding_fee_basis: 100,
+			funding_fee_base_sat: 10,
+			channel_creation_fee_sat: 1_000,
+		};
+		let rate = |weight, basis, base, creation| FundingRate {
+			min_funding_amount_sat: 0,
+			max_funding_amount_sat: 0,
+			funding_weight: weight,
+			funding_fee_basis: basis,
+			funding_fee_base_sat: base,
+			channel_creation_fee_sat: creation,
+		};
+		let ours = FundingRate {
+			min_funding_amount_sat: 50_000,
+			max_funding_amount_sat: 2_000_000,
+			funding_weight: 668,
+			funding_fee_basis: 50,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+		};
+		let max = rate(u16::MAX, u16::MAX, u32::MAX, u32::MAX);
+		let money = rate(0, u16::MAX, 0, 0);
+		const MAX_MONEY: u64 = 2_100_000_000_000_000;
+
+		// (row, rate, feerate, requested, contributed, creation, mining, service, total)
+		let table: [(u32, FundingRate, u32, u64, u64, bool, u64, u64, u64); 13] = [
+			// 1: liquidity ads' example ("Computing liquidity fees"), a channel creation.
+			(1, spec, 2_500, 1_000_000, 1_100_000, true, 1_110, 2_933, 4_043),
+			// 2: the same rate on an existing channel.
+			(2, spec, 2_500, 1_000_000, 1_100_000, false, 1_110, 2_433, 3_543),
+			// 3-7: eclair `LiquidityAdsSpec.scala:34-38` (5 and 10 sat/vB are 1,250 and 2,500).
+			(3, eclair, 1_250, 500_000, 500_000, false, 625, 5_010, 5_635),
+			(4, eclair, 1_250, 500_000, 600_000, false, 625, 5_010, 5_635),
+			(5, eclair, 1_250, 500_000, 600_000, true, 625, 6_010, 6_635),
+			(6, eclair, 1_250, 500_000, 400_000, false, 625, 4_010, 4_635),
+			(7, eclair, 2_500, 500_000, 500_000, false, 1_250, 5_010, 6_260),
+			// 8: the seller adds nothing.
+			(8, eclair, 1_250, 500_000, 0, false, 625, 10, 635),
+			// 9: both parts floor to 0.
+			(9, rate(1, 1, 0, 0), 999, 9_999, 9_999, false, 0, 0, 0),
+			// 10: each part floors on its own.
+			(10, rate(333, 3, 7, 0), 1_001, 10_001, 10_001, false, 333, 10, 343),
+			// 11: the provider's rate (design §9, option A) at the floor feerate.
+			(11, ours, 253, 100_000, 200_000, false, 169, 500, 669),
+			// 12: every field at its maximum.
+			(
+				12,
+				max,
+				u32::MAX,
+				u32::MAX as u64,
+				u32::MAX as u64,
+				true,
+				281_470_681_677,
+				36_737_002_757,
+				318_207_684_434,
+			),
+			// 13: 21 million bitcoin, no overflow.
+			(
+				13,
+				money,
+				0,
+				MAX_MONEY,
+				MAX_MONEY,
+				false,
+				0,
+				13_762_350_000_000_000,
+				13_762_350_000_000_000,
+			),
+		];
+		for (row, rate, feerate, requested, contributed, creation, mining, service, total) in table
+		{
+			let fees = fees(&rate, feerate, requested, contributed, creation)
+				.unwrap_or_else(|()| panic!("row {}: an error", row));
+			assert_eq!(
+				(fees.mining_sat, fees.service_sat, fees.total_sat()),
+				(mining, service, total),
+				"row {}",
+				row
+			);
+		}
+
+		// 14-16: above 21 million bitcoin, an error: the request alone, the contribution alone,
+		// both at the top of their width.
+		assert_eq!(fees(&money, 0, MAX_MONEY + 1, 1, false), Err(()), "row 14");
+		assert_eq!(fees(&money, 0, 1, MAX_MONEY + 1, false), Err(()), "row 15");
+		assert_eq!(fees(&money, 0, u64::MAX, u64::MAX, false), Err(()), "row 16");
 	}
 }
