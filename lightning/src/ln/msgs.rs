@@ -3559,6 +3559,48 @@ impl Readable for OnionPacket {
 	}
 }
 
+/// The TLV types [`UpdateAddHTLC`]'s codec knows. Kept with the codec below.
+const UPDATE_ADD_HTLC_KNOWN_TLV_TYPES: [u64; 4] = [0, 65537, 75537, 106823];
+
+/// The largest encoding of an [`UpdateAddHTLC`] without custom records: every optional record
+/// set, the skimmed fee at its full eight bytes.
+const UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS: usize = 1512;
+
+impl UpdateAddHTLC {
+	/// Checks that `custom_tlvs` can be sent as [`Self::custom_tlvs`]: strictly ascending types,
+	/// all odd, none one this message already defines, and a total that still lets the message
+	/// (with its two-byte type) fit in a Lightning message.
+	///
+	/// Blocknil patch (blip36-c9).
+	pub(crate) fn check_custom_tlvs(custom_tlvs: &[(u64, Vec<u8>)]) -> Result<(), &'static str> {
+		let mut prev_type = None;
+		let mut len = 0usize;
+		for (typ, value) in custom_tlvs {
+			if typ % 2 == 0 {
+				return Err("Custom update_add_htlc TLVs must have odd types");
+			}
+			if UPDATE_ADD_HTLC_KNOWN_TLV_TYPES.contains(typ) {
+				return Err("Custom update_add_htlc TLVs must not use a type the message defines");
+			}
+			if prev_type.map_or(false, |prev| prev >= *typ) {
+				return Err("Custom update_add_htlc TLVs must be in strictly ascending type order");
+			}
+			prev_type = Some(*typ);
+			let value_len = value.len() as u64;
+			len = len
+				.saturating_add(BigSize(*typ).serialized_length())
+				.saturating_add(BigSize(value_len).serialized_length())
+				.saturating_add(value.len());
+		}
+		let max_len = crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN
+			- 2 - UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS;
+		if len > max_len {
+			return Err("Custom update_add_htlc TLVs are too large to fit in the message");
+		}
+		Ok(())
+	}
+}
+
 // Blocknil patch (blip36-c7): written by hand rather than with `impl_writeable_msg!` so that
 // `custom_tlvs`, unknown odd records, are kept on read and written back in type order among the
 // known ones. Without custom records, the encoding is byte-for-byte the macro's.
@@ -7359,6 +7401,58 @@ mod tests {
 		let read: msgs::UpdateAddHTLC =
 			LengthReadable::read_from_fixed_length_buffer(&mut &encoded_without[..]).unwrap();
 		assert_eq!(read, msg_without);
+	}
+
+	#[test]
+	fn update_add_htlc_check_custom_tlvs() {
+		// Blocknil patch (blip36-c9): the records the forward API accepts. The size limit is the
+		// one at which a message with every known record set fills a Lightning message exactly.
+		let secp_ctx = Secp256k1::new();
+		let (_, blinding_point) = get_keys_from!(
+			"0101010101010101010101010101010101010101010101010101010101010101",
+			secp_ctx
+		);
+		let full = msgs::UpdateAddHTLC {
+			blinding_point: Some(blinding_point),
+			skimmed_fee_msat: Some(u64::MAX),
+			hold_htlc: Some(()),
+			accountable: Some(true),
+			..test_update_add_htlc()
+		};
+		assert_eq!(full.encode().len(), super::UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS);
+		// A 41041 record is 3 bytes of type and 3 of length, then the value.
+		let max_value_len = crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN
+			- 2 - super::UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS
+			- 6;
+		let largest = vec![(41041, vec![0; max_value_len])];
+		assert_eq!(msgs::UpdateAddHTLC::check_custom_tlvs(&largest), Ok(()));
+		let msg = msgs::UpdateAddHTLC { custom_tlvs: largest, ..full.clone() };
+		assert_eq!(msg.encode().len() + 2, crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN);
+		let too_large = vec![(41041, vec![0; max_value_len + 1])];
+		assert!(msgs::UpdateAddHTLC::check_custom_tlvs(&too_large).is_err());
+
+		assert_eq!(msgs::UpdateAddHTLC::check_custom_tlvs(&[]), Ok(()));
+		assert_eq!(
+			msgs::UpdateAddHTLC::check_custom_tlvs(&[(1, vec![]), (41041, vec![1])]),
+			Ok(())
+		);
+		assert!(msgs::UpdateAddHTLC::check_custom_tlvs(&[(41040, vec![1])]).is_err());
+		assert!(
+			msgs::UpdateAddHTLC::check_custom_tlvs(&[(41043, vec![]), (41041, vec![])]).is_err()
+		);
+		assert!(
+			msgs::UpdateAddHTLC::check_custom_tlvs(&[(41041, vec![]), (41041, vec![])]).is_err()
+		);
+		// Every type the codec knows is refused, and the codec does read each of them as its own
+		// field, not as a custom record.
+		for typ in super::UPDATE_ADD_HTLC_KNOWN_TLV_TYPES {
+			assert!(msgs::UpdateAddHTLC::check_custom_tlvs(&[(typ, vec![])]).is_err());
+		}
+		let encoded = full.encode();
+		let read: msgs::UpdateAddHTLC =
+			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+		assert!(read.custom_tlvs.is_empty());
+		assert_eq!(read, full);
 	}
 
 	#[test]

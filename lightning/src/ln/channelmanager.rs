@@ -418,6 +418,17 @@ pub struct PendingHTLCInfo {
 	/// An experimental field indicating whether our node's reputation would be held accountable
 	/// for the timely resolution of the received HTLC.
 	pub incoming_accountable: bool,
+	/// `update_add_htlc` records beyond the ones LDK knows ([`msgs::UpdateAddHTLC::custom_tlvs`]).
+	///
+	/// If this is a payment for forwarding, these are the records to send to the next hop, set by
+	/// [`ChannelManager::forward_intercepted_htlc_with_custom_tlvs`]. The ones the inbound HTLC
+	/// carried are never passed on.
+	///
+	/// If this is a received payment, these are the records the inbound HTLC carried.
+	///
+	/// Blocknil patch (blip36-c9): bLIP-36's `funding_fee` (type 41041) is sent on a forward
+	/// and read on receipt this way.
+	pub update_add_custom_tlvs: Vec<(u64, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug)] // See FundedChannel::revoke_and_ack for why, tl;dr: Rust bug
@@ -578,6 +589,9 @@ struct ClaimableHTLC {
 	onion_payload: OnionPayload,
 	/// The extra fee our counterparty skimmed off the top of this HTLC.
 	counterparty_skimmed_fee_msat: Option<u64>,
+	/// Blocknil patch (blip36-c9): the records beyond the known ones this HTLC's
+	/// `update_add_htlc` carried, see [`PendingHTLCInfo::update_add_custom_tlvs`].
+	update_add_custom_tlvs: Vec<(u64, Vec<u8>)>,
 }
 
 impl HasMppPart for ClaimableHTLC {
@@ -5653,7 +5667,7 @@ impl<
 				let current_height: u32 = self.best_block.read().unwrap().height;
 				create_recv_pending_htlc_info(decoded_hop, shared_secret, msg.payment_hash,
 					msg.amount_msat, msg.cltv_expiry, None, allow_underpay, msg.skimmed_fee_msat,
-					msg.accountable.unwrap_or(false), current_height)
+					msg.custom_tlvs.clone(), msg.accountable.unwrap_or(false), current_height)
 			},
 			onion_utils::Hop::Forward { .. } | onion_utils::Hop::BlindedForward { .. } => {
 				create_fwd_pending_htlc_info(msg, decoded_hop, shared_secret, next_packet_pubkey_opt)
@@ -7742,6 +7756,32 @@ impl<
 		&self, intercept_id: InterceptId, next_hop_channel_id: &ChannelId, next_node_id: PublicKey,
 		amt_to_forward_msat: u64,
 	) -> Result<(), APIError> {
+		self.forward_intercepted_htlc_with_custom_tlvs(
+			intercept_id,
+			next_hop_channel_id,
+			next_node_id,
+			amt_to_forward_msat,
+			Vec::new(),
+		)
+	}
+
+	/// Forwards an intercepted HTLC as [`Self::forward_intercepted_htlc`] does, with `custom_tlvs`
+	/// as records beyond the ones LDK knows on the `update_add_htlc` sent to the next hop (see
+	/// [`msgs::UpdateAddHTLC::custom_tlvs`]), and on every retransmission of it.
+	///
+	/// `custom_tlvs` must be in strictly ascending type order, every type odd and none of them
+	/// a type `update_add_htlc` already defines, and small enough for the message to fit in a
+	/// Lightning message. Otherwise this returns [`APIError::APIMisuseError`] and the HTLC stays
+	/// intercepted.
+	///
+	/// Blocknil patch (blip36-c9): bLIP-36 has the provider set `funding_fee` (type 41041) on
+	/// every part of a payment it relays after funding the channel.
+	pub fn forward_intercepted_htlc_with_custom_tlvs(
+		&self, intercept_id: InterceptId, next_hop_channel_id: &ChannelId, next_node_id: PublicKey,
+		amt_to_forward_msat: u64, custom_tlvs: Vec<(u64, Vec<u8>)>,
+	) -> Result<(), APIError> {
+		msgs::UpdateAddHTLC::check_custom_tlvs(&custom_tlvs)
+			.map_err(|err| APIError::APIMisuseError { err: err.to_owned() })?;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
 		let outbound_scid_alias = {
@@ -7823,6 +7863,7 @@ impl<
 			skimmed_fee_msat: if skimmed_fee_msat == 0 { None } else { Some(skimmed_fee_msat) },
 			outgoing_amt_msat: amt_to_forward_msat,
 			routing,
+			update_add_custom_tlvs: custom_tlvs,
 			..payment.forward_info
 		};
 
@@ -8542,6 +8583,7 @@ impl<
 								Some(phantom_shared_secret),
 								false,
 								None,
+								Vec::new(),
 								incoming_accountable,
 								current_height,
 							);
@@ -8667,6 +8709,7 @@ impl<
 								routing,
 								skimmed_fee_msat,
 								incoming_accountable,
+								update_add_custom_tlvs,
 								..
 							},
 						..
@@ -8765,7 +8808,7 @@ impl<
 						*skimmed_fee_msat,
 						next_blinding_point,
 						*incoming_accountable,
-						Vec::new(),
+						update_add_custom_tlvs.clone(),
 						&self.fee_estimator,
 						&&logger,
 					) {
@@ -9004,6 +9047,12 @@ impl<
 						payment_id: Some(
 							claimable_payment.inbound_payment_id(&self.inbound_payment_id_secret),
 						),
+						update_add_custom_tlvs: claimable_payment
+							.htlcs
+							.iter()
+							.filter(|htlc| !htlc.update_add_custom_tlvs.is_empty())
+							.map(|htlc| htlc.update_add_custom_tlvs.clone())
+							.collect(),
 					},
 					None,
 				));
@@ -9039,6 +9088,7 @@ impl<
 								incoming_amt_msat,
 								outgoing_amt_msat,
 								skimmed_fee_msat,
+								update_add_custom_tlvs,
 								..
 							},
 						..
@@ -9150,6 +9200,7 @@ impl<
 						},
 						onion_payload,
 						counterparty_skimmed_fee_msat: skimmed_fee_msat,
+						update_add_custom_tlvs,
 					};
 
 					macro_rules! fail_htlc {
@@ -18770,6 +18821,7 @@ impl_writeable_tlv_based!(PendingHTLCInfo, {
 	(9, incoming_amt_msat, option),
 	(10, skimmed_fee_msat, option),
 	(11, incoming_accountable, (default_value, false)),
+	(410411, update_add_custom_tlvs, optional_vec), // Blocknil patch (blip36-c9)
 });
 
 impl Writeable for HTLCFailureMsg {
@@ -18890,6 +18942,7 @@ fn write_claimable_htlc<W: Writer>(
 		(6, htlc.mpp_part.cltv_expiry, required),
 		(8, keysend_preimage, option),
 		(10, htlc.counterparty_skimmed_fee_msat, option),
+		(410411, htlc.update_add_custom_tlvs, optional_vec), // Blocknil patch (blip36-c9)
 	});
 	Ok(())
 }
@@ -18907,6 +18960,7 @@ impl Readable for (ClaimableHTLC, u64) {
 			(6, cltv_expiry, required),
 			(8, keysend_preimage, option),
 			(10, counterparty_skimmed_fee_msat, option),
+			(410411, update_add_custom_tlvs, optional_vec), // Blocknil patch (blip36-c9)
 		});
 		let payment_data: Option<msgs::FinalOnionHopData> = payment_data_opt;
 		let value = value_ser.0.unwrap();
@@ -18930,6 +18984,7 @@ impl Readable for (ClaimableHTLC, u64) {
 			},
 			onion_payload,
 			counterparty_skimmed_fee_msat,
+			update_add_custom_tlvs: update_add_custom_tlvs.unwrap_or_default(),
 		}, total_msat.0.expect("required field")))
 	}
 }
@@ -22764,7 +22819,7 @@ mod tests {
 		if let Err(crate::ln::channelmanager::InboundHTLCErr { reason, .. }) =
 			create_recv_pending_htlc_info(hop_data, [0; 32], PaymentHash([0; 32]),
 				sender_intended_amt_msat - extra_fee_msat - 1, 42, None, true, Some(extra_fee_msat),
-				false, current_height)
+				Vec::new(), false, current_height)
 		{
 			assert_eq!(reason, LocalHTLCFailureReason::FinalIncorrectHTLCAmount);
 		} else { panic!(); }
@@ -22787,7 +22842,7 @@ mod tests {
 		let current_height: u32 = node[0].node.best_block.read().unwrap().height;
 		assert!(create_recv_pending_htlc_info(hop_data, [0; 32], PaymentHash([0; 32]),
 			sender_intended_amt_msat - extra_fee_msat, 42, None, true, Some(extra_fee_msat),
-			false, current_height).is_ok());
+			Vec::new(), false, current_height).is_ok());
 	}
 
 	#[test]
@@ -22812,7 +22867,7 @@ mod tests {
 				custom_tlvs: Vec::new(),
 			},
 			shared_secret: SharedSecret::from_bytes([0; 32]),
-		}, [0; 32], PaymentHash([0; 32]), 100, TEST_FINAL_CLTV + 1, None, true, None, false, current_height);
+		}, [0; 32], PaymentHash([0; 32]), 100, TEST_FINAL_CLTV + 1, None, true, None, Vec::new(), false, current_height);
 
 		// Should not return an error as this condition:
 		// https://github.com/lightning/bolts/blob/4dcc377209509b13cf89a4b91fde7d478f5b46d8/04-onion-routing.md?plain=1#L334

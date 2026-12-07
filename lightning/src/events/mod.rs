@@ -1173,6 +1173,18 @@ pub enum Event {
 		///
 		/// Only filled in for payments received on LDK versions 0.1 and higher.
 		payment_id: Option<PaymentId>,
+		/// For each part (HTLC) of this payment whose `update_add_htlc` carried records beyond
+		/// the ones LDK knows ([`msgs::UpdateAddHTLC::custom_tlvs`]), those records. Parts that
+		/// carried none are left out.
+		///
+		/// Unlike [`RecipientOnionFields::custom_tlvs`], these are set by our channel
+		/// counterparty, not by the sender, and nothing authenticates them.
+		///
+		/// Blocknil patch (blip36-c9): bLIP-36's receiver reads `funding_fee` (type 41041) here.
+		/// Empty in events written by a build without this patch.
+		///
+		/// [`msgs::UpdateAddHTLC::custom_tlvs`]: crate::ln::msgs::UpdateAddHTLC::custom_tlvs
+		update_add_custom_tlvs: Vec<Vec<(u64, Vec<u8>)>>,
 	},
 	/// Indicates a payment has been claimed and we've received money!
 	///
@@ -2205,6 +2217,7 @@ impl Writeable for Event {
 				ref claim_deadline,
 				ref onion_fields,
 				ref payment_id,
+				ref update_add_custom_tlvs,
 			} => {
 				1u8.write(writer)?;
 				let mut payment_secret = None;
@@ -2271,6 +2284,7 @@ impl Writeable for Event {
 					(11, payment_context, option),
 					(13, payment_id, option),
 					(15, *receiving_channel_ids, optional_vec),
+					(410411, *update_add_custom_tlvs, optional_vec), // Blocknil patch (blip36-c9)
 				});
 			},
 			&Event::PaymentSent {
@@ -2766,6 +2780,7 @@ impl MaybeReadable for Event {
 					let mut payment_context = None;
 					let mut payment_id = None;
 					let mut receiving_channel_ids_opt = None;
+					let mut update_add_custom_tlvs: Option<Vec<Vec<(u64, Vec<u8>)>>> = None;
 					read_tlv_fields!(reader, {
 						(0, payment_hash, required),
 						(1, receiver_node_id, option),
@@ -2781,6 +2796,7 @@ impl MaybeReadable for Event {
 						(11, payment_context, option),
 						(13, payment_id, option),
 						(15, receiving_channel_ids_opt, optional_vec),
+						(410411, update_add_custom_tlvs, optional_vec), // Blocknil patch (blip36-c9)
 					});
 					let purpose = match payment_secret {
 						Some(secret) => {
@@ -2811,6 +2827,7 @@ impl MaybeReadable for Event {
 						claim_deadline,
 						onion_fields,
 						payment_id,
+						update_add_custom_tlvs: update_add_custom_tlvs.unwrap_or_default(),
 					}))
 				};
 				f()

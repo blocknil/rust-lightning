@@ -6290,3 +6290,203 @@ fn bolt11_multi_node_mpp_with_retry() {
 		panic!("{payment_sent_b:?}");
 	}
 }
+
+/// The `update_add_custom_tlvs` of the single `PaymentClaimable` event pending on `node`.
+#[cfg(test)]
+fn claimable_update_add_custom_tlvs(
+	node: &Node, payment_hash: PaymentHash,
+) -> Vec<Vec<(u64, Vec<u8>)>> {
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	match &events[0] {
+		Event::PaymentClaimable { payment_hash: hash, update_add_custom_tlvs, .. } => {
+			assert_eq!(*hash, payment_hash);
+			update_add_custom_tlvs.clone()
+		},
+		event => panic!("Unexpected event {event:?}"),
+	}
+}
+
+#[test]
+fn intercepted_htlc_forwarded_with_custom_tlvs() {
+	// Blocknil patch (blip36-c9): an intercepted HTLC forwarded with records beyond the ones
+	// `update_add_htlc` defines (bLIP-36's `funding_fee`, type 41041) carries them to the next
+	// hop, which lists them on its `PaymentClaimable`. Records the API can't send are refused,
+	// and the HTLC stays intercepted.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut intercept_config = test_default_channel_config();
+	intercept_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+	let configs = [None, Some(intercept_config), None];
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &configs);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+	let chan_bc = create_announced_chan_between_nodes(&nodes, 1, 2).2;
+
+	let amt_msat = 100_000;
+	let intercept_scid = nodes[1].node.get_intercept_scid();
+	let payment_params = PaymentParameters::from_node_id(node_c_id, TEST_FINAL_CLTV)
+		.with_route_hints(vec![RouteHint(vec![RouteHintHop {
+			src_node_id: node_b_id,
+			short_channel_id: intercept_scid,
+			fees: RoutingFees { base_msat: 1000, proportional_millionths: 0 },
+			cltv_expiry_delta: MIN_CLTV_EXPIRY_DELTA,
+			htlc_minimum_msat: None,
+			htlc_maximum_msat: None,
+		}])])
+		.unwrap()
+		.with_bolt11_features(nodes[2].node.bolt11_invoice_features())
+		.unwrap();
+	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amt_msat);
+	let route = get_route(&nodes[0], &route_params).unwrap();
+	let (hash, payment_secret, _) =
+		nodes[2].node.create_inbound_payment(Some(amt_msat), 60 * 60, None, None).unwrap();
+	let onion = RecipientOnionFields::secret_only(payment_secret, amt_msat);
+	nodes[0].node.send_payment_with_route(route, hash, onion, PaymentId(hash.0)).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let payment_event = SendEvent::from_node(&nodes[0]);
+	nodes[1].node.handle_update_add_htlc(node_a_id, &payment_event.msgs[0]);
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &payment_event.commitment_msg, false, true);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	let intercept_id = match &nodes[1].node.get_and_clear_pending_events()[..] {
+		[Event::HTLCIntercepted { intercept_id, .. }] => *intercept_id,
+		events => panic!("Unexpected events {events:?}"),
+	};
+
+	let mut funding_fee = 1_000u64.to_be_bytes().to_vec();
+	funding_fee.extend_from_slice(&[0x24; 32]);
+	let refused: [Vec<(u64, Vec<u8>)>; 5] = [
+		vec![(41040, funding_fee.clone())],
+		vec![(65537, funding_fee.clone())],
+		vec![(41043, vec![1]), (41041, funding_fee.clone())],
+		vec![(41041, vec![1]), (41041, funding_fee.clone())],
+		vec![(41041, vec![0; 64_016])],
+	];
+	for custom_tlvs in refused {
+		let res = nodes[1].node.forward_intercepted_htlc_with_custom_tlvs(
+			intercept_id,
+			&chan_bc,
+			node_c_id,
+			amt_msat,
+			custom_tlvs,
+		);
+		assert!(matches!(res, Err(APIError::APIMisuseError { .. })), "{res:?}");
+		assert!(nodes[1].node.is_intercepted_htlc_pending(intercept_id));
+	}
+
+	let custom_tlvs = vec![(41041, funding_fee), (65539, vec![7])];
+	nodes[1]
+		.node
+		.forward_intercepted_htlc_with_custom_tlvs(
+			intercept_id,
+			&chan_bc,
+			node_c_id,
+			amt_msat,
+			custom_tlvs.clone(),
+		)
+		.unwrap();
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	check_added_monitors(&nodes[1], 1);
+	let payment_event = SendEvent::from_node(&nodes[1]);
+	assert_eq!(payment_event.msgs[0].custom_tlvs, custom_tlvs);
+	nodes[2].node.handle_update_add_htlc(node_b_id, &payment_event.msgs[0]);
+	do_commitment_signed_dance(&nodes[2], &nodes[1], &payment_event.commitment_msg, false, true);
+	expect_and_process_pending_htlcs(&nodes[2], false);
+	assert_eq!(claimable_update_add_custom_tlvs(&nodes[2], hash), vec![custom_tlvs]);
+
+	let preimage =
+		nodes[2].node.get_payment_preimage_decrypt_metadata(hash, payment_secret, None).unwrap();
+	claim_payment(&nodes[0], &[&nodes[1], &nodes[2]], preimage);
+}
+
+#[test]
+fn update_add_custom_tlvs_received_not_relayed() {
+	// Blocknil patch (blip36-c9): records beyond the known ones on an inbound `update_add_htlc`
+	// reach the recipient's `PaymentClaimable`, also when it reloads with the event pending,
+	// and a forwarding node doesn't pass them on.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let persister;
+	let chain_monitor;
+	let node_b_reload;
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let mut nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let chan_ab = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+	create_announced_chan_between_nodes(&nodes, 1, 2);
+	// A first payment over both channels, so that a reconnect resends no `channel_ready`.
+	send_payment(&nodes[0], &[&nodes[1], &nodes[2]], 1_000_000);
+	let custom_tlvs = vec![(41041, vec![0x42; 40])];
+	let set_custom_tlvs = |nodes: &Vec<Node>, payment_hash: &PaymentHash| {
+		let mut per_peer_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, chan_ab);
+		let chan = chan.as_funded_mut().unwrap();
+		chan.set_outbound_htlc_custom_tlvs(payment_hash, custom_tlvs.clone());
+	};
+
+	// Node B receives: the records are listed, and again after a reload of B with the event
+	// still pending.
+	let amt_msat = 100_000;
+	let (route, hash_b, preimage_b, secret_b) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], amt_msat);
+	let onion = RecipientOnionFields::secret_only(secret_b, amt_msat);
+	nodes[0].node.send_payment_with_route(route, hash_b, onion, PaymentId(hash_b.0)).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	set_custom_tlvs(&nodes, &hash_b);
+	let payment_event = SendEvent::from_node(&nodes[0]);
+	assert!(payment_event.msgs[0].custom_tlvs.is_empty());
+	// The test helper set them after the first message was built: it is retransmitted with them.
+	nodes[0].node.peer_disconnected(nodes[1].node.get_our_node_id());
+	nodes[1].node.peer_disconnected(nodes[0].node.get_our_node_id());
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.pending_htlc_adds.1 = 1;
+	reconnect_nodes(reconnect_args);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	let node_b_ser = nodes[1].node.encode();
+	assert_eq!(claimable_update_add_custom_tlvs(&nodes[1], hash_b), vec![custom_tlvs.clone()]);
+	nodes[0].node.peer_disconnected(nodes[1].node.get_our_node_id());
+	nodes[2].node.peer_disconnected(nodes[1].node.get_our_node_id());
+	let chan_ids = nodes[1].node.list_channels().iter().map(|c| c.channel_id).collect::<Vec<_>>();
+	let mons = chan_ids.iter().map(|id| get_monitor!(nodes[1], *id).encode()).collect::<Vec<_>>();
+	let mons = mons.iter().map(|m| &m[..]).collect::<Vec<_>>();
+	reload_node!(nodes[1], &node_b_ser, &mons, persister, chain_monitor, node_b_reload);
+	assert_eq!(claimable_update_add_custom_tlvs(&nodes[1], hash_b), vec![custom_tlvs.clone()]);
+	reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
+	reconnect_nodes(ReconnectArgs::new(&nodes[1], &nodes[2]));
+	nodes[1].node.claim_funds(preimage_b);
+	expect_payment_claimed!(nodes[1], hash_b, amt_msat);
+	check_added_monitors(&nodes[1], 1);
+	let fulfill = get_htlc_update_msgs(&nodes[1], &nodes[0].node.get_our_node_id());
+	nodes[0].node.handle_update_fulfill_htlc(
+		nodes[1].node.get_our_node_id(),
+		fulfill.update_fulfill_htlcs[0].clone(),
+	);
+	do_commitment_signed_dance(&nodes[0], &nodes[1], &fulfill.commitment_signed, false, false);
+	expect_payment_sent(&nodes[0], preimage_b, None, true, true);
+
+	// Node B forwards to C: the records stop at B.
+	let (route, hash_c, preimage_c, secret_c) =
+		get_route_and_payment_hash!(nodes[0], nodes[2], amt_msat);
+	let onion = RecipientOnionFields::secret_only(secret_c, amt_msat);
+	nodes[0].node.send_payment_with_route(route, hash_c, onion, PaymentId(hash_c.0)).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	set_custom_tlvs(&nodes, &hash_c);
+	nodes[0].node.peer_disconnected(nodes[1].node.get_our_node_id());
+	nodes[1].node.peer_disconnected(nodes[0].node.get_our_node_id());
+	nodes[0].node.get_and_clear_pending_msg_events();
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.pending_htlc_adds.1 = 1;
+	reconnect_nodes(reconnect_args);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	check_added_monitors(&nodes[1], 1);
+	let forward = SendEvent::from_node(&nodes[1]);
+	assert!(forward.msgs[0].custom_tlvs.is_empty());
+	nodes[2].node.handle_update_add_htlc(nodes[1].node.get_our_node_id(), &forward.msgs[0]);
+	do_commitment_signed_dance(&nodes[2], &nodes[1], &forward.commitment_msg, false, true);
+	expect_and_process_pending_htlcs(&nodes[2], false);
+	assert!(claimable_update_add_custom_tlvs(&nodes[2], hash_c).is_empty());
+	claim_payment(&nodes[0], &[&nodes[1], &nodes[2]], preimage_c);
+}
