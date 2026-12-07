@@ -3684,13 +3684,23 @@ fn outbound_htlc_custom_tlvs_retransmitted_after_reload_of_both() {
 
 #[test]
 fn holding_cell_htlc_custom_tlvs_sent_when_freed() {
+	do_holding_cell_htlc_custom_tlvs_sent_when_freed(false);
+	do_holding_cell_htlc_custom_tlvs_sent_when_freed(true);
+}
+
+fn do_holding_cell_htlc_custom_tlvs_sent_when_freed(reload_sender: bool) {
 	// Blocknil patch (blip36-c8): an HTLC added while we await the peer's `revoke_and_ack` waits
 	// in the holding cell with its `update_add_htlc` records beyond the known ones, and the
-	// `update_add_htlc` sent when the cell is freed carries them.
+	// `update_add_htlc` sent when the cell is freed carries them. With `reload_sender`, the sender
+	// reloads while the HTLC is in the cell, and the peer's `revoke_and_ack` that frees it is the
+	// one resent after the reconnect.
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let persister;
+	let chain_monitor;
+	let node_a_reload;
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
-	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
 	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
@@ -3706,7 +3716,7 @@ fn holding_cell_htlc_custom_tlvs_sent_when_freed() {
 	nodes[1].node.handle_update_add_htlc(node_a_id, &updates_1.update_add_htlcs[0]);
 	nodes[1].node.handle_commitment_signed_batch_test(node_a_id, &updates_1.commitment_signed);
 	check_added_monitors(&nodes[1], 1);
-	let (raa_b, cs_b) = get_revoke_commit_msgs(&nodes[1], &node_a_id);
+	let (mut raa_b, mut cs_b) = get_revoke_commit_msgs(&nodes[1], &node_a_id);
 
 	// Node A awaits B's `revoke_and_ack`, so the second payment goes to the holding cell.
 	let (route_2, payment_hash_2, payment_preimage_2, payment_secret_2) =
@@ -3722,6 +3732,39 @@ fn holding_cell_htlc_custom_tlvs_sent_when_freed() {
 		let mut peer_state_lock;
 		let chan = get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, chan_id);
 		chan.as_funded_mut().unwrap().set_outbound_htlc_custom_tlvs(&payment_hash_2, custom_tlvs.clone());
+	}
+
+	if reload_sender {
+		// B's `revoke_and_ack` and `commitment_signed` never reach A, which reloads. On the
+		// reconnect B resends them, and A has nothing to resend.
+		nodes[0].node.peer_disconnected(node_b_id);
+		nodes[1].node.peer_disconnected(node_a_id);
+		let monitor_a = get_monitor!(nodes[0], chan_id).encode();
+		let node_a_ser = nodes[0].node.encode();
+		reload_node!(nodes[0], node_a_ser, &[&monitor_a], persister, chain_monitor, node_a_reload);
+		let init_b = msgs::Init {
+			features: nodes[1].node.init_features(),
+			networks: None,
+			remote_network_address: None,
+		};
+		nodes[0].node.peer_connected(node_b_id, &init_b, true).unwrap();
+		let reestablish_a = get_chan_reestablish_msgs!(nodes[0], nodes[1]);
+		let init_a = msgs::Init {
+			features: nodes[0].node.init_features(),
+			networks: None,
+			remote_network_address: None,
+		};
+		nodes[1].node.peer_connected(node_a_id, &init_a, false).unwrap();
+		let reestablish_b = get_chan_reestablish_msgs!(nodes[1], nodes[0]);
+		nodes[1].node.handle_channel_reestablish(node_a_id, &reestablish_a[0]);
+		let resent_by_b = handle_chan_reestablish_msgs!(nodes[1], nodes[0]);
+		nodes[0].node.handle_channel_reestablish(node_b_id, &reestablish_b[0]);
+		let resent_by_a = handle_chan_reestablish_msgs!(nodes[0], nodes[1]);
+		assert!(resent_by_a.1.is_none() && resent_by_a.2.is_none());
+		raa_b = resent_by_b.1.unwrap();
+		let update_b = resent_by_b.2.unwrap();
+		assert!(update_b.update_add_htlcs.is_empty());
+		cs_b = update_b.commitment_signed;
 	}
 
 	// B's `revoke_and_ack` frees the cell.
