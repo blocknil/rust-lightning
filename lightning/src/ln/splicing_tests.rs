@@ -20192,11 +20192,14 @@ fn blip36_tx_abort_with_no_splice_pending_is_not_echoed() {
 // The liquidity-ads tests' channel: node 0 opens it zero-reserve for node 1, and node 1, not a
 // trusted peer, keeps the usual 1% for node 0. So the two reserves differ, and reading the other
 // side's fields gives the wrong one.
+#[cfg(test)]
 const LIQUIDITY_ADS_CHANNEL_VALUE_SAT: u64 = 100_000;
+#[cfg(test)]
 const LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT: u64 = 354;
 
 // A node's view of the channel: (holder dust, counterparty dust, holder-selected reserve,
 // counterparty-selected reserve).
+#[cfg(test)]
 fn liquidity_ads_reserve_view(
 	node: &Node<'_, '_, '_>, counterparty: &Node<'_, '_, '_>, channel_id: ChannelId,
 ) -> (u64, u64, u64, u64) {
@@ -20214,6 +20217,7 @@ fn liquidity_ads_reserve_view(
 
 // Opens the liquidity-ads tests' channel, with node 1's dust limit set to `node_1_dust_limit_sat`
 // on both nodes' views of it.
+#[cfg(test)]
 fn open_liquidity_ads_channel<'a, 'b, 'c>(
 	nodes: &Vec<Node<'a, 'b, 'c>>, node_1_dust_limit_sat: u64,
 ) -> ChannelId {
@@ -20373,6 +20377,7 @@ fn test_liquidity_ads_splice_reserve_matches_ldk_on_both_sides() {
 	assert_ne!(from_seller(before_0), from_buyer(before_0));
 }
 
+#[cfg(test)]
 fn do_test_liquidity_ads_can_buy_at_ldk_boundary(node_0_buys: bool, splice_passes: bool) {
 	// can_buy, fed the buyer's floor balance and the reserve from splice_reserve_sat (by either
 	// side's fields), allows exactly what LDK's own splice validation allows: at its largest
