@@ -958,6 +958,16 @@ mod tests {
 		assert_eq!(fees(&money, 0, MAX_MONEY + 1, 1, false), Err(()), "row 14");
 		assert_eq!(fees(&money, 0, 1, MAX_MONEY + 1, false), Err(()), "row 15");
 		assert_eq!(fees(&money, 0, u64::MAX, u64::MAX, false), Err(()), "row 16");
+
+		// 17: catches rounding the sum once instead of each part on its own, with ordinary
+		// values. The parts are 333.666 (mining) and 3.9999 + 7 (service): each rounded down
+		// they total 343; their sum, 344.67, rounded down once would be 344.
+		let row_17 = fees(&rate(333, 3, 7, 0), 1_002, 13_333, 13_333, false).unwrap();
+		assert_eq!(
+			(row_17.mining_sat(), row_17.service_sat(), row_17.total_sat()),
+			(333, 10, 343),
+			"row 17"
+		);
 	}
 
 	// The node key of bolts#1153's `liquidity-ads.json`, which eclair's tests also use.
