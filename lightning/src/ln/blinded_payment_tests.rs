@@ -1849,6 +1849,7 @@ fn update_add_msg(
 		blinding_point,
 		hold_htlc: None,
 		accountable: None,
+		custom_tlvs: Vec::new(),
 	}
 }
 
