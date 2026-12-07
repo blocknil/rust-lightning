@@ -7889,8 +7889,8 @@ impl<
 		self.pending_intercepted_htlcs.lock().unwrap().contains_key(&intercept_id)
 	}
 
-	/// Returns the onion and blinding point the intercepted HTLC indicated by `intercept_id` would
-	/// carry to the next hop if forwarded with [`Self::forward_intercepted_htlc`], or `None` once it
+	/// Returns the expiry, onion and blinding point the intercepted HTLC indicated by
+	/// `intercept_id` would carry to the next hop if forwarded with [`Self::forward_intercepted_htlc`], or `None` once it
 	/// has been forwarded or failed, or if no HTLC is held under `intercept_id`.
 	///
 	/// Every HTLC held for forwarding counts, including one held for an async payment until the
