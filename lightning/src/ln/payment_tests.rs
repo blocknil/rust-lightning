@@ -6361,9 +6361,9 @@ fn intercepted_htlc_forwarded_with_custom_tlvs() {
 	let refused: [Vec<(u64, Vec<u8>)>; 5] = [
 		vec![(41040, funding_fee.clone())],
 		vec![(65537, funding_fee.clone())],
-		vec![(41043, vec![1]), (41041, funding_fee.clone())],
-		vec![(41041, vec![1]), (41041, funding_fee.clone())],
-		vec![(41041, vec![0; 64_016])],
+		vec![(41041, vec![1])],
+		vec![(41041, funding_fee.clone()), (41041, funding_fee.clone())],
+		vec![(41041, funding_fee.clone()), (65539, vec![7])],
 	];
 	for custom_tlvs in refused {
 		let res = nodes[1].node.forward_intercepted_htlc_with_custom_tlvs(
@@ -6377,7 +6377,7 @@ fn intercepted_htlc_forwarded_with_custom_tlvs() {
 		assert!(nodes[1].node.is_intercepted_htlc_pending(intercept_id));
 	}
 
-	let custom_tlvs = vec![(41041, funding_fee), (65539, vec![7])];
+	let custom_tlvs = vec![(41041, funding_fee)];
 	nodes[1]
 		.node
 		.forward_intercepted_htlc_with_custom_tlvs(

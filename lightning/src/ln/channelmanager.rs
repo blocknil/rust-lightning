@@ -7769,10 +7769,9 @@ impl<
 	/// as records beyond the ones LDK knows on the `update_add_htlc` sent to the next hop (see
 	/// [`msgs::UpdateAddHTLC::custom_tlvs`]), and on every retransmission of it.
 	///
-	/// `custom_tlvs` must be in strictly ascending type order, every type odd and none of them
-	/// a type `update_add_htlc` already defines, and small enough for the message to fit in a
-	/// Lightning message. Otherwise this returns [`APIError::APIMisuseError`] and the HTLC stays
-	/// intercepted.
+	/// `custom_tlvs` must be empty or bLIP-36's `funding_fee` alone, with a value of
+	/// [`msgs::BLIP36_FUNDING_FEE_TLV_LEN`] bytes. Otherwise this returns
+	/// [`APIError::APIMisuseError`] and the HTLC stays intercepted.
 	///
 	/// Blocknil patch (blip36-c9): bLIP-36 has the provider set `funding_fee` (type 41041) on
 	/// every part of a payment it relays after funding the channel.

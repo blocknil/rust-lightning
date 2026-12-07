@@ -759,15 +759,17 @@ pub struct UpdateAddHTLC {
 	///
 	/// [`experimental`]: https://github.com/lightning/blips/blob/master/blip-0004.md
 	pub accountable: Option<bool>,
-	/// TLV records of this message that this implementation doesn't know, as `(type, value)`.
+	/// TLV records of this message beyond the ones LDK knows, as `(type, value)`: either none,
+	/// or bLIP-36's `funding_fee` alone, as `(BLIP36_FUNDING_FEE_TLV_TYPE, value)` with a value
+	/// of [`BLIP36_FUNDING_FEE_TLV_LEN`] bytes.
 	///
-	/// On read, every unknown odd ("it's OK to be odd", BOLT 1) record is kept here instead of
-	/// being dropped, in the order received (ascending type); an unknown even record still fails
-	/// the read. On write, they're written among the known records in type order. So it holds
-	/// only odd types, none of them a type this message knows, ascending and unique.
+	/// On read, a `funding_fee` record is kept here, and one of another length fails the read
+	/// (BOLT 1: a known type of the wrong length). Every other unknown odd record is skipped
+	/// ("it's OK to be odd", BOLT 1), and an unknown even record fails the read. On write, the
+	/// records are written among the known ones in type order.
 	///
-	/// Blocknil patch (blip36-c7): bLIP-36's `funding_fee` (type 41041) travels as such a
-	/// record, and LDK doesn't know it.
+	/// Blocknil patch (blip36-c7): only `funding_fee` is kept, so a peer can't make us store
+	/// other records with every HTLC.
 	pub custom_tlvs: Vec<(u64, Vec<u8>)>,
 }
 
@@ -3559,51 +3561,36 @@ impl Readable for OnionPacket {
 	}
 }
 
-/// The TLV types [`UpdateAddHTLC`]'s codec knows. Kept with the codec below.
-const UPDATE_ADD_HTLC_KNOWN_TLV_TYPES: [u64; 4] = [0, 65537, 75537, 106823];
+/// The TLV type of bLIP-36's `funding_fee` record on [`UpdateAddHTLC`].
+///
+/// Blocknil patch (blip36-c7).
+pub const BLIP36_FUNDING_FEE_TLV_TYPE: u64 = 41041;
 
-/// The largest encoding of an [`UpdateAddHTLC`] without custom records: every optional record
-/// set, the skimmed fee at its full eight bytes.
-const UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS: usize = 1512;
+/// The length of a `funding_fee` record's value: the fee in msat (u64), then the txid of the
+/// funding transaction it pays for (32 bytes).
+///
+/// Blocknil patch (blip36-c7).
+pub const BLIP36_FUNDING_FEE_TLV_LEN: usize = 40;
 
 impl UpdateAddHTLC {
-	/// Checks that `custom_tlvs` can be sent as [`Self::custom_tlvs`]: strictly ascending types,
-	/// all odd, none one this message already defines, and a total that still lets the message
-	/// (with its two-byte type) fit in a Lightning message.
+	/// Checks that `custom_tlvs` can be sent as [`Self::custom_tlvs`]: either none, or a
+	/// `funding_fee` record alone with a value of [`BLIP36_FUNDING_FEE_TLV_LEN`] bytes.
 	///
-	/// Blocknil patch (blip36-c9).
+	/// Blocknil patch (blip36-c7).
 	pub(crate) fn check_custom_tlvs(custom_tlvs: &[(u64, Vec<u8>)]) -> Result<(), &'static str> {
-		let mut prev_type = None;
-		let mut len = 0usize;
-		for (typ, value) in custom_tlvs {
-			if typ % 2 == 0 {
-				return Err("Custom update_add_htlc TLVs must have odd types");
-			}
-			if UPDATE_ADD_HTLC_KNOWN_TLV_TYPES.contains(typ) {
-				return Err("Custom update_add_htlc TLVs must not use a type the message defines");
-			}
-			if prev_type.map_or(false, |prev| prev >= *typ) {
-				return Err("Custom update_add_htlc TLVs must be in strictly ascending type order");
-			}
-			prev_type = Some(*typ);
-			let value_len = value.len() as u64;
-			len = len
-				.saturating_add(BigSize(*typ).serialized_length())
-				.saturating_add(BigSize(value_len).serialized_length())
-				.saturating_add(value.len());
+		match custom_tlvs {
+			[] => Ok(()),
+			[(BLIP36_FUNDING_FEE_TLV_TYPE, value)] if value.len() == BLIP36_FUNDING_FEE_TLV_LEN => {
+				Ok(())
+			},
+			_ => Err("The only custom update_add_htlc TLV is bLIP-36's funding_fee (type 41041), alone, with a 40-byte value"),
 		}
-		let max_len = crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN
-			- 2 - UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS;
-		if len > max_len {
-			return Err("Custom update_add_htlc TLVs are too large to fit in the message");
-		}
-		Ok(())
 	}
 }
 
 // Blocknil patch (blip36-c7): written by hand rather than with `impl_writeable_msg!` so that
-// `custom_tlvs`, unknown odd records, are kept on read and written back in type order among the
-// known ones. Without custom records, the encoding is byte-for-byte the macro's.
+// `custom_tlvs` (bLIP-36's `funding_fee`) are kept on read and written back in type order among
+// the known records. Without custom records, the encoding is byte-for-byte the macro's.
 impl Writeable for UpdateAddHTLC {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		self.channel_id.write(w)?;
@@ -3658,13 +3645,20 @@ impl LengthReadable for UpdateAddHTLC {
 			(75537, hold_htlc, option),
 			(106823, accountable, (option, encoding: (bool, AccountableBool))),
 		}, |typ: u64, reader: &mut FixedLengthReader<_>| -> Result<bool, DecodeError> {
-			// An unknown even record is left to the stream decoder, which refuses it.
-			if typ % 2 == 0 {
+			// Any other unknown record is left to the stream decoder, which skips it if odd and
+			// refuses it if even.
+			if typ != BLIP36_FUNDING_FEE_TLV_TYPE {
 				return Ok(false);
 			}
-			let mut value = Vec::new();
-			reader.read_to_limit(&mut value, u64::MAX)?;
-			custom_tlvs.push((typ, value));
+			// A known type of the wrong length fails the read (BOLT 1), as the stream decoder
+			// does for its own records.
+			let mut value = [0u8; BLIP36_FUNDING_FEE_TLV_LEN];
+			reader.read_exact(&mut value)?;
+			if reader.bytes_remain() {
+				reader.eat_remaining()?;
+				return Err(DecodeError::InvalidValue);
+			}
+			custom_tlvs.push((typ, value.to_vec()));
 			Ok(true)
 		});
 		Ok(Self {
@@ -7363,102 +7357,97 @@ mod tests {
 	}
 
 	#[test]
-	fn update_add_htlc_custom_tlvs_round_trip_in_type_order() {
-		// Unknown odd records below, between and above every known record, with every known
-		// record set: written in ascending type order (the reader refuses any other order), and
-		// read back unchanged.
+	fn update_add_htlc_keeps_only_funding_fee_tlv() {
+		// Blocknil patch (blip36-c7): of the unknown odd records, below, between and above every
+		// known record (all set), only `funding_fee` is kept; the others are skipped. Written
+		// back, the message holds only the known records and `funding_fee`.
 		let secp_ctx = Secp256k1::new();
 		let (_, blinding_point) = get_keys_from!(
 			"0101010101010101010101010101010101010101010101010101010101010101",
 			secp_ctx
 		);
-		let custom_tlvs = vec![
-			(1, vec![1]),
-			(41041, vec![2; 40]),
-			(65539, vec![]),
-			(75539, vec![3; 3]),
-			(106825, vec![4]),
-			(1 << 40 | 1, vec![5; 300]),
-		];
 		let msg = msgs::UpdateAddHTLC {
 			blinding_point: Some(blinding_point),
 			skimmed_fee_msat: Some(1000),
 			hold_htlc: Some(()),
 			accountable: Some(true),
-			custom_tlvs,
+			custom_tlvs: vec![(41041, vec![2; 40])],
 			..test_update_add_htlc()
 		};
-		let encoded = msg.encode();
+		let others = vec![
+			(1, vec![1]),
+			(41039, vec![9; 40]),
+			(65539, vec![]),
+			(75539, vec![3; 3]),
+			(106825, vec![4]),
+			(1 << 40 | 1, vec![5; 300]),
+		];
+		let mut all = msg.custom_tlvs.clone();
+		all.extend_from_slice(&others);
+		all.sort_unstable_by_key(|(typ, _)| *typ);
+		// The writer puts the records it's given among the known ones in type order.
+		let msg_with_others = msgs::UpdateAddHTLC { custom_tlvs: all, ..msg.clone() };
+		let encoded = msg_with_others.encode();
 		let read: msgs::UpdateAddHTLC =
 			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
 		assert_eq!(read, msg);
-		assert_eq!(read.encode(), encoded);
+		assert_eq!(read.encode(), msg.encode());
 
-		// Without custom records the encoding is the one with none of them in it.
+		// Without `funding_fee`, nothing is kept.
 		let msg_without = msgs::UpdateAddHTLC { custom_tlvs: Vec::new(), ..msg.clone() };
-		let encoded_without = msg_without.encode();
-		assert!(encoded_without.len() < encoded.len());
+		let others_only = msgs::UpdateAddHTLC { custom_tlvs: others, ..msg.clone() };
+		let encoded = others_only.encode();
 		let read: msgs::UpdateAddHTLC =
-			LengthReadable::read_from_fixed_length_buffer(&mut &encoded_without[..]).unwrap();
+			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
 		assert_eq!(read, msg_without);
+		assert_eq!(read.encode(), msg_without.encode());
+	}
+
+	#[test]
+	fn update_add_htlc_funding_fee_tlv_of_wrong_length_refused() {
+		// Blocknil patch (blip36-c7): a `funding_fee` value that isn't 40 bytes fails the read
+		// (BOLT 1: a known type of the wrong length), shorter or longer.
+		for len in [0, 8, 39, 41, 1000] {
+			let mut encoded = test_update_add_htlc().encode();
+			encoded.extend_from_slice(&blip36_tlv_record(41041, &vec![1; len]));
+			let res: Result<msgs::UpdateAddHTLC, _> =
+				LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]);
+			assert!(res.is_err(), "{len}");
+			if len > 40 {
+				assert_eq!(res, Err(msgs::DecodeError::InvalidValue));
+			}
+		}
 	}
 
 	#[test]
 	fn update_add_htlc_check_custom_tlvs() {
-		// Blocknil patch (blip36-c9): the records the forward API accepts. The size limit is the
-		// one at which a message with every known record set fills a Lightning message exactly.
-		let secp_ctx = Secp256k1::new();
-		let (_, blinding_point) = get_keys_from!(
-			"0101010101010101010101010101010101010101010101010101010101010101",
-			secp_ctx
-		);
-		let full = msgs::UpdateAddHTLC {
-			blinding_point: Some(blinding_point),
-			skimmed_fee_msat: Some(u64::MAX),
-			hold_htlc: Some(()),
-			accountable: Some(true),
-			..test_update_add_htlc()
-		};
-		assert_eq!(full.encode().len(), super::UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS);
-		// A 41041 record is 3 bytes of type and 3 of length, then the value.
-		let max_value_len = crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN
-			- 2 - super::UPDATE_ADD_HTLC_MAX_LEN_WITHOUT_CUSTOM_TLVS
-			- 6;
-		let largest = vec![(41041, vec![0; max_value_len])];
-		assert_eq!(msgs::UpdateAddHTLC::check_custom_tlvs(&largest), Ok(()));
-		let msg = msgs::UpdateAddHTLC { custom_tlvs: largest, ..full.clone() };
-		assert_eq!(msg.encode().len() + 2, crate::ln::peer_channel_encryptor::LN_MAX_MSG_LEN);
-		let too_large = vec![(41041, vec![0; max_value_len + 1])];
-		assert!(msgs::UpdateAddHTLC::check_custom_tlvs(&too_large).is_err());
-
+		// Blocknil patch (blip36-c7): the forward API accepts no record, or `funding_fee` alone
+		// with a 40-byte value, and nothing else.
+		let funding_fee = vec![0x24; 40];
 		assert_eq!(msgs::UpdateAddHTLC::check_custom_tlvs(&[]), Ok(()));
-		assert_eq!(
-			msgs::UpdateAddHTLC::check_custom_tlvs(&[(1, vec![]), (41041, vec![1])]),
-			Ok(())
-		);
-		assert!(msgs::UpdateAddHTLC::check_custom_tlvs(&[(41040, vec![1])]).is_err());
-		assert!(
-			msgs::UpdateAddHTLC::check_custom_tlvs(&[(41043, vec![]), (41041, vec![])]).is_err()
-		);
-		assert!(
-			msgs::UpdateAddHTLC::check_custom_tlvs(&[(41041, vec![]), (41041, vec![])]).is_err()
-		);
-		// Every type the codec knows is refused, and the codec does read each of them as its own
-		// field, not as a custom record.
-		for typ in super::UPDATE_ADD_HTLC_KNOWN_TLV_TYPES {
-			assert!(msgs::UpdateAddHTLC::check_custom_tlvs(&[(typ, vec![])]).is_err());
+		assert_eq!(msgs::UpdateAddHTLC::check_custom_tlvs(&[(41041, funding_fee.clone())]), Ok(()));
+		let refused: [Vec<(u64, Vec<u8>)>; 8] = [
+			vec![(41041, vec![0x24; 39])],
+			vec![(41041, vec![0x24; 41])],
+			vec![(41043, funding_fee.clone())],
+			vec![(41040, funding_fee.clone())],
+			vec![(65537, funding_fee.clone())],
+			vec![(1, vec![]), (41041, funding_fee.clone())],
+			vec![(41041, funding_fee.clone()), (65539, vec![7])],
+			vec![(41041, funding_fee.clone()), (41041, funding_fee.clone())],
+		];
+		for custom_tlvs in refused {
+			assert!(
+				msgs::UpdateAddHTLC::check_custom_tlvs(&custom_tlvs).is_err(),
+				"{custom_tlvs:?}"
+			);
 		}
-		let encoded = full.encode();
-		let read: msgs::UpdateAddHTLC =
-			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
-		assert!(read.custom_tlvs.is_empty());
-		assert_eq!(read, full);
 	}
 
 	#[test]
 	fn update_add_htlc_unknown_even_tlv_refused() {
 		// An unknown even record is not kept: the read fails ("it's OK to be odd", BOLT 1),
-		// alone and after an unknown odd record that is kept.
+		// alone and after a `funding_fee` record that is kept.
 		let mut encoded = test_update_add_htlc().encode();
 		encoded.extend_from_slice(&blip36_tlv_record(41040, &[1; 8]));
 		let res: Result<msgs::UpdateAddHTLC, _> =
@@ -7466,7 +7455,7 @@ mod tests {
 		assert_eq!(res, Err(msgs::DecodeError::UnknownRequiredFeature));
 
 		let mut encoded = test_update_add_htlc().encode();
-		encoded.extend_from_slice(&blip36_tlv_record(41041, &[1; 8]));
+		encoded.extend_from_slice(&blip36_tlv_record(41041, &[1; 40]));
 		encoded.extend_from_slice(&blip36_tlv_record(41042, &[1; 8]));
 		let res: Result<msgs::UpdateAddHTLC, _> =
 			LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]);
