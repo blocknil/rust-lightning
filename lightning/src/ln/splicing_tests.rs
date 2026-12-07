@@ -384,8 +384,12 @@ pub fn complete_splice_handshake<'a, 'b, 'c, 'd>(
 	initiator.node.handle_stfu(node_id_acceptor, &stfu_ack);
 
 	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, node_id_acceptor);
+	// LDK neither buys nor sells inbound liquidity (liquidity ads) in a splice yet: it sends no
+	// `request_funding` and no `will_fund`.
+	assert!(splice_init.request_funding.is_none());
 	acceptor.node.handle_splice_init(node_id_initiator, &splice_init);
 	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	assert!(splice_ack.provide_funding.is_none());
 	initiator.node.handle_splice_ack(node_id_acceptor, &splice_ack);
 
 	let new_funding_script = chan_utils::make_funding_redeemscript(
