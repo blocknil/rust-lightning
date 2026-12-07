@@ -2708,6 +2708,7 @@ fn do_test_intercepted_payment(test: InterceptTest) {
 		};
 		assert_eq!(payment_event.msgs[0].cltv_expiry, expected_cltv);
 		assert_eq!(payment_event.msgs[0].onion_routing_packet, next_hop.onion_packet);
+		assert_eq!(payment_event.msgs[0].cltv_expiry, next_hop.cltv_expiry);
 		assert_eq!(payment_event.msgs[0].blinding_point, None);
 		nodes[2].node.handle_update_add_htlc(node_b_id, &payment_event.msgs[0]);
 		let commitment = &payment_event.commitment_msg;

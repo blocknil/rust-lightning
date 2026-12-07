@@ -933,6 +933,7 @@ fn do_blinded_intercept_payment(intercept_node_fails: bool) {
 		SendEvent::from_event(events.remove(0))
 	};
 	assert_eq!(payment_event.msgs[0].onion_routing_packet, next_hop.onion_packet);
+	assert_eq!(payment_event.msgs[0].cltv_expiry, next_hop.cltv_expiry);
 	assert_eq!(payment_event.msgs[0].blinding_point, next_hop.blinding_point);
 	nodes[2].node.handle_update_add_htlc(nodes[1].node.get_our_node_id(), &payment_event.msgs[0]);
 	do_commitment_signed_dance(&nodes[2], &nodes[1], &payment_event.commitment_msg, false, true);
