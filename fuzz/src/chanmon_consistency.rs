@@ -3427,6 +3427,7 @@ impl<'a, Out: Output + MaybeSend + MaybeSync> Harness<'a, Out> {
 						}
 					}
 				},
+				events::Event::SpliceCommitmentsSigned { .. } => {},
 				events::Event::SpliceNegotiated { .. } => {},
 				events::Event::SpliceNegotiationFailed { .. } => {},
 				events::Event::ChannelClosed { channel_id, reason, .. } => {

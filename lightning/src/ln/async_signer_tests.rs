@@ -2047,6 +2047,9 @@ fn test_async_splice_initial_commit_sig() {
 		.handle_commitment_signed(initiator_node_id, &initiator_commit_sig.commitment_signed[0]);
 	check_added_monitors(acceptor, 1);
 	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+	// The initiator's `commitment_signed` is processed and persisted, so the acceptor reports
+	// the exchange, although its own `commitment_signed` still waits for its signer.
+	expect_splice_commitments_signed_event(acceptor, &initiator_node_id);
 
 	// Reestablish the channel to make sure the acceptor doesn't attempt to retransmit any messages
 	// that are not ready yet.
@@ -2068,6 +2071,7 @@ fn test_async_splice_initial_commit_sig() {
 	if let MessageSendEvent::UpdateHTLCs { updates, .. } = &msg_events[0] {
 		initiator.node.handle_commitment_signed(acceptor_node_id, &updates.commitment_signed[0]);
 		check_added_monitors(initiator, 1);
+		expect_splice_commitments_signed_event(initiator, &acceptor_node_id);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -2146,6 +2150,7 @@ fn test_async_splice_initial_commit_sig_waits_for_monitor_before_tx_signatures()
 	if let MessageSendEvent::UpdateHTLCs { updates, .. } = &msg_events[0] {
 		initiator.node.handle_commitment_signed(acceptor_node_id, &updates.commitment_signed[0]);
 		check_added_monitors(initiator, 1);
+		expect_splice_commitments_signed_event(initiator, &acceptor_node_id);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -2162,8 +2167,11 @@ fn test_async_splice_initial_commit_sig_waits_for_monitor_before_tx_signatures()
 	assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
 	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
 
+	// The acceptor reports the exchange only once its monitor update completes.
+	assert!(acceptor.node.get_and_clear_pending_events().is_empty());
 	acceptor.chain_monitor.complete_sole_pending_chan_update(&channel_id);
 	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	expect_splice_commitments_signed_event(acceptor, &initiator_node_id);
 
 	let tx_signatures =
 		get_event_msg!(acceptor, MessageSendEvent::SendTxSignatures, initiator_node_id);
@@ -2219,6 +2227,7 @@ fn test_async_splice_shared_input_signature_released_on_unblock() {
 		.node
 		.handle_commitment_signed(initiator_node_id, &initiator_commit_sig.commitment_signed[0]);
 	check_added_monitors(acceptor, 1);
+	expect_splice_commitments_signed_event(acceptor, &initiator_node_id);
 
 	let acceptor_msg_events = acceptor.node.get_and_clear_pending_msg_events();
 	assert_eq!(acceptor_msg_events.len(), 2, "{acceptor_msg_events:?}");
@@ -2229,6 +2238,7 @@ fn test_async_splice_shared_input_signature_released_on_unblock() {
 					.node
 					.handle_commitment_signed(acceptor_node_id, &updates.commitment_signed[0]);
 				check_added_monitors(initiator, 1);
+				expect_splice_commitments_signed_event(initiator, &acceptor_node_id);
 			},
 			MessageSendEvent::SendTxSignatures { msg, .. } => {
 				initiator.node.handle_tx_signatures(acceptor_node_id, msg);

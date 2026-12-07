@@ -11461,6 +11461,22 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				|| !update_actions.is_empty()
 				|| unbroadcasted_batch_funding_txid.is_some();
 
+			// Blocknil patch (blip36-c10): raised before `handle_channel_resumption` below
+			// releases our `tx_signatures`, so it comes before any `SpliceNegotiated` of the
+			// same round.
+			if let Some(new_funding_txo) = updates.splice_commitments_signed {
+				self.pending_events.lock().unwrap().push_back((
+					events::Event::SpliceCommitmentsSigned {
+						channel_id: chan_id,
+						user_channel_id: chan.context.get_user_id(),
+						counterparty_node_id,
+						new_funding_txo,
+					},
+					None,
+				));
+				needs_persist = true;
+			}
+
 			let (htlc_forwards, decode_update_add_htlcs) = self.handle_channel_resumption(
 				pending_msg_events,
 				chan,

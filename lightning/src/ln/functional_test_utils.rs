@@ -3329,6 +3329,63 @@ pub fn expect_channel_ready_event<'a, 'b, 'c, 'd>(
 	}
 }
 
+/// Checks that the only pending event on `node` is [`Event::SpliceCommitmentsSigned`] for a
+/// channel with `expected_counterparty_node_id`, and returns its new funding outpoint.
+///
+/// [`Event::SpliceCommitmentsSigned`]: crate::events::Event::SpliceCommitmentsSigned
+#[cfg(any(test, ldk_bench, feature = "_test_utils"))]
+pub fn expect_splice_commitments_signed_event<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, expected_counterparty_node_id: &PublicKey,
+) -> bitcoin::OutPoint {
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	match &events[0] {
+		crate::events::Event::SpliceCommitmentsSigned {
+			counterparty_node_id,
+			new_funding_txo,
+			..
+		} => {
+			assert_eq!(*expected_counterparty_node_id, *counterparty_node_id);
+			*new_funding_txo
+		},
+		_ => panic!("Unexpected event {:?}", events[0]),
+	}
+}
+
+/// Checks that the pending events on `node` are exactly [`Event::SpliceCommitmentsSigned`] then
+/// [`Event::SpliceNegotiated`], for the same new funding of a channel with
+/// `expected_counterparty_node_id`: both raised at once, when the counterparty's `tx_signatures`
+/// were in before our monitor update for its `commitment_signed` completed.
+///
+/// [`Event::SpliceCommitmentsSigned`]: crate::events::Event::SpliceCommitmentsSigned
+/// [`Event::SpliceNegotiated`]: crate::events::Event::SpliceNegotiated
+#[cfg(any(test, ldk_bench, feature = "_test_utils"))]
+pub fn expect_splice_commitments_signed_and_pending_events<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, expected_counterparty_node_id: &PublicKey,
+) {
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2, "{events:?}");
+	match (&events[0], &events[1]) {
+		(
+			crate::events::Event::SpliceCommitmentsSigned {
+				counterparty_node_id: signed_counterparty,
+				new_funding_txo: signed_txo,
+				..
+			},
+			crate::events::Event::SpliceNegotiated {
+				counterparty_node_id: negotiated_counterparty,
+				new_funding_txo: negotiated_txo,
+				..
+			},
+		) => {
+			assert_eq!(*expected_counterparty_node_id, *signed_counterparty);
+			assert_eq!(*expected_counterparty_node_id, *negotiated_counterparty);
+			assert_eq!(signed_txo, negotiated_txo);
+		},
+		_ => panic!("Unexpected events {events:?}"),
+	}
+}
+
 #[cfg(any(test, ldk_bench, feature = "_test_utils"))]
 pub fn expect_splice_pending_event<'a, 'b, 'c, 'd>(
 	node: &'a Node<'b, 'c, 'd>, expected_counterparty_node_id: &PublicKey,
