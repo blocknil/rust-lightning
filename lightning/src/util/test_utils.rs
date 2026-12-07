@@ -1941,6 +1941,12 @@ impl NodeSigner for TestNodeSigner {
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		crate::util::message_signing::sign(msg, &self.node_secret)
 	}
+
+	fn sign_liquidity_ads_purchase(
+		&self, _funding_rate: &crate::ln::liquidity_ads::FundingRate, _funding_script: &Script,
+	) -> Result<Signature, ()> {
+		unreachable!()
+	}
 }
 
 pub struct TestKeysInterface {
@@ -2012,6 +2018,12 @@ impl NodeSigner for TestKeysInterface {
 
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		self.backing.sign_message(msg)
+	}
+
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &crate::ln::liquidity_ads::FundingRate, funding_script: &Script,
+	) -> Result<Signature, ()> {
+		self.backing.sign_liquidity_ads_purchase(funding_rate, funding_script)
 	}
 }
 

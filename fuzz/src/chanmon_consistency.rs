@@ -831,6 +831,19 @@ impl NodeSigner for KeyProvider {
 		Ok(secp_ctx.sign_ecdsa(&msg_hash, &self.node_secret))
 	}
 
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &lightning::ln::liquidity_ads::FundingRate,
+		funding_script: &bitcoin::Script,
+	) -> Result<Signature, ()> {
+		let secp_ctx = Secp256k1::signing_only();
+		Ok(lightning::ln::liquidity_ads::sign_purchase(
+			&secp_ctx,
+			&self.node_secret,
+			funding_rate,
+			funding_script,
+		))
+	}
+
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		lightning::util::message_signing::sign(msg, &self.node_secret)
 	}

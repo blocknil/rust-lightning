@@ -151,7 +151,10 @@ inner,
 	) -> Result<secp256k1::schnorr::Signature, ()>,
 	fn get_expanded_key(,) -> ExpandedKey,
 	fn get_peer_storage_key(,) -> PeerStorageKey,
-	fn get_receive_auth_key(,) -> ReceiveAuthKey
+	fn get_receive_auth_key(,) -> ReceiveAuthKey,
+	fn sign_liquidity_ads_purchase(,
+		funding_rate: &crate::ln::liquidity_ads::FundingRate, funding_script: &bitcoin::Script
+	) -> Result<Signature, ()>
 );
 
 delegate!(DynKeysInterface, SignerProvider,
@@ -203,7 +206,10 @@ delegate!(DynPhantomKeysInterface, NodeSigner,
 	) -> Result<secp256k1::schnorr::Signature, ()>,
 	fn get_expanded_key(,) -> ExpandedKey,
 	fn get_peer_storage_key(,) -> PeerStorageKey,
-	fn get_receive_auth_key(,) -> ReceiveAuthKey
+	fn get_receive_auth_key(,) -> ReceiveAuthKey,
+	fn sign_liquidity_ads_purchase(,
+		funding_rate: &crate::ln::liquidity_ads::FundingRate, funding_script: &bitcoin::Script
+	) -> Result<Signature, ()>
 );
 
 impl SignerProvider for DynPhantomKeysInterface {
