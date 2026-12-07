@@ -248,8 +248,8 @@ pub enum NegotiationFailureReason {
 	///
 	/// Also the reason for a contribution built with [`FundingTemplate::fee_only`] that could
 	/// only have waited: handed in while a splice is pending on the channel (build a new one
-	/// once that splice has locked), or still queued when the counterparty started a splice or
-	/// a replacement of one itself.
+	/// once that splice has locked or failed), or still queued when the counterparty started a
+	/// splice or a replacement of one itself.
 	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
