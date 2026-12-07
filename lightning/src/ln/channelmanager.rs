@@ -7245,6 +7245,18 @@ impl<
 	/// minimum feerate, [`CannotInitiateRbf`] when a pending splice can no longer be replaced, and
 	/// [`ChannelClosing`] when the channel is shutting down.
 	///
+	/// A contribution built with [`FundingTemplate::fee_only`] is never queued for later, so on
+	/// a channel that is not shutting down it is also refused, with [`NegotiationFailed`]:
+	/// [`PeerDisconnected`] while the peer is disconnected, and otherwise [`CannotInitiateRbf`]
+	/// while any splice is pending on the channel (under negotiation, or negotiated and not yet
+	/// locked); build a new one once that splice has locked. If the counterparty starts a splice
+	/// or a replacement of one while such a contribution is still queued, or the peer
+	/// disconnects, it fails with an [`Event::SpliceNegotiationFailed`] carrying the same two
+	/// reasons.
+	///
+	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected
+	///
 	/// When an error is returned, the contribution has been rejected without emitting an
 	/// [`Event::SpliceNegotiationFailed`], as the failure is already reported through the error.
 	/// Any contributed inputs and outputs will be included in an [`Event::DiscardFunding`] and

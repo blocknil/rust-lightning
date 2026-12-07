@@ -22469,6 +22469,84 @@ fn blip36_fee_only_refused_while_peer_is_disconnected() {
 }
 
 #[test]
+fn blip36_fee_only_refused_while_disconnected_with_splice_pending() {
+	// F1 test 14. With the provider disconnected and a first splice negotiated and not locked,
+	// both refusals apply. The disconnect is the one reported (`PeerDisconnected`): a caller
+	// told `CannotInitiateRbf` would wait for the lock and ask again, to a peer that isn't there.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let reserve = Blip36Reserve::OnePercent;
+	let configs = [Some(blip36_provider_config(reserve)), Some(blip36_wallet_config(reserve))];
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &configs);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+
+	// The provider adds nothing, so it waits its inbound depth and the splice stays pending.
+	let handshake = blip36_wallet_starts_splice(
+		provider,
+		wallet,
+		channel_id,
+		Blip36WalletSplice::FeeOnly,
+		None,
+	);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	assert!(signed.provider_splice_locked.is_none());
+	provider.node.handle_splice_locked(wallet_id, &signed.wallet_splice_locked.clone().unwrap());
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.list_channels()[0].splice_details.is_some());
+
+	let second = blip36_build_fee_only(wallet, provider, channel_id);
+	wallet.node.peer_disconnected(provider_id);
+	provider.node.peer_disconnected(wallet_id);
+	let result = wallet.node.funding_contributed(&channel_id, &provider_id, second, None);
+	assert_eq!(
+		result,
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::PeerDisconnected,
+		})
+	);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+}
+
+#[test]
+fn blip36_fee_only_refused_on_closing_channel_while_disconnected() {
+	// F1 test 14. A channel that is shutting down gives a fee-only contribution the answer any
+	// contribution gets, `ChannelClosing`, also while the provider is disconnected:
+	// `PeerDisconnected` would tell the caller to decide again after the reconnection, on a
+	// channel that will never take a splice.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+
+	let contribution = blip36_build_fee_only(wallet, provider, channel_id);
+	wallet.node.close_channel(&channel_id, &provider_id).unwrap();
+	let _shutdown = get_event_msg!(wallet, MessageSendEvent::SendShutdown, provider_id);
+	wallet.node.peer_disconnected(provider_id);
+	provider.node.peer_disconnected(wallet_id);
+
+	let result = wallet.node.funding_contributed(&channel_id, &provider_id, contribution, None);
+	assert_eq!(
+		result,
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::ChannelClosing,
+		})
+	);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+}
+
+#[test]
 fn blip36_fee_only_refused_on_closing_channel() {
 	// F1 test 14. On a connected channel that is shutting down, a fee-only contribution gets
 	// the answer any contribution gets: `ChannelClosing`. There is no event: the failure was

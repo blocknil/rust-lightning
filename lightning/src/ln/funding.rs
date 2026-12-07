@@ -435,6 +435,16 @@ impl FundingTemplate {
 	/// pending splice, never merged into a splice the counterparty starts, never kept across a
 	/// disconnect, and never used to replace a pending splice: in each case it fails instead,
 	/// as otherwise its fee would be spent later on something the caller did not decide.
+	/// [`ChannelManager::funding_contributed`] returns the failure when it is handed in while
+	/// the peer is disconnected ([`NegotiationFailureReason::PeerDisconnected`]) or a splice is
+	/// pending ([`NegotiationFailureReason::CannotInitiateRbf`]). Once queued, it fails with an
+	/// [`Event::SpliceNegotiationFailed`]: with the first reason when the peer disconnects, with
+	/// the second when the counterparty starts a splice or a replacement of one itself.
+	///
+	/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
+	/// [`NegotiationFailureReason::PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected
+	/// [`NegotiationFailureReason::CannotInitiateRbf`]: crate::events::NegotiationFailureReason::CannotInitiateRbf
+	/// [`Event::SpliceNegotiationFailed`]: crate::events::Event::SpliceNegotiationFailed
 	///
 	/// # Errors
 	///
