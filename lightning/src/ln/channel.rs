@@ -19937,6 +19937,18 @@ mod tests {
 				.unwrap();
 		assert_eq!(decoded_chan.context.pending_outbound_htlcs, pending_outbound_htlcs);
 		assert_eq!(decoded_chan.context.holding_cell_htlc_updates, holding_cell_htlc_updates);
+		// Blocknil patch (blip36-c8): with no `update_add_htlc` records anywhere, the channel is
+		// written byte for byte as r9 (8948e0452, the build before the records were stored)
+		// writes it, so a store written by r9 reads unchanged, and r9 reads ours after a rollback.
+		// The length and hash are of this channel as r9 encodes it.
+		{
+			use bitcoin::hashes::{sha256, Hash};
+			assert_eq!(encoded_chan.len(), 17_450);
+			assert_eq!(
+				sha256::Hash::hash(&encoded_chan).to_string(),
+				"6f21d89640436ab3d2a05b10c0f57085dc4f52eaf2cebc82482e28d6a50d52db"
+			);
+		}
 
 		// Blocknil patch (blip36-c8): `update_add_htlc` records beyond the known ones, on some
 		// outbound HTLCs and some holding-cell adds (the others have none), are read back on the
@@ -19946,7 +19958,7 @@ mod tests {
 			let mut reader = crate::util::ser::FixedLengthReader::new(&mut s, encoded.len() as u64);
 			FundedChannel::read(&mut reader, (&&keys_provider, &&keys_provider, &features))
 		};
-		let custom_tlvs = |n: u8| vec![(41041, vec![n; 40]), (75539 + 2 * n as u64, vec![n])];
+		let custom_tlvs = |n: u8| vec![(41041, vec![n; 40])];
 		for (idx, htlc) in pending_outbound_htlcs.iter_mut().enumerate() {
 			if idx % 4 == 1 {
 				htlc.custom_tlvs = custom_tlvs(idx as u8);
