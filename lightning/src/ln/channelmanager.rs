@@ -685,6 +685,23 @@ impl InterceptId {
 	}
 }
 
+/// What an intercepted HTLC would carry to the next hop if it were forwarded: its onion and, within
+/// a blinded path, the blinding point for the next hop. Returned by
+/// [`ChannelManager::intercepted_htlc_next_hop`].
+///
+/// Blocknil patch (blip36-c5): bLIP-36's `will_add_htlc` carries the onion and the blinding point
+/// of the HTLC it offers, so a node that holds an intercepted HTLC while it adds funding must be
+/// able to read them before it forwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterceptedNextHop {
+	/// The onion to put in the next hop's [`msgs::UpdateAddHTLC::onion_routing_packet`], as
+	/// [`ChannelManager::forward_intercepted_htlc`] would send it.
+	pub onion_packet: msgs::OnionPacket,
+	/// The next hop's [`msgs::UpdateAddHTLC::blinding_point`], set only if the HTLC is forwarded
+	/// within a blinded path.
+	pub blinding_point: Option<PublicKey>,
+}
+
 impl Borrow<[u8]> for InterceptId {
 	fn borrow(&self) -> &[u8] {
 		&self.0[..]
@@ -7795,6 +7812,51 @@ impl<
 		self.pending_intercepted_htlcs.lock().unwrap().contains_key(&intercept_id)
 	}
 
+	/// Returns the onion and blinding point the intercepted HTLC indicated by `intercept_id` would
+	/// carry to the next hop if forwarded with [`Self::forward_intercepted_htlc`], or `None` once it
+	/// has been forwarded or failed (or if no [`HTLCIntercepted`] event was generated for it).
+	///
+	/// This only reads the HTLC: it stays intercepted until it is forwarded or failed.
+	///
+	/// Blocknil patch (blip36-c5): see [`InterceptedNextHop`]. Read on demand rather than put on
+	/// the [`HTLCIntercepted`] event, which is persisted, so the 1366-byte onion isn't stored with
+	/// every intercept.
+	///
+	/// [`HTLCIntercepted`]: events::Event::HTLCIntercepted
+	pub fn intercepted_htlc_next_hop(
+		&self, intercept_id: InterceptId,
+	) -> Option<InterceptedNextHop> {
+		let intercepts = self.pending_intercepted_htlcs.lock().unwrap();
+		match &intercepts.get(&intercept_id)?.forward_info.routing {
+			PendingHTLCRouting::Forward { onion_packet, blinded, .. } => Some(InterceptedNextHop {
+				onion_packet: onion_packet.clone(),
+				blinding_point: self.next_blinding_point(*blinded),
+			}),
+			_ => None,
+		}
+	}
+
+	/// The [`msgs::UpdateAddHTLC::blinding_point`] to send the next hop of an HTLC forwarded within
+	/// a blinded path, derived from the blinding point we received with it, unless the path
+	/// overrides it.
+	fn next_blinding_point(&self, blinded: Option<BlindedForward>) -> Option<PublicKey> {
+		blinded.and_then(|b| {
+			b.next_blinding_override.or_else(|| {
+				let encrypted_tlvs_ss = self
+					.node_signer
+					.ecdh(Recipient::Node, &b.inbound_blinding_point, None)
+					.unwrap()
+					.secret_bytes();
+				onion_utils::next_hop_pubkey(
+					&self.secp_ctx,
+					b.inbound_blinding_point,
+					&encrypted_tlvs_ss,
+				)
+				.ok()
+			})
+		})
+	}
+
 	/// Fails the intercepted HTLC indicated by intercept_id. Should only be called in response to
 	/// an [`HTLCIntercepted`] event. See [`ChannelManager::forward_intercepted_htlc`].
 	///
@@ -8583,21 +8645,7 @@ impl<
 							panic!("short_channel_id != 0 should imply any pending_forward entries are of type Forward");
 						},
 					};
-					let next_blinding_point = blinded.and_then(|b| {
-						b.next_blinding_override.or_else(|| {
-							let encrypted_tlvs_ss = self
-								.node_signer
-								.ecdh(Recipient::Node, &b.inbound_blinding_point, None)
-								.unwrap()
-								.secret_bytes();
-							onion_utils::next_hop_pubkey(
-								&self.secp_ctx,
-								b.inbound_blinding_point,
-								&encrypted_tlvs_ss,
-							)
-							.ok()
-						})
-					});
+					let next_blinding_point = self.next_blinding_point(*blinded);
 
 					// Forward the HTLC over the most appropriate channel with the corresponding peer,
 					// applying non-strict forwarding.

@@ -903,9 +903,14 @@ fn do_blinded_intercept_payment(intercept_node_fails: bool) {
 		},
 		_ => panic!()
 	};
+	// The next hop's onion and blinding point can be read while the HTLC is intercepted; both are
+	// checked against the forwarded update_add_htlc below.
+	let next_hop = nodes[1].node.intercepted_htlc_next_hop(intercept_id).unwrap();
+	assert!(next_hop.blinding_point.is_some());
 
 	if intercept_node_fails {
 		nodes[1].node.fail_intercepted_htlc(intercept_id).unwrap();
+		assert_eq!(nodes[1].node.intercepted_htlc_next_hop(intercept_id), None);
 		expect_htlc_failure_conditions(nodes[1].node.get_and_clear_pending_events(), &[HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid }]);
 		nodes[1].node.process_pending_htlc_forwards();
 		check_added_monitors(&nodes[1], 1);
@@ -914,6 +919,7 @@ fn do_blinded_intercept_payment(intercept_node_fails: bool) {
 	}
 
 	nodes[1].node.forward_intercepted_htlc(intercept_id, &channel_id, nodes[2].node.get_our_node_id(), expected_outbound_amount_msat).unwrap();
+	assert_eq!(nodes[1].node.intercepted_htlc_next_hop(intercept_id), None);
 	expect_and_process_pending_htlcs(&nodes[1], false);
 
 	let payment_event = {
@@ -926,6 +932,8 @@ fn do_blinded_intercept_payment(intercept_node_fails: bool) {
 		assert_eq!(events.len(), 1);
 		SendEvent::from_event(events.remove(0))
 	};
+	assert_eq!(payment_event.msgs[0].onion_routing_packet, next_hop.onion_packet);
+	assert_eq!(payment_event.msgs[0].blinding_point, next_hop.blinding_point);
 	nodes[2].node.handle_update_add_htlc(nodes[1].node.get_our_node_id(), &payment_event.msgs[0]);
 	do_commitment_signed_dance(&nodes[2], &nodes[1], &payment_event.commitment_msg, false, true);
 	expect_and_process_pending_htlcs(&nodes[2], false);
