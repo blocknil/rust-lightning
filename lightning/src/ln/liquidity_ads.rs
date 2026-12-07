@@ -202,6 +202,27 @@ pub struct InitWillFundRates {
 	pub tlv_1339: Option<WillFundRates>,
 }
 
+impl InitWillFundRates {
+	/// What a seller sends: the same rates at both TLVs, so a peer reading either finds them.
+	pub fn both(rates: WillFundRates) -> Self {
+		Self { tlv_5: Some(rates.clone()), tlv_1339: Some(rates) }
+	}
+
+	/// The rates to use: TLV 5's if present, else TLV 1339's. TLV 5 is the spec's number, so it
+	/// wins when the two disagree.
+	pub fn rates(&self) -> Option<&WillFundRates> {
+		self.tlv_5.as_ref().or(self.tlv_1339.as_ref())
+	}
+
+	/// Whether both TLVs are present and carry different rates.
+	pub fn disagree(&self) -> bool {
+		match (&self.tlv_5, &self.tlv_1339) {
+			(Some(tlv_5), Some(tlv_1339)) => tlv_5 != tlv_1339,
+			_ => false,
+		}
+	}
+}
+
 /// What a request says about how the fee is paid: one TLV record whose type is the payment type
 /// (liquidity ads' `payment_type`, "encoded using the TLV format").
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
