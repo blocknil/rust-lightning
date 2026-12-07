@@ -438,8 +438,10 @@ impl FundingTemplate {
 	/// [`ChannelManager::funding_contributed`] returns the failure when it is handed in while
 	/// the peer is disconnected ([`NegotiationFailureReason::PeerDisconnected`]) or a splice is
 	/// pending ([`NegotiationFailureReason::CannotInitiateRbf`]). Once queued, it fails with an
-	/// [`Event::SpliceNegotiationFailed`]: with the first reason when the peer disconnects, with
-	/// the second when the counterparty starts a splice or a replacement of one itself.
+	/// [`Event::SpliceNegotiationFailed`]: with the first reason when the peer disconnects
+	/// (including when we disconnect it for a splice we don't accept), with the second when the
+	/// counterparty starts a splice or a replacement of one itself. A queued contribution is not
+	/// persisted: after a restart it is gone, and no event is raised for it.
 	///
 	/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
 	/// [`NegotiationFailureReason::PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected

@@ -7249,10 +7249,10 @@ impl<
 	/// a channel that is not shutting down it is also refused, with [`NegotiationFailed`]:
 	/// [`PeerDisconnected`] while the peer is disconnected, and otherwise [`CannotInitiateRbf`]
 	/// while any splice is pending on the channel (under negotiation, or negotiated and not yet
-	/// locked); build a new one once that splice has locked. If the counterparty starts a splice
-	/// or a replacement of one while such a contribution is still queued, or the peer
-	/// disconnects, it fails with an [`Event::SpliceNegotiationFailed`] carrying the same two
-	/// reasons.
+	/// locked); build a new one once that splice has locked or failed. While such a contribution
+	/// is still queued, it fails with an [`Event::SpliceNegotiationFailed`]: with
+	/// [`PeerDisconnected`] if the peer disconnects, and with [`CannotInitiateRbf`] if the
+	/// counterparty starts a splice or a replacement of one.
 	///
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	/// [`PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected
