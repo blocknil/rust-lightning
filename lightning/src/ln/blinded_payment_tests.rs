@@ -903,8 +903,8 @@ fn do_blinded_intercept_payment(intercept_node_fails: bool) {
 		},
 		_ => panic!()
 	};
-	// The next hop's onion and blinding point can be read while the HTLC is intercepted; both are
-	// checked against the forwarded update_add_htlc below.
+	// The next hop's expiry, onion and blinding point can be read while the HTLC is intercepted;
+	// all three are checked against the forwarded update_add_htlc below.
 	let next_hop = nodes[1].node.intercepted_htlc_next_hop(intercept_id).unwrap();
 	assert!(next_hop.blinding_point.is_some());
 
