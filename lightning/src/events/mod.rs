@@ -1820,6 +1820,48 @@ pub enum Event {
 		/// The witness script that is used to lock the channel's funding output to commitment transactions.
 		new_funding_redeem_script: ScriptBuf,
 	},
+	/// Used to indicate that both initial `commitment_signed` of a splice round, ours and the
+	/// counterparty's, have been exchanged for its new funding transaction, and that the
+	/// counterparty's signature is durably stored by the [`ChannelMonitor`]. Raised on both sides
+	/// of the splice, whoever initiated it and whether or not the round includes local inputs or
+	/// outputs, before any `tx_signatures` of ours for the round are sent.
+	///
+	/// From this point the counterparty holds a signed commitment transaction for the new funding,
+	/// so the funding transaction may confirm if both sides send their `tx_signatures`. A round can
+	/// still fail afterwards (for example if the counterparty never sends its `tx_signatures`);
+	/// that is reported by [`Event::SpliceNegotiationFailed`] as usual.
+	///
+	/// It is raised when the counterparty's `commitment_signed` is processed and the resulting
+	/// monitor update has completed, so with asynchronous persistence only once that update
+	/// completes. LDK processes it only once we have provided our funding signatures, which is
+	/// when our own `commitment_signed` is sent; with an asynchronous signer that has yet to sign
+	/// it, ours is sent only once the signer returns, so the event can come before it.
+	///
+	/// It may be raised more than once for the same round, for instance if it was not handled
+	/// before a restart. Handlers should be idempotent by `(channel_id, new_funding_txo)`.
+	///
+	/// Blocknil patch (blip36-c10): bLIP-36 has the funding node stop a held payment's timer
+	/// "after exchanging `commitment_signed` for the funding transaction", which this marks.
+	///
+	/// # Failure Behavior and Persistence
+	/// This event will eventually be replayed after failures-to-handle (i.e., the event handler
+	/// returning `Err(ReplayEvent ())`) and will be persisted across restarts.
+	///
+	/// [`ChannelMonitor`]: crate::chain::channelmonitor::ChannelMonitor
+	SpliceCommitmentsSigned {
+		/// The `channel_id` of the channel being spliced.
+		channel_id: ChannelId,
+		/// The `user_channel_id` value passed in to [`ChannelManager::create_channel`] for outbound
+		/// channels, or to [`ChannelManager::accept_inbound_channel`] for inbound channels.
+		///
+		/// [`ChannelManager::create_channel`]: crate::ln::channelmanager::ChannelManager::create_channel
+		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
+		user_channel_id: u128,
+		/// The `node_id` of the channel counterparty.
+		counterparty_node_id: PublicKey,
+		/// The outpoint of the round's new funding transaction.
+		new_funding_txo: OutPoint,
+	},
 	/// Used to indicate that a splice negotiation round for the given `channel_id` has failed.
 	///
 	/// Each splice attempt (initial or RBF) resolves to this event on failure, unless the
@@ -2720,6 +2762,22 @@ impl Writeable for Event {
 					(11, new_funding_redeem_script, required),
 				});
 			},
+			&Event::SpliceCommitmentsSigned {
+				ref channel_id,
+				ref user_channel_id,
+				ref counterparty_node_id,
+				ref new_funding_txo,
+			} => {
+				// Blocknil patch (blip36-c10): odd, so a build without the event skips it, and far
+				// from upstream's event numbers (53 today), so a later upstream event can't take it.
+				201u8.write(writer)?;
+				write_tlv_fields!(writer, {
+					(1, channel_id, required),
+					(3, user_channel_id, required),
+					(5, counterparty_node_id, required),
+					(7, new_funding_txo, required),
+				});
+			},
 			&Event::SpliceNegotiationFailed {
 				ref channel_id,
 				ref user_channel_id,
@@ -3441,6 +3499,23 @@ impl MaybeReadable for Event {
 					Ok(Some(Event::DiscardFunding {
 						channel_id: channel_id.0.unwrap(),
 						funding_info: funding_info.0.unwrap(),
+					}))
+				};
+				f()
+			},
+			201u8 => {
+				let mut f = || {
+					_init_and_read_len_prefixed_tlv_fields!(reader, {
+						(1, channel_id, required),
+						(3, user_channel_id, required),
+						(5, counterparty_node_id, required),
+						(7, new_funding_txo, required),
+					});
+					Ok(Some(Event::SpliceCommitmentsSigned {
+						channel_id: channel_id.0.unwrap(),
+						user_channel_id: user_channel_id.0.unwrap(),
+						counterparty_node_id: counterparty_node_id.0.unwrap(),
+						new_funding_txo: new_funding_txo.0.unwrap(),
 					}))
 				};
 				f()

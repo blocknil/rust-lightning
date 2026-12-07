@@ -671,6 +671,11 @@ pub fn sign_interactive_funding_tx<'a, 'b, 'c, 'd>(
 			panic!();
 		};
 	acceptor.node.handle_commitment_signed(node_id_initiator, &initial_commit_sig_for_acceptor);
+	if !acceptor_has_contribution {
+		// Nothing to sign: the initiator's `commitment_signed` is processed at once, and both
+		// are exchanged on the acceptor's side.
+		expect_splice_commitments_signed_event(acceptor, &node_id_initiator);
+	}
 
 	if acceptor_has_contribution {
 		// When the acceptor contributed inputs, it needs to sign as well. The counterparty's
@@ -693,6 +698,8 @@ pub fn sign_interactive_funding_tx<'a, 'b, 'c, 'd>(
 		} else {
 			panic!();
 		}
+		// The buffered `commitment_signed` is processed once the acceptor has signed.
+		expect_splice_commitments_signed_event(acceptor, &node_id_initiator);
 	}
 
 	let msg_events = acceptor.node.get_and_clear_pending_msg_events();
@@ -700,6 +707,7 @@ pub fn sign_interactive_funding_tx<'a, 'b, 'c, 'd>(
 	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = &msg_events[0] {
 		let commitment_signed = &updates.commitment_signed[0];
 		initiator.node.handle_commitment_signed(node_id_acceptor, commitment_signed);
+		expect_splice_commitments_signed_event(initiator, &node_id_acceptor);
 	} else {
 		panic!();
 	}
@@ -2866,6 +2874,12 @@ fn do_test_splice_reestablish(reload: bool, async_monitor_update: bool) {
 	// to see a `RenegotiatedFunding` monitor update on both nodes.
 	check_added_monitors(&nodes[0], 1);
 	check_added_monitors(&nodes[1], 1);
+	// Both `commitment_signed` are exchanged: each node reports it once its monitor update for
+	// the counterparty's is done.
+	if !async_monitor_update {
+		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
+		expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
+	}
 
 	macro_rules! reconnect_nodes {
 		($f: expr) => {
@@ -2889,6 +2903,8 @@ fn do_test_splice_reestablish(reload: bool, async_monitor_update: bool) {
 		nodes[1].chain_monitor.complete_sole_pending_chan_update(&channel_id);
 		chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
 		chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
+		expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 	}
 
 	// Both nodes should have their `tx_signatures` ready after completing the monitor update, but
@@ -3153,6 +3169,7 @@ fn test_reestablish_sends_tx_signatures_before_splice_locked() {
 	let commitment_update_0 = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &commitment_update_0.commitment_signed[0]);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
@@ -3161,6 +3178,7 @@ fn test_reestablish_sends_tx_signatures_before_splice_locked() {
 		assert_eq!(updates.commitment_signed.len(), 1);
 		nodes[0].node.handle_commitment_signed(node_id_1, &updates.commitment_signed[0]);
 		check_added_monitors(&nodes[0], 1);
+		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	} else {
 		panic!("Unexpected event {:?}", msg_events[0]);
 	}
@@ -3312,6 +3330,7 @@ fn do_test_splice_confirmed_before_tx_signatures_exchange_completes(
 	let commitment_update_0 = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &commitment_update_0.commitment_signed[0]);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
@@ -3320,6 +3339,7 @@ fn do_test_splice_confirmed_before_tx_signatures_exchange_completes(
 		assert_eq!(updates.commitment_signed.len(), 1);
 		nodes[0].node.handle_commitment_signed(node_id_1, &updates.commitment_signed[0]);
 		check_added_monitors(&nodes[0], 1);
+		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	} else {
 		panic!("Unexpected event {:?}", msg_events[0]);
 	}
@@ -3685,12 +3705,16 @@ fn test_splice_reestablish_waits_for_holder_tx_signatures_before_commitment_sign
 	let tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
 	nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, tx).unwrap();
 	check_added_monitors(&nodes[0], 1);
+	// Node 1's retransmitted `commitment_signed` was kept until node 0 signed, and is processed
+	// now.
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1]
 		.node
 		.handle_commitment_signed_batch_test(node_id_0, &initiator_commit_sig.commitment_signed);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let acceptor_tx_signatures =
 		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
@@ -3750,6 +3774,7 @@ fn test_splice_reestablish_sends_commitment_signed_before_tx_signatures() {
 		.node
 		.handle_commitment_signed_batch_test(node_id_0, &initiator_commit_sig.commitment_signed);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Drop node 1's `tx_signatures`. At this point node 0 has not received node 1's
 	// `commitment_signed`, while node 1 has its `tx_signatures` ready, so one
@@ -3798,6 +3823,7 @@ fn test_splice_reestablish_sends_commitment_signed_before_tx_signatures() {
 		};
 	nodes[0].node.handle_commitment_signed_batch_test(node_id_1, &commitment_signed);
 	check_added_monitors(&nodes[0], 1);
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	nodes[0].node.handle_tx_signatures(node_id_1, &tx_signatures);
 	let initiator_tx_signatures =
 		get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
@@ -5325,6 +5351,7 @@ fn do_test_free_holding_cell_on_tx_signatures_quiescence_exit(update_from_initia
 		}
 	}
 	check_added_monitors(acceptor, 1);
+	expect_splice_commitments_signed_event(acceptor, &node_id_initiator);
 
 	let acceptor_msg_events = acceptor.node.get_and_clear_pending_msg_events();
 	assert_eq!(
@@ -5338,6 +5365,7 @@ fn do_test_free_holding_cell_on_tx_signatures_quiescence_exit(update_from_initia
 		let commitment_signed = &updates.commitment_signed[0];
 		initiator.node.handle_commitment_signed(node_id_acceptor, commitment_signed);
 		check_added_monitors(&initiator, 1);
+		expect_splice_commitments_signed_event(initiator, &node_id_acceptor);
 	} else {
 		panic!("Unexpected event {:?}", &acceptor_msg_events[0]);
 	}
@@ -6119,6 +6147,11 @@ fn do_fail_splice_awaiting_signatures_on_channel_close(
 		}
 		initiator.node.handle_commitment_signed(node_id_acceptor, &acceptor_commitment_signed);
 		check_added_monitors(initiator, 1);
+		// With an asynchronous monitor, the update is still pending when the channel closes, so
+		// the exchange is never reported.
+		if !async_monitor {
+			expect_splice_commitments_signed_event(initiator, &node_id_acceptor);
+		}
 	}
 	let funding_signatures_available =
 		counterparty_committed && holder_sends_first && !async_signer;
@@ -6580,6 +6613,7 @@ fn test_splice_buffer_commitment_signed_until_funding_tx_signed() {
 
 	// The buffered commitment_signed should have been processed, resulting in a monitor update.
 	check_added_monitors(&nodes[0], 1);
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 
 	// Complete the rest of the flow normally.
 	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig);
@@ -6591,6 +6625,7 @@ fn test_splice_buffer_commitment_signed_until_funding_tx_signed() {
 		panic!("Expected SendTxSignatures message");
 	}
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let msg_events = nodes[0].node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
@@ -6797,6 +6832,7 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Leave the monitor update for node 0's processing of the initial `commitment_signed` pending.
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
@@ -6839,6 +6875,9 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 		nodes[1].node.peer_disconnected(node_id_0);
 	}
 
+	// No report of the exchange on node 0 while its monitor update is pending, across a
+	// reconnection too; it comes once the update completes.
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
 	nodes[0].chain_monitor.complete_sole_pending_chan_update(&channel_id);
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
 
@@ -6848,7 +6887,8 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 		nodes[1].node.handle_tx_signatures(node_id_0, &initiator_tx_signatures);
 	}
 
-	expect_splice_pending_event(&nodes[0], &node_id_1);
+	// Node 1's `tx_signatures` were in already, so both events come at once.
+	expect_splice_commitments_signed_and_pending_events(&nodes[0], &node_id_1);
 	if !complete_update_while_disconnected {
 		assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 	}
@@ -7096,6 +7136,7 @@ fn test_monitor_restore_sends_tx_signatures_before_splice_locked() {
 		panic!("Unexpected event {:?}", msg_events[0]);
 	}
 	check_added_monitors(&nodes[0], 1);
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 
 	// Node 0 contributed no inputs, so it is the first signer: it sends its tx_signatures
 	// immediately, along with its commitment_signed.
@@ -7130,7 +7171,9 @@ fn test_monitor_restore_sends_tx_signatures_before_splice_locked() {
 	nodes[1].chain_monitor.complete_sole_pending_chan_update(&channel_id);
 	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
 
-	expect_splice_pending_event(&nodes[1], &node_id_0);
+	// The `commitment_signed` exchange is reported only now that the update has completed, at
+	// once with the `SpliceNegotiated` of the `tx_signatures` that were waiting on it.
+	expect_splice_commitments_signed_and_pending_events(&nodes[1], &node_id_0);
 	let txn = nodes[1].tx_broadcaster.txn_broadcast();
 	assert_eq!(txn.len(), 1, "{txn:?}");
 	let splice_tx = txn[0].clone();
@@ -7232,6 +7275,7 @@ fn retransmit_completed_tx_signatures_during_monitor_update_after_reestablish() 
 	let update = get_htlc_update_msgs(initiator, &node_id_acceptor);
 	acceptor.node.handle_commitment_signed(node_id_initiator, &update.commitment_signed[0]);
 	check_added_monitors(&acceptor, 1);
+	expect_splice_commitments_signed_event(acceptor, &node_id_initiator);
 
 	// The acceptor sends `tx_signatures` first since it contributed no inputs.
 	let msg_events = acceptor.node.get_and_clear_pending_msg_events();
@@ -7240,6 +7284,7 @@ fn retransmit_completed_tx_signatures_during_monitor_update_after_reestablish() 
 		let commitment_signed = &updates.commitment_signed[0];
 		initiator.node.handle_commitment_signed(node_id_acceptor, commitment_signed);
 		check_added_monitors(&initiator, 1);
+		expect_splice_commitments_signed_event(initiator, &node_id_acceptor);
 	} else {
 		panic!("Unexpected event {:?}", &msg_events[0]);
 	}
@@ -10405,6 +10450,7 @@ fn do_test_splice_confirmation_completes_rbf_after_signing_begins(async_signer: 
 	let commitment_signed = get_htlc_update_msgs(&nodes[0], &node_id_1).commitment_signed;
 	nodes[1].node.handle_commitment_signed_batch_test(node_id_0, &commitment_signed);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Node 1 has now processed commitment_signed for the RBF. Confirmation of the earlier splice
 	// must not reset it or append tx_abort to the signing messages already queued for node 0.
@@ -10431,6 +10477,7 @@ fn do_test_splice_confirmation_completes_rbf_after_signing_begins(async_signer: 
 	// signing state.
 	nodes[0].node.handle_commitment_signed_batch_test(node_id_1, &acceptor_commitment_signed);
 	check_added_monitors(&nodes[0], 1);
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	nodes[0].node.handle_tx_signatures(node_id_1, &acceptor_tx_signatures);
 	let initiator_tx_signatures =
 		get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
@@ -11556,6 +11603,8 @@ fn test_overlapping_tx_init_rbf_disconnects() {
 	reconnect_nodes(reconnect_args);
 	check_added_monitors(&nodes[0], 1);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let acceptor_tx_signatures =
 		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
@@ -12568,6 +12617,7 @@ fn do_test_splice_locked_deferred_during_rbf_signing(
 		&initiator_commitment_signed.commitment_signed,
 	);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 	let acceptor_tx_signatures =
 		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
 
@@ -12628,7 +12678,13 @@ fn do_test_splice_locked_deferred_during_rbf_signing(
 	check_added_monitors(&nodes[0], 1);
 
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
-	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	// Node 0 reports the `commitment_signed` exchange once node 1's is persisted: here, unless
+	// its monitor update is asynchronous.
+	if async_monitor {
+		assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	} else {
+		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
+	}
 	check_added_monitors(&nodes[0], 0);
 
 	if async_monitor {
@@ -12647,7 +12703,11 @@ fn do_test_splice_locked_deferred_during_rbf_signing(
 	check_added_monitors(&nodes[0], 0);
 	assert_eq!(get_monitor!(nodes[0], channel_id).get_funding_txo().txid, previous_funding_txid);
 
-	let _ = get_event!(nodes[0], Event::SpliceNegotiated);
+	if async_monitor {
+		expect_splice_commitments_signed_and_pending_events(&nodes[0], &node_id_1);
+	} else {
+		let _ = get_event!(nodes[0], Event::SpliceNegotiated);
+	}
 
 	// A timer tick, rather than signing completion, releases the deferred lock and handles any
 	// resulting promotion.
@@ -15613,6 +15673,7 @@ fn test_async_splice_receives_tx_signatures_while_unrelated_monitor_update_pendi
 	if let MessageSendEvent::UpdateHTLCs { updates, .. } = &msg_events[0] {
 		initiator.node.handle_commitment_signed(acceptor_node_id, &updates.commitment_signed[0]);
 		check_added_monitors(initiator, 1);
+		expect_splice_commitments_signed_event(initiator, &acceptor_node_id);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -15624,6 +15685,7 @@ fn test_async_splice_receives_tx_signatures_while_unrelated_monitor_update_pendi
 
 	let acceptor_tx_signatures =
 		get_event_msg!(acceptor, MessageSendEvent::SendTxSignatures, initiator_node_id);
+	expect_splice_commitments_signed_event(acceptor, &initiator_node_id);
 	initiator.node.handle_tx_signatures(acceptor_node_id, &acceptor_tx_signatures);
 
 	// A can now fully sign and broadcast the splice transaction. Save A's
@@ -17304,6 +17366,7 @@ fn test_splice_locked_retransmitted_after_tx_signatures_on_reestablish() {
 	}
 	check_added_monitors(&nodes[0], 1);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Node 0's signing session is now complete: it responds with its `tx_signatures` and, since
 	// the splice requires no confirmations, its `splice_locked`. Drop both messages to simulate
@@ -17316,7 +17379,8 @@ fn test_splice_locked_retransmitted_after_tx_signatures_on_reestablish() {
 	} else {
 		panic!("Unexpected event {:?}", &msg_events[1]);
 	};
-	expect_splice_pending_event(&nodes[0], &node_id_1);
+	// Node 1's `tx_signatures` came with its `commitment_signed`, so both events come at once.
+	expect_splice_commitments_signed_and_pending_events(&nodes[0], &node_id_1);
 
 	// Node 0 broadcasts the splice transaction upon completing its signing session. Node 1 is
 	// still waiting on node 0's `tx_signatures` (it remains quiescent), so it must not broadcast
@@ -19050,6 +19114,7 @@ fn test_opener_broadcasts_next_splice_signed_during_monitor_restore_after_0conf_
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
 	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
 	let counterparty_commit_sig =
@@ -19076,9 +19141,12 @@ fn test_opener_broadcasts_next_splice_signed_during_monitor_restore_after_0conf_
 	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
 
 	// Completing the update restores the channel with both transactions to broadcast.
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
 	nodes[0].chain_monitor.complete_sole_pending_chan_update(&channel_id);
 	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
-	expect_splice_pending_event(&nodes[0], &node_id_1);
+	// The `commitment_signed` exchange is reported only now that the update has completed, at
+	// once with the `SpliceNegotiated` of the `tx_signatures` that were waiting on it.
+	expect_splice_commitments_signed_and_pending_events(&nodes[0], &node_id_1);
 
 	let txn = nodes[0].tx_broadcaster.txn_broadcast();
 	let round_2_position = txn
@@ -19447,7 +19515,7 @@ fn blip36_zero_contribution_initiator_refused() {
 	assert!(provider.node.get_and_clear_pending_events().is_empty());
 }
 
-/// What the provider adds to the wallet's splice in [`blip36_no_event_at_commitment_signed`].
+/// What the provider adds to the wallet's splice in [`blip36_event_at_commitment_signed`].
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum Blip36ProviderPart {
@@ -19463,11 +19531,13 @@ enum Blip36ProviderPart {
 }
 
 #[test]
-fn blip36_no_event_at_commitment_signed() {
-	// T4. bLIP-36 has the provider stop a held payment's timer once both `commitment_signed` of
-	// the splice are exchanged. No event is raised at that point today, on either side. The only
-	// event of the signing is `SpliceNegotiated`, raised later, when the peer's `tx_signatures`
-	// are in, and only for a side that added inputs or outputs of its own.
+fn blip36_event_at_commitment_signed() {
+	// T4, turned round by C10. bLIP-36 has the provider stop a held payment's timer once both
+	// `commitment_signed` of the splice are exchanged. `SpliceCommitmentsSigned` is raised at
+	// that point on each side, when it has processed the peer's `commitment_signed`: by the
+	// wallet, which got the provider's before it signed, when it signs; by the provider when the
+	// wallet's arrives. Also for a provider that added nothing, which gets no `SpliceNegotiated`.
+	// `SpliceNegotiated` still comes later, with the peer's `tx_signatures`.
 	//
 	// The messages around that point, which an event raised there has to fit:
 	// - a side's `commitment_signed` goes out when that side has signed the transaction, which
@@ -19475,13 +19545,13 @@ fn blip36_no_event_at_commitment_signed() {
 	// - the side that sends `tx_signatures` first sends them once the peer's `commitment_signed`
 	//   is in and it has signed, whichever comes last. Which side that is depends on the value
 	//   of the inputs each side added.
-	do_blip36_no_event_at_commitment_signed(Blip36ProviderPart::Nothing);
-	do_blip36_no_event_at_commitment_signed(Blip36ProviderPart::OneCoin);
-	do_blip36_no_event_at_commitment_signed(Blip36ProviderPart::TwoCoins);
+	do_blip36_event_at_commitment_signed(Blip36ProviderPart::Nothing);
+	do_blip36_event_at_commitment_signed(Blip36ProviderPart::OneCoin);
+	do_blip36_event_at_commitment_signed(Blip36ProviderPart::TwoCoins);
 }
 
 #[cfg(test)]
-fn do_blip36_no_event_at_commitment_signed(provider_part: Blip36ProviderPart) {
+fn do_blip36_event_at_commitment_signed(provider_part: Blip36ProviderPart) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -19535,13 +19605,14 @@ fn do_blip36_no_event_at_commitment_signed(provider_part: Blip36ProviderPart) {
 	assert!(provider.node.get_and_clear_pending_events().is_empty());
 
 	// The wallet gets the provider's `commitment_signed` before it has signed, and keeps it for
-	// later: nothing is stored and nothing goes out.
+	// later: nothing is stored and nothing goes out. Nor is anything reported: its only event is
+	// still the one asking it to sign (checked when it signs below).
 	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
 	check_added_monitors(wallet, 0);
 	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
 
 	// The wallet signs. Its `commitment_signed` goes out, and the provider's is now stored: both
-	// are in on the wallet's side, and there is no event. If the wallet is the one to send
+	// are in on the wallet's side, which it reports. If the wallet is the one to send
 	// `tx_signatures` first, they go out here too.
 	blip36_sign_funding_transaction(wallet);
 	check_added_monitors(wallet, 1);
@@ -19559,14 +19630,15 @@ fn do_blip36_no_event_at_commitment_signed(provider_part: Blip36ProviderPart) {
 		MessageSendEvent::SendTxSignatures { msg, .. } => msg,
 		msg_event => panic!("Unexpected event {msg_event:?}"),
 	});
-	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let wallet_funding_txo = expect_splice_commitments_signed_event(wallet, &provider_id);
 
-	// The provider gets the wallet's `commitment_signed`: both are in on its side too, and there
-	// is no event. If the provider is the one to send `tx_signatures` first, it sends them now;
-	// otherwise nothing goes out at all.
+	// The provider gets the wallet's `commitment_signed`: both are in on its side too, which it
+	// reports, whatever it added. If the provider is the one to send `tx_signatures` first, it
+	// sends them now; otherwise nothing goes out at all.
 	provider.node.handle_commitment_signed(wallet_id, &wallet_commit_sig);
 	check_added_monitors(provider, 1);
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	let provider_funding_txo = expect_splice_commitments_signed_event(provider, &wallet_id);
+	assert_eq!(provider_funding_txo, wallet_funding_txo);
 
 	if let Some(wallet_tx_signatures) = wallet_tx_signatures_sent_first {
 		assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
@@ -19607,6 +19679,124 @@ fn do_blip36_no_event_at_commitment_signed(provider_part: Blip36ProviderPart) {
 	let provider_txn = provider.tx_broadcaster.txn_broadcast();
 	assert_eq!(wallet_txn.len(), 1);
 	assert_eq!(wallet_txn, provider_txn);
+	assert_eq!(wallet_funding_txo.txid, wallet_txn[0].compute_txid());
+}
+
+/// The provider (node 0), which adds nothing, and the wallet (node 1) get to the point where the
+/// wallet has signed and sent its `commitment_signed`. Returns the wallet's `commitment_signed`,
+/// not yet delivered, and the new funding outpoint the wallet reported.
+#[cfg(test)]
+fn blip36_splice_to_wallet_commitment_signed<'a, 'b, 'c, 'd>(
+	nodes: &'a Vec<Node<'b, 'c, 'd>>, channel_id: ChannelId,
+) -> (msgs::CommitmentSigned, bitcoin::OutPoint) {
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let handshake =
+		blip36_wallet_starts_splice(provider, wallet, channel_id, Blip36WalletSplice::Out, None);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		None,
+		0,
+		handshake.new_funding_script(),
+	);
+	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
+	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
+	blip36_sign_funding_transaction(wallet);
+	check_added_monitors(wallet, 1);
+	let wallet_commit_sig = match get_htlc_update_msgs(wallet, &provider_id) {
+		msgs::CommitmentUpdate { mut commitment_signed, .. } => commitment_signed.remove(0),
+	};
+	let wallet_funding_txo = expect_splice_commitments_signed_event(wallet, &provider_id);
+	(wallet_commit_sig, wallet_funding_txo)
+}
+
+#[test]
+fn blip36_event_waits_for_async_monitor_update() {
+	// C10. The provider reports the `commitment_signed` exchange only once the monitor update
+	// storing the wallet's `commitment_signed` has completed, not when it is merely processed;
+	// its `tx_signatures` (it sends first) are held until then too.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+	let (wallet_commit_sig, wallet_funding_txo) =
+		blip36_splice_to_wallet_commitment_signed(&nodes, channel_id);
+
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	provider.node.handle_commitment_signed(wallet_id, &wallet_commit_sig);
+	check_added_monitors(provider, 1);
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+
+	provider.chain_monitor.complete_sole_pending_chan_update(&channel_id);
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	let provider_tx_signatures =
+		get_event_msg!(provider, MessageSendEvent::SendTxSignatures, wallet_id);
+	let provider_funding_txo = expect_splice_commitments_signed_event(provider, &wallet_id);
+	assert_eq!(provider_funding_txo, wallet_funding_txo);
+
+	wallet.node.handle_tx_signatures(provider_id, &provider_tx_signatures);
+	let wallet_tx_signatures =
+		get_event_msg!(wallet, MessageSendEvent::SendTxSignatures, provider_id);
+	expect_splice_pending_event(wallet, &provider_id);
+	provider.node.handle_tx_signatures(wallet_id, &wallet_tx_signatures);
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	assert_eq!(provider.tx_broadcaster.txn_broadcast().len(), 1);
+	assert_eq!(wallet.tx_broadcaster.txn_broadcast().len(), 1);
+}
+
+#[test]
+fn blip36_event_raised_again_after_reload() {
+	// C10. The event is persisted with the `ChannelManager` until handled: a provider that
+	// reloads from a manager written before it handled the event gets it again, for the same
+	// funding. The splice then completes.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let persister;
+	let chain_monitor;
+	let provider_reload;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+	let (wallet_commit_sig, wallet_funding_txo) =
+		blip36_splice_to_wallet_commitment_signed(&nodes, channel_id);
+
+	nodes[0].node.handle_commitment_signed(wallet_id, &wallet_commit_sig);
+	check_added_monitors(&nodes[0], 1);
+	// The provider's `tx_signatures` are lost with the disconnection below.
+	let _ = get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, wallet_id);
+	let provider_ser = nodes[0].node.encode();
+	assert_eq!(expect_splice_commitments_signed_event(&nodes[0], &wallet_id), wallet_funding_txo);
+
+	nodes[0].node.peer_disconnected(wallet_id);
+	nodes[1].node.peer_disconnected(provider_id);
+	let monitor = get_monitor!(nodes[0], channel_id).encode();
+	reload_node!(nodes[0], &provider_ser, &[&monitor], persister, chain_monitor, provider_reload);
+	assert_eq!(expect_splice_commitments_signed_event(&nodes[0], &wallet_id), wallet_funding_txo);
+
+	// The provider retransmits its `tx_signatures` on reconnection, and the splice completes.
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_interactive_tx_sigs = (false, true);
+	reconnect_nodes(reconnect_args);
+	let wallet_tx_signatures =
+		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, provider_id);
+	expect_splice_pending_event(&nodes[1], &provider_id);
+	nodes[0].node.handle_tx_signatures(wallet_id, &wallet_tx_signatures);
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	assert_eq!(nodes[0].tx_broadcaster.txn_broadcast().len(), 1);
+	assert_eq!(nodes[1].tx_broadcaster.txn_broadcast().len(), 1);
 }
 
 #[test]

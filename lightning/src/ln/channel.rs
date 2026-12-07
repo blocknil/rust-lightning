@@ -1275,6 +1275,11 @@ pub(super) struct MonitorRestoreUpdates {
 	pub channel_ready_order: ChannelReadyOrder,
 	pub announcement_sigs: Option<msgs::AnnouncementSignatures>,
 	pub funding_tx_signed: Option<FundingTxSigned>,
+	/// Blocknil patch (blip36-c10): the new funding outpoint of a splice round whose
+	/// counterparty initial `commitment_signed` was processed and is now persisted by the monitor
+	/// update that just completed. It is processed only once our funding signatures are in, when
+	/// ours is sent (or, with an asynchronous signer, queued until the signer returns).
+	pub splice_commitments_signed: Option<bitcoin::OutPoint>,
 	/// The sources of outbound HTLCs that were forwarded and irrevocably committed on this channel
 	/// (the outbound edge), along with their outbound amounts. Useful to store in the inbound HTLC
 	/// to ensure it gets resolved.
@@ -10457,6 +10462,25 @@ where
 		// the conservative side to avoid missing state changes.
 		let mut requires_channel_manager_persistence = false;
 
+		// Blocknil patch (blip36-c10): `monitor_pending_tx_signatures` is set only when the
+		// counterparty's initial `commitment_signed` of a splice round is processed, which
+		// happens only once we have signed and sent ours, so both are now exchanged and theirs
+		// is persisted. Read before the round can move on below, once `tx_signatures` are
+		// exchanged.
+		let splice_commitments_signed = self
+			.context
+			.monitor_pending_tx_signatures
+			.then(|| self.pending_splice.as_ref())
+			.flatten()
+			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
+			.and_then(|funding_negotiation| funding_negotiation.as_funding())
+			.and_then(|funding| funding.get_funding_txo())
+			.map(|funding_txo| funding_txo.into_bitcoin_outpoint());
+		debug_assert_eq!(
+			splice_commitments_signed.is_some(),
+			self.context.monitor_pending_tx_signatures
+		);
+
 		// We want to clear that the monitor update for our `tx_signatures` has completed, but
 		// we may still need to hold back the message until it's ready to be sent.
 		let mut tx_signatures = self
@@ -10574,7 +10598,7 @@ where
 				raa: None, commitment_update: None, commitment_order: RAACommitmentOrder::RevokeAndACKFirst,
 				accepted_htlcs, failed_htlcs, finalized_claimed_htlcs, pending_update_adds,
 				funding_broadcastable, channel_ready, channel_ready_order, announcement_sigs,
-				funding_tx_signed, committed_outbound_htlc_sources,
+				funding_tx_signed, splice_commitments_signed, committed_outbound_htlc_sources,
 				requires_channel_manager_persistence,
 			};
 		}
@@ -10606,8 +10630,8 @@ where
 		MonitorRestoreUpdates {
 			raa, commitment_update, commitment_order, accepted_htlcs, failed_htlcs, finalized_claimed_htlcs,
 			pending_update_adds, funding_broadcastable, channel_ready, channel_ready_order,
-			announcement_sigs, funding_tx_signed, committed_outbound_htlc_sources,
-			requires_channel_manager_persistence,
+			announcement_sigs, funding_tx_signed, splice_commitments_signed,
+			committed_outbound_htlc_sources, requires_channel_manager_persistence,
 		}
 	}
 
