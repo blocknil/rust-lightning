@@ -19425,6 +19425,65 @@ fn do_blip36_contribution_queued_while_quiescent_lands_in_peers_splice(
 }
 
 #[test]
+fn blip36_wallet_splice_out_held_to_providers_inbound_depth() {
+	// Beside C1. A provider that needs no confirmations for its own coins and six for a
+	// counterparty's (outbound depth 0, inbound 6) adds a coin to a splice the wallet starts. The
+	// wallet takes 1,000 sats out: it adds no input, but an output of its own. Only the shared
+	// output is left out of what the wallet contributed, so the provider still holds this splice
+	// to its inbound depth, and sends no `splice_locked` before six confirmations.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut provider_config = test_default_channel_config();
+	provider_config.channel_config.inbound_splice_min_depth = 6;
+	provider_config.channel_config.outbound_splice_min_depth = 0;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(provider_config), None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+
+	let handshake = blip36_wallet_starts_splice(
+		provider,
+		wallet,
+		channel_id,
+		Blip36WalletSplice::Out,
+		Some(Amount::from_sat(50_000)),
+	);
+	let (wallet_inputs, wallet_outputs) = handshake.wallet_contribution.clone().into_tx_parts();
+	assert!(wallet_inputs.is_empty());
+	assert_eq!(wallet_outputs.len(), 1);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		handshake.provider_contribution.clone(),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	// Nothing is locked when the signatures are exchanged.
+	let (splice_tx, splice_locked) = sign_interactive_funding_tx(
+		SignInteractiveFundingTxArgs::new(wallet, provider).with_acceptor_contribution(),
+	);
+	assert!(splice_locked.is_none());
+	expect_splice_pending_event(wallet, &provider_id);
+	expect_splice_pending_event(provider, &wallet_id);
+
+	// Nor at five confirmations.
+	mine_transaction(wallet, &splice_tx);
+	mine_transaction(provider, &splice_tx);
+	connect_blocks(wallet, 4);
+	connect_blocks(provider, 4);
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+
+	// At six the provider locks, as does the wallet (its own settings are six and six).
+	lock_splice_after_blocks(provider, wallet, 1);
+}
+
+#[test]
 fn blip36_queuing_contribution_sends_stfu() {
 	// T2. With no splice under way, a contribution the provider queues makes the provider propose
 	// quiescence itself, and it becomes the initiator of the splice. So a provider can't queue

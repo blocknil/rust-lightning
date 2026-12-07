@@ -3732,17 +3732,27 @@ impl<'a> From<&'a Transaction> for ConfirmedTransaction<'a> {
 	}
 }
 
-/// The minimum depth of a splice given which sides contribute inputs or outputs to it: the
-/// maximum of `outbound_splice_min_depth` if we do, and of `inbound_splice_min_depth` if the
-/// counterparty does or if we don't.
+/// The minimum depth of a splice given which sides contribute inputs or outputs to it and whether
+/// its transaction can be mined yet: the maximum of `outbound_splice_min_depth` if we contribute,
+/// and of `inbound_splice_min_depth` if the counterparty contributes, if we don't, or if the
+/// transaction's locktime is not final.
+///
+/// The locktime is the initiator's choice. A splice the counterparty starts and only we add to is
+/// otherwise held to our outbound setting alone, so without the last rule a counterparty could
+/// have a transaction that can't be mined locked with no confirmations. As when we fund a
+/// transaction ourselves, a locktime one block past our best block still counts as final, in
+/// case the counterparty has seen a block we have not.
 fn splice_minimum_depth_for_contributions(
 	config: &ChannelConfig, has_local_contribution: bool, has_remote_contribution: bool,
+	funding_tx_locktime: LockTime, best_block_height: u32,
 ) -> u32 {
+	let locktime_is_final = funding_tx_locktime.is_block_height()
+		&& funding_tx_locktime.to_consensus_u32() <= best_block_height.saturating_add(1);
 	let mut min_depth = 0;
 	if has_local_contribution {
 		min_depth = min_depth.max(config.outbound_splice_min_depth);
 	}
-	if has_remote_contribution || !has_local_contribution {
+	if has_remote_contribution || !has_local_contribution || !locktime_is_final {
 		min_depth = min_depth.max(config.inbound_splice_min_depth);
 	}
 	min_depth
@@ -5266,14 +5276,19 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 	///
 	/// The shared input and output don't count as the counterparty's when it is the initiator:
 	/// with no inputs of its own it has nothing it could double-spend, so a splice it starts and
-	/// only we add inputs or outputs to is held to our outbound setting alone. A splice neither
-	/// side adds anything to is still held to our inbound setting, so that a splice is never
-	/// locked without confirmations unless one of our two settings is zero.
-	fn splice_minimum_depth(&self, signing_session: &InteractiveTxSigningSession) -> u32 {
+	/// only we add inputs or outputs to is held to our outbound setting alone, provided its
+	/// transaction can be mined at `best_block_height`. A splice neither side adds anything to is
+	/// still held to our inbound setting, so that a splice is never locked without confirmations
+	/// unless one of our two settings is zero.
+	fn splice_minimum_depth(
+		&self, signing_session: &InteractiveTxSigningSession, best_block_height: u32,
+	) -> u32 {
 		splice_minimum_depth_for_contributions(
 			&self.config.options,
 			signing_session.has_local_contribution(),
 			signing_session.has_remote_contribution(),
+			signing_session.unsigned_tx().tx().lock_time,
+			best_block_height,
 		)
 	}
 
@@ -10119,7 +10134,7 @@ where
 
 				if let Some(signing_session) = signing_session {
 					funding.minimum_depth_override =
-						Some(self.context.splice_minimum_depth(signing_session));
+						Some(self.context.splice_minimum_depth(signing_session, best_block_height));
 				}
 
 				let contribution = pending_splice.negotiation_contribution.take();
@@ -19133,7 +19148,12 @@ mod tests {
 		// Which of the two splice depth settings applies, by who adds inputs or outputs to the
 		// splice. The shared input and output are not a contribution of the counterparty's, so
 		// "only we contribute" is also a splice the counterparty starts and only we add to.
-		use crate::ln::channel::splice_minimum_depth_for_contributions as depth;
+		use crate::ln::channel::splice_minimum_depth_for_contributions;
+		let height = 800_000;
+		let depth = |config: &crate::util::config::ChannelConfig, local, remote| {
+			let locktime = LockTime::from_height(height).unwrap();
+			splice_minimum_depth_for_contributions(config, local, remote, locktime, height)
+		};
 		let mut config = crate::util::config::ChannelConfig::default();
 		config.inbound_splice_min_depth = 6;
 		config.outbound_splice_min_depth = 2;
@@ -19154,6 +19174,35 @@ mod tests {
 		assert_eq!(depth(&config, false, true), 6);
 		assert_eq!(depth(&config, true, true), 6);
 		assert_eq!(depth(&config, false, false), 6);
+	}
+
+	#[test]
+	fn splice_minimum_depth_by_locktime() {
+		// A splice only we contribute to is held to our outbound setting alone only if its
+		// transaction can be mined: the locktime is the initiator's choice, and a counterparty
+		// that starts the splice must not get a transaction that can't be mined locked with no
+		// confirmations.
+		use crate::ln::channel::splice_minimum_depth_for_contributions;
+		let height = 800_000;
+		let mut config = crate::util::config::ChannelConfig::default();
+		config.inbound_splice_min_depth = 6;
+		config.outbound_splice_min_depth = 0;
+		let depth = |locktime: u32| {
+			let locktime = LockTime::from_consensus(locktime);
+			splice_minimum_depth_for_contributions(&config, true, false, locktime, height)
+		};
+		// Final: no locktime, a past height, our best block, and one block past it (a
+		// counterparty that has seen a block we have not).
+		assert_eq!(depth(0), 0);
+		assert_eq!(depth(height - 1), 0);
+		assert_eq!(depth(height), 0);
+		assert_eq!(depth(height + 1), 0);
+		// Not final: two blocks past our best block, far in the future, and any locktime given
+		// as a time.
+		assert_eq!(depth(height + 2), 6);
+		assert_eq!(depth(499_999_999), 6);
+		assert_eq!(depth(500_000_000), 6);
+		assert_eq!(depth(u32::MAX), 6);
 	}
 
 	#[test]
