@@ -17,8 +17,11 @@
 //! types"). The design is infra `docs/notes/blip36-stage-e-design.md`. Nothing in LDK acts on
 //! these types yet: a seller's answer and a buyer's request come with bLIP-36's stage F.
 
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1::ecdsa::Signature;
-use bitcoin::ScriptBuf;
+use bitcoin::secp256k1::{Message, PublicKey, Secp256k1, SecretKey, Signing, Verification};
+use bitcoin::{Script, ScriptBuf};
 
 use crate::io::{self, Read};
 use crate::ln::msgs::DecodeError;
@@ -333,6 +336,53 @@ pub struct WillFund {
 	pub funding_script: ScriptBuf,
 	/// The seller's signature over the rate and the script.
 	pub signature: Signature,
+}
+
+/// The tag liquidity ads puts before the signed data, so the signature can't be used elsewhere.
+const PURCHASE_TAG: &[u8] = b"liquidity_ads_purchase";
+
+/// The digest a seller signs when it sells funds: `SHA256("liquidity_ads_purchase" ||
+/// funding_rate || funding_script)`, with the rate in its 20-byte encoding and the script's bytes
+/// without a length (liquidity ads, "Computing liquidity fees"; eclair's `signedData`).
+pub fn purchase_digest(funding_rate: &FundingRate, funding_script: &Script) -> Sha256 {
+	let mut engine = Sha256::engine();
+	engine.input(PURCHASE_TAG);
+	engine.input(&funding_rate.encode());
+	engine.input(funding_script.as_bytes());
+	Sha256::from_engine(engine)
+}
+
+/// Signs a purchase of funds at `funding_rate` into `funding_script` with `node_secret`, for
+/// [`NodeSigner::sign_liquidity_ads_purchase`] implementations. It builds the digest itself
+/// ([`purchase_digest`]) and signs deterministically (RFC 6979).
+///
+/// [`NodeSigner::sign_liquidity_ads_purchase`]: crate::sign::NodeSigner::sign_liquidity_ads_purchase
+pub fn sign_purchase<C: Signing>(
+	secp_ctx: &Secp256k1<C>, node_secret: &SecretKey, funding_rate: &FundingRate,
+	funding_script: &Script,
+) -> Signature {
+	let digest = purchase_digest(funding_rate, funding_script);
+	secp_ctx.sign_ecdsa(&Message::from_digest(digest.to_byte_array()), node_secret)
+}
+
+impl WillFund {
+	/// Whether this answer is the seller's for a purchase into `expected_funding_script`: the
+	/// script is that one, and the signature over the rate and the script verifies with the
+	/// seller's node id. The script the buyer expects is checked, never only the one sent.
+	///
+	/// Checking that the rate is the one requested is the caller's: it compares
+	/// [`Self::funding_rate`] with its request.
+	pub fn verify<C: Verification>(
+		&self, secp_ctx: &Secp256k1<C>, seller_node_id: &PublicKey,
+		expected_funding_script: &Script,
+	) -> bool {
+		if self.funding_script.as_script() != expected_funding_script {
+			return false;
+		}
+		let digest = purchase_digest(&self.funding_rate, &self.funding_script);
+		let message = Message::from_digest(digest.to_byte_array());
+		secp_ctx.verify_ecdsa(&message, &self.signature, seller_node_id).is_ok()
+	}
 }
 
 impl Writeable for WillFund {
@@ -772,5 +822,115 @@ mod tests {
 		assert_eq!(fees(&money, 0, MAX_MONEY + 1, 1, false), Err(()), "row 14");
 		assert_eq!(fees(&money, 0, 1, MAX_MONEY + 1, false), Err(()), "row 15");
 		assert_eq!(fees(&money, 0, u64::MAX, u64::MAX, false), Err(()), "row 16");
+	}
+
+	// The node key of bolts#1153's `liquidity-ads.json`, which eclair's tests also use.
+	fn spec_node_secret() -> SecretKey {
+		SecretKey::from_slice(&hex(
+			"57ac961f1b80ebfb610037bf9c96c6333699bde42257919a53974811c34649e3",
+		))
+		.unwrap()
+	}
+
+	#[test]
+	fn purchase_signatures_match_the_spec_vectors() {
+		// Each published `will_fund` signature, reproduced byte for byte: the signer builds the
+		// digest from the rate and the script and signs deterministically.
+		let secp_ctx = Secp256k1::new();
+		let secret = spec_node_secret();
+		let node_id = PublicKey::from_secret_key(&secp_ctx, &secret);
+		assert_eq!(
+			node_id.serialize().to_vec(),
+			hex("03ca9b880627d2d4e3b33164f66946349f820d26aa9572fe0e525e534850cbd413")
+		);
+		let eclair_rate = FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 1_000_000,
+			funding_weight: 500,
+			funding_fee_basis: 100,
+			funding_fee_base_sat: 10,
+			channel_creation_fee_sat: 1_000,
+		};
+		let vectors = [
+			// bolts#1153 `liquidity-ads.json`, `accept_channel2`'s `provide_funding`.
+			(
+				rate_2(),
+				"00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c",
+				"c57cf393f6bd534472ec08cbfbbc7268501b32f563a21cdf02a99127c4f25168249acd6509f96b2e93843c3b838ee4808c75d0a15ff71ba886fda980b8ca954f",
+			),
+			// eclair `LiquidityAdsSpec.scala:44-46`.
+			(
+				eclair_rate,
+				"00202395c9c52c02ca069f1d56a3c6124bf8b152a617328c76e6b31f83ace370c2ff",
+				"a53106bd20027b0215480ff0b06b2bf9324bb257c2a0e74c2604ec347493f90d3a975d56a68b21a6cc48d6763d96f70e1d630dd1720cf6b7314d4304050fe265",
+			),
+			// eclair d.6 and d.7 (`LightningMessageCodecsSpec.scala:537`, `:553`): the
+			// signature in their `acceptBin`.
+			(
+				rate_1(),
+				"00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c",
+				"035875ad2279190f6bfcc75a8bdccafeddfc2700a03587e3621114bf43b60d2c0de977ba0337b163d320471720a683ae211bea07742a2c4204dd5eb0bda75135",
+			),
+		];
+		for (rate, script, signature) in vectors {
+			let script = ScriptBuf::from(hex(script));
+			let signature = Signature::from_compact(&hex(signature)).unwrap();
+			assert_eq!(sign_purchase(&secp_ctx, &secret, &rate, &script), signature);
+			let will_fund =
+				WillFund { funding_rate: rate, funding_script: script.clone(), signature };
+			assert!(will_fund.verify(&secp_ctx, &node_id, &script));
+		}
+	}
+
+	#[test]
+	fn keys_manager_signs_purchases_with_its_node_key() {
+		use crate::sign::{KeysManager, NodeSigner, Recipient};
+		let secp_ctx = Secp256k1::new();
+		let keys = KeysManager::new(&[42; 32], 0, 0, true);
+		let node_id = keys.get_node_id(Recipient::Node).unwrap();
+		let script = ScriptBuf::from(hex(
+			"00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c",
+		));
+		let signature = keys.sign_liquidity_ads_purchase(&rate_1(), &script).unwrap();
+		let will_fund =
+			WillFund { funding_rate: rate_1(), funding_script: script.clone(), signature };
+		assert!(will_fund.verify(&secp_ctx, &node_id, &script));
+		// Signed over another rate or script, it doesn't verify for this one.
+		let other = WillFund { funding_rate: rate_2(), ..will_fund.clone() };
+		assert!(!other.verify(&secp_ctx, &node_id, &script));
+		let other_script = ScriptBuf::from(hex("0014aabbccddeeff00112233445566778899aabbccdd"));
+		let other = WillFund { funding_script: other_script.clone(), ..will_fund.clone() };
+		assert!(!other.verify(&secp_ctx, &node_id, &other_script));
+	}
+
+	#[test]
+	fn verify_refuses_what_is_not_the_sellers() {
+		let secp_ctx = Secp256k1::new();
+		let secret = spec_node_secret();
+		let node_id = PublicKey::from_secret_key(&secp_ctx, &secret);
+		let script = ScriptBuf::from(hex(
+			"00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c",
+		));
+		let good = WillFund {
+			funding_rate: rate_2(),
+			funding_script: script.clone(),
+			signature: sign_purchase(&secp_ctx, &secret, &rate_2(), &script),
+		};
+		assert!(good.verify(&secp_ctx, &node_id, &script));
+
+		// Another key's node id.
+		let other_id =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[7; 32]).unwrap());
+		assert!(!good.verify(&secp_ctx, &other_id, &script));
+		// Not the script the buyer expects, even though the signature covers the one sent.
+		let expected = ScriptBuf::from(hex("deadbeef"));
+		assert!(!good.verify(&secp_ctx, &node_id, &expected));
+		// Another rate than the one signed.
+		let changed_rate = WillFund { funding_rate: rate_1(), ..good.clone() };
+		assert!(!changed_rate.verify(&secp_ctx, &node_id, &script));
+		// eclair d.2's zero signature parses, and doesn't verify.
+		let zero =
+			WillFund { signature: Signature::from_compact(&[0u8; 64]).unwrap(), ..good.clone() };
+		assert!(!zero.verify(&secp_ctx, &node_id, &script));
 	}
 }

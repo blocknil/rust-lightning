@@ -281,6 +281,13 @@ impl NodeSigner for KeyProvider {
 		unreachable!()
 	}
 
+	fn sign_liquidity_ads_purchase(
+		&self, _funding_rate: &lightning::ln::liquidity_ads::FundingRate,
+		_funding_script: &bitcoin::Script,
+	) -> Result<bitcoin::secp256k1::ecdsa::Signature, ()> {
+		unreachable!()
+	}
+
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		lightning::util::message_signing::sign(msg, &self.node_secret)
 	}
