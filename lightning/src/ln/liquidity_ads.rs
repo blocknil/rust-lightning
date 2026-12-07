@@ -169,6 +169,7 @@ impl Writeable for WillFundRates {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		// A u16 count on the wire. A seller offers a handful of rates; more than u16::MAX could
 		// not fit a message anyway.
+		debug_assert!(self.funding_rates.len() <= u16::MAX as usize);
 		(self.funding_rates.len() as u16).write(w)?;
 		for rate in &self.funding_rates {
 			rate.write(w)?;
@@ -208,17 +209,26 @@ pub enum PaymentDetails {
 	/// Type 0, `from_channel_balance`. Its value is empty.
 	FromChannelBalance,
 	/// Type 128, `from_future_htlc`: the payments whose relay pays the fee.
+	///
+	/// The list is read as sent: the spec's encoding allows it to be empty or to repeat a hash, so
+	/// a seller checks it before acting on it.
 	FromFutureHtlc {
 		/// The payments' hashes.
 		payment_hashes: Vec<PaymentHash>,
 	},
 	/// Type 130, `from_channel_balance_for_future_htlc`: the payments the funds are added for.
+	///
+	/// The list is read as sent: the spec's encoding allows it to be empty or to repeat a hash, so
+	/// a seller checks it before acting on it.
 	FromChannelBalanceForFutureHtlc {
 		/// The payments' hashes.
 		payment_hashes: Vec<PaymentHash>,
 	},
 	/// Any other type, 129 included, kept as read. It is read rather than refused so that a seller
 	/// can reject the funding attempt, as liquidity ads says, instead of failing the message.
+	///
+	/// Never built for types 0, 128 or 130, which have their own variants: it would compare
+	/// unequal to the same record read back, or write bytes the reader refuses.
 	Unknown {
 		/// The payment type.
 		payment_type: u64,
@@ -252,7 +262,8 @@ impl Writeable for PaymentDetails {
 				}
 				Ok(())
 			},
-			PaymentDetails::Unknown { data, .. } => {
+			PaymentDetails::Unknown { payment_type, data } => {
+				debug_assert!(![0, 128, 130].contains(payment_type));
 				BigSize(data.len() as u64).write(w)?;
 				w.write_all(data)
 			},
@@ -377,16 +388,20 @@ pub fn sign_purchase<C: Signing>(
 }
 
 impl WillFund {
-	/// Whether this answer is the seller's for a purchase into `expected_funding_script`: the
-	/// script is that one, and the signature over the rate and the script verifies with the
-	/// seller's node id. The script the buyer expects is checked, never only the one sent.
+	/// Whether this answer is the seller's for the purchase the buyer requested, liquidity ads'
+	/// three checks on `will_fund`: the rate is `expected_funding_rate`, the one requested; the
+	/// script is `expected_funding_script`, the buyer's own; and the signature over the two
+	/// verifies with the seller's node id. The rate and script the buyer expects are checked,
+	/// never only the ones sent.
 	///
-	/// Checking that the rate is the one requested is the caller's: it compares
-	/// [`Self::funding_rate`] with its request.
+	/// A high-S signature is refused, as LDK refuses it elsewhere; a node signer makes low-S ones.
 	pub fn verify<C: Verification>(
 		&self, secp_ctx: &Secp256k1<C>, seller_node_id: &PublicKey,
-		expected_funding_script: &Script,
+		expected_funding_rate: &FundingRate, expected_funding_script: &Script,
 	) -> bool {
+		if &self.funding_rate != expected_funding_rate {
+			return false;
+		}
 		if self.funding_script.as_script() != expected_funding_script {
 			return false;
 		}
@@ -415,19 +430,28 @@ impl Readable for WillFund {
 	}
 }
 
-/// The fee a buyer pays for funds bought at a [`FundingRate`], in sats.
+/// The fee a buyer pays for funds bought at a [`FundingRate`], in sats. Only [`fees`] builds
+/// one, so both parts are always within its bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fees {
-	/// The seller's on-chain cost: its `funding_weight` at the funding feerate.
-	pub mining_sat: u64,
-	/// The fixed and proportional fees.
-	pub service_sat: u64,
+	mining_sat: u64,
+	service_sat: u64,
 }
 
 impl Fees {
+	/// The seller's on-chain cost: its `funding_weight` at the funding feerate.
+	pub fn mining_sat(&self) -> u64 {
+		self.mining_sat
+	}
+
+	/// The fixed and proportional fees.
+	pub fn service_sat(&self) -> u64 {
+		self.service_sat
+	}
+
 	/// The whole fee.
 	pub fn total_sat(&self) -> u64 {
-		// Both parts are bounded by `fees` well below u64::MAX / 2.
+		// `fees` bounds each part well below u64::MAX / 2, and nothing else builds a `Fees`.
 		self.mining_sat + self.service_sat
 	}
 }
@@ -441,7 +465,9 @@ impl Fees {
 /// ```
 ///
 /// Each division rounds down on its own, as the spec writes them; a buyer and a seller must
-/// compute the same fee to the sat, so this is the only place it is computed. For a splice,
+/// compute the same fee to the sat, so this is the only place it is computed. For the same reason
+/// the formula is frozen across releases: any change to it is a protocol change, needs the
+/// maintainers' approval, and must still pass the `fees_fixed_table` test unchanged. For a splice,
 /// `funding_amount_sat` is the seller's contribution and `funding_feerate_per_kw` the feerate of
 /// `splice_init`; `is_channel_creation` is false.
 ///
@@ -738,6 +764,34 @@ mod tests {
 		bytes.extend_from_slice(&[0u8; 40]);
 		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::ShortRead);
 		assert_eq!(read_fails::<PaymentDetails>(&hex("c8 05 0102")), DecodeError::ShortRead);
+
+		// Non-minimal BigSize type and length.
+		assert_eq!(read_fails::<PaymentDetails>(&hex("fd0080 00")), DecodeError::InvalidValue);
+		let mut bytes = hex("80 fd0020");
+		bytes.extend_from_slice(&[0u8; 32]);
+		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::InvalidValue);
+		// Huge lengths are read against the bytes there, never allocated: a hash list, an
+		// unknown value, and a count of rates.
+		let mut bytes = hex("80 ff ffffffffffffffe0");
+		bytes.extend_from_slice(&[0u8; 40]);
+		assert_eq!(read_fails::<PaymentDetails>(&bytes), DecodeError::ShortRead);
+		assert_eq!(
+			read_fails::<PaymentDetails>(&hex("c8 ff ffffffffffffffff")),
+			DecodeError::ShortRead
+		);
+		assert_eq!(read_fails::<WillFundRates>(&hex("ffff")), DecodeError::ShortRead);
+	}
+
+	#[test]
+	fn payment_types_answer_only_for_their_own_bits() {
+		// Only bit 129 set, in 17 bytes: neither neighbour is supported.
+		let mut bytes = hex("0011 02");
+		bytes.extend_from_slice(&[0u8; 16]);
+		let types: PaymentTypes = Readable::read(&mut &bytes[..]).unwrap();
+		assert!(!types.supports(PaymentType::FromFutureHtlc));
+		assert!(!types.supports(PaymentType::FromChannelBalanceForFutureHtlc));
+		assert!(!types.supports(PaymentType::FromChannelBalance));
+		assert_eq!(types.encode(), bytes);
 	}
 
 	#[test]
@@ -866,7 +920,7 @@ mod tests {
 			let fees = fees(&rate, feerate, requested, contributed, creation)
 				.unwrap_or_else(|()| panic!("row {}: an error", row));
 			assert_eq!(
-				(fees.mining_sat, fees.service_sat, fees.total_sat()),
+				(fees.mining_sat(), fees.service_sat(), fees.total_sat()),
 				(mining, service, total),
 				"row {}",
 				row
@@ -934,7 +988,7 @@ mod tests {
 			assert_eq!(sign_purchase(&secp_ctx, &secret, &rate, &script), signature);
 			let will_fund =
 				WillFund { funding_rate: rate, funding_script: script.clone(), signature };
-			assert!(will_fund.verify(&secp_ctx, &node_id, &script));
+			assert!(will_fund.verify(&secp_ctx, &node_id, &will_fund.funding_rate, &script));
 		}
 	}
 
@@ -950,13 +1004,13 @@ mod tests {
 		let signature = keys.sign_liquidity_ads_purchase(&rate_1(), &script).unwrap();
 		let will_fund =
 			WillFund { funding_rate: rate_1(), funding_script: script.clone(), signature };
-		assert!(will_fund.verify(&secp_ctx, &node_id, &script));
+		assert!(will_fund.verify(&secp_ctx, &node_id, &rate_1(), &script));
 		// Signed over another rate or script, it doesn't verify for this one.
 		let other = WillFund { funding_rate: rate_2(), ..will_fund.clone() };
-		assert!(!other.verify(&secp_ctx, &node_id, &script));
+		assert!(!other.verify(&secp_ctx, &node_id, &rate_2(), &script));
 		let other_script = ScriptBuf::from(hex("0014aabbccddeeff00112233445566778899aabbccdd"));
 		let other = WillFund { funding_script: other_script.clone(), ..will_fund.clone() };
-		assert!(!other.verify(&secp_ctx, &node_id, &other_script));
+		assert!(!other.verify(&secp_ctx, &node_id, &rate_1(), &other_script));
 	}
 
 	#[test]
@@ -972,22 +1026,63 @@ mod tests {
 			funding_script: script.clone(),
 			signature: sign_purchase(&secp_ctx, &secret, &rate_2(), &script),
 		};
-		assert!(good.verify(&secp_ctx, &node_id, &script));
+		assert!(good.verify(&secp_ctx, &node_id, &rate_2(), &script));
+		// Validly signed by the seller, but not at the rate the buyer requested.
+		assert!(!good.verify(&secp_ctx, &node_id, &rate_1(), &script));
 
 		// Another key's node id.
 		let other_id =
 			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[7; 32]).unwrap());
-		assert!(!good.verify(&secp_ctx, &other_id, &script));
+		assert!(!good.verify(&secp_ctx, &other_id, &rate_2(), &script));
 		// Not the script the buyer expects, even though the signature covers the one sent.
 		let expected = ScriptBuf::from(hex("deadbeef"));
-		assert!(!good.verify(&secp_ctx, &node_id, &expected));
+		assert!(!good.verify(&secp_ctx, &node_id, &rate_2(), &expected));
 		// Another rate than the one signed.
 		let changed_rate = WillFund { funding_rate: rate_1(), ..good.clone() };
-		assert!(!changed_rate.verify(&secp_ctx, &node_id, &script));
+		assert!(!changed_rate.verify(&secp_ctx, &node_id, &rate_1(), &script));
 		// eclair d.2's zero signature parses, and doesn't verify.
 		let zero =
 			WillFund { signature: Signature::from_compact(&[0u8; 64]).unwrap(), ..good.clone() };
-		assert!(!zero.verify(&secp_ctx, &node_id, &script));
+		assert!(!zero.verify(&secp_ctx, &node_id, &rate_2(), &script));
+
+		// The same signature in its high-S form (s replaced by n - s) is refused.
+		const ORDER: [u8; 32] = [
+			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+			0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+			0xd0, 0x36, 0x41, 0x41,
+		];
+		let mut compact = good.signature.serialize_compact();
+		let mut borrow = 0i16;
+		for i in (0..32).rev() {
+			let difference = ORDER[i] as i16 - compact[32 + i] as i16 - borrow;
+			borrow = if difference < 0 { 1 } else { 0 };
+			compact[32 + i] = (difference + 256 * borrow) as u8;
+		}
+		let mut high_s = Signature::from_compact(&compact).unwrap();
+		let high = WillFund { signature: high_s, ..good.clone() };
+		assert!(!high.verify(&secp_ctx, &node_id, &rate_2(), &script));
+		high_s.normalize_s();
+		assert_eq!(high_s, good.signature);
+	}
+
+	#[test]
+	fn phantom_keys_manager_signs_purchases_with_its_node_key() {
+		// A phantom node sells under its own node id; the phantom key is shared by several nodes
+		// and is never a seller's.
+		use crate::sign::{NodeSigner, PhantomKeysManager, Recipient};
+		let secp_ctx = Secp256k1::new();
+		let keys = PhantomKeysManager::new(&[42; 32], 0, 0, &[43; 32], true);
+		let node_id = keys.get_node_id(Recipient::Node).unwrap();
+		let phantom_id = keys.get_node_id(Recipient::PhantomNode).unwrap();
+		assert_ne!(node_id, phantom_id);
+		let script = ScriptBuf::from(hex(
+			"00202ec38203f4cf37a3b377d9a55c7ae0153c643046dbdbe2ffccfb11b74420103c",
+		));
+		let signature = keys.sign_liquidity_ads_purchase(&rate_1(), &script).unwrap();
+		let will_fund =
+			WillFund { funding_rate: rate_1(), funding_script: script.clone(), signature };
+		assert!(will_fund.verify(&secp_ctx, &node_id, &rate_1(), &script));
+		assert!(!will_fund.verify(&secp_ctx, &phantom_id, &rate_1(), &script));
 	}
 
 	#[test]
