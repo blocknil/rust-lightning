@@ -3739,15 +3739,17 @@ impl<'a> From<&'a Transaction> for ConfirmedTransaction<'a> {
 ///
 /// The locktime is the initiator's choice. A splice the counterparty starts and only we add to is
 /// otherwise held to our outbound setting alone, so without the last rule a counterparty could
-/// have a transaction that can't be mined locked with no confirmations. As when we fund a
-/// transaction ourselves, a locktime one block past our best block still counts as final, in
-/// case the counterparty has seen a block we have not.
+/// have a transaction that can't be mined locked with no confirmations. The locktime is final
+/// only if the transaction can be mined in the next block as we see it, i.e. it is a height no
+/// higher than our best block: the transaction is broadcast once, and mempools drop one they
+/// can't mine yet. A counterparty that has seen a block we have not, and uses its height, is
+/// held to the inbound depth as a result.
 fn splice_minimum_depth_for_contributions(
 	config: &ChannelConfig, has_local_contribution: bool, has_remote_contribution: bool,
 	funding_tx_locktime: LockTime, best_block_height: u32,
 ) -> u32 {
 	let locktime_is_final = funding_tx_locktime.is_block_height()
-		&& funding_tx_locktime.to_consensus_u32() <= best_block_height.saturating_add(1);
+		&& funding_tx_locktime.to_consensus_u32() <= best_block_height;
 	let mut min_depth = 0;
 	if has_local_contribution {
 		min_depth = min_depth.max(config.outbound_splice_min_depth);
@@ -5275,9 +5277,11 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 	/// counterparty does or if we don't.
 	///
 	/// The shared input and output don't count as the counterparty's when it is the initiator:
-	/// with no inputs of its own it has nothing it could double-spend, so a splice it starts and
-	/// only we add inputs or outputs to is held to our outbound setting alone, provided its
-	/// transaction can be mined at `best_block_height`. A splice neither side adds anything to is
+	/// with no inputs of its own, the only way it can replace the splice transaction is to
+	/// broadcast a commitment transaction of the funding the splice spends, which we watch for
+	/// until the splice is locked on both sides. So a splice it starts and only we add inputs or
+	/// outputs to is held to our outbound setting alone, provided its transaction can be mined
+	/// in the block after `best_block_height`. A splice neither side adds anything to is
 	/// still held to our inbound setting, so that a splice is never locked without confirmations
 	/// unless one of our two settings is zero.
 	fn splice_minimum_depth(
@@ -19191,14 +19195,14 @@ mod tests {
 			let locktime = LockTime::from_consensus(locktime);
 			splice_minimum_depth_for_contributions(&config, true, false, locktime, height)
 		};
-		// Final: no locktime, a past height, our best block, and one block past it (a
-		// counterparty that has seen a block we have not).
+		// Final: no locktime, a past height, and our best block (the transaction can be mined
+		// in the next block).
 		assert_eq!(depth(0), 0);
 		assert_eq!(depth(height - 1), 0);
 		assert_eq!(depth(height), 0);
-		assert_eq!(depth(height + 1), 0);
-		// Not final: two blocks past our best block, far in the future, and any locktime given
+		// Not final: any height past our best block, far in the future, and any locktime given
 		// as a time.
+		assert_eq!(depth(height + 1), 6);
 		assert_eq!(depth(height + 2), 6);
 		assert_eq!(depth(499_999_999), 6);
 		assert_eq!(depth(500_000_000), 6);
