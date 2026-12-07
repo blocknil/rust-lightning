@@ -457,6 +457,51 @@ pub fn fees(
 	Ok(Fees { mining_sat: mining, service_sat: service })
 }
 
+/// Whether a buyer can pay for funds from its channel balance: bLIP-36's seller should reject a
+/// purchase paid any other way, and its buyer must pay this way, when the buyer "has enough
+/// channel balance to pay the liquidity fees". bLIP-36 doesn't say how "enough" is computed; both
+/// sides call this one function, so they reach the same answer.
+///
+/// - `floor_balance_msat`: the buyer's balance as LDK counts it for a splice, after the commitment
+///   fee and pending HTLCs.
+/// - `fee_sat`: the fee from [`fees`], in sats.
+/// - `onchain_share_sat`: the buyer's share of the splice transaction's fee.
+/// - `new_reserve_sat`: the buyer's reserve after the splice, from [`splice_reserve_sat`].
+///
+/// True when `floor_balance_msat >= (onchain_share_sat + fee_sat + new_reserve_sat) * 1000`.
+/// Equality is enough, as in LDK's own reserve check. An overflowing sum answers false.
+pub fn can_buy(
+	floor_balance_msat: u64, fee_sat: u64, onchain_share_sat: u64, new_reserve_sat: u64,
+) -> bool {
+	onchain_share_sat
+		.checked_add(fee_sat)
+		.and_then(|sum| sum.checked_add(new_reserve_sat))
+		.and_then(|sum| sum.checked_mul(1000))
+		.map_or(false, |needed_msat| floor_balance_msat >= needed_msat)
+}
+
+/// The reserve a buyer must keep after a splice to `post_channel_value_sat`, computed the way LDK
+/// computes it for the splice, so buyer and seller pass [`can_buy`] the same number.
+///
+/// The inputs are those of the reserve the buyer's counterparty selected for it:
+/// - on the buyer's own node, `dust_limit_sat` is the channel's holder dust limit, and
+///   `is_0reserve` is whether the counterparty-selected reserve is zero today;
+/// - on the seller's node, `dust_limit_sat` is the channel's counterparty dust limit, and
+///   `is_0reserve` is whether the holder-selected reserve is zero today.
+///
+/// Both name the same number, set from the buyer's dust limit. `None` if `post_channel_value_sat`
+/// is below `dust_limit_sat`.
+pub fn splice_reserve_sat(
+	post_channel_value_sat: u64, dust_limit_sat: u64, is_0reserve: bool,
+) -> Option<u64> {
+	crate::ln::channel::get_v2_channel_reserve_satoshis(
+		post_channel_value_sat,
+		dust_limit_sat,
+		is_0reserve,
+	)
+	.ok()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -932,5 +977,63 @@ mod tests {
 		let zero =
 			WillFund { signature: Signature::from_compact(&[0u8; 64]).unwrap(), ..good.clone() };
 		assert!(!zero.verify(&secp_ctx, &node_id, &script));
+	}
+
+	#[test]
+	fn can_buy_boundary() {
+		// The provider's rate at 253 sat/kw for 100,000 sats: a 669 sat fee (fees_fixed_table).
+		let fee_sat = 669;
+		let share_sat = 150;
+		for reserve_sat in [3_000u64, 0] {
+			let needed_msat = (share_sat + fee_sat + reserve_sat) * 1000;
+			assert!(can_buy(needed_msat, fee_sat, share_sat, reserve_sat), "exact, {reserve_sat}");
+			assert!(!can_buy(needed_msat - 1, fee_sat, share_sat, reserve_sat), "1 msat short");
+			assert!(!can_buy(needed_msat - 1000, fee_sat, share_sat, reserve_sat), "1 sat short");
+			assert!(can_buy(needed_msat + 1000, fee_sat, share_sat, reserve_sat), "1 sat over");
+		}
+		// The fee is in sats: the same number read as msat would be enough, as sats it isn't.
+		assert!(!can_buy(669_999, 669, 0, 1));
+		assert!(can_buy(670_000, 669, 0, 1));
+		// Nothing to pay: any balance, even zero, is enough.
+		assert!(can_buy(0, 0, 0, 0));
+	}
+
+	#[test]
+	fn can_buy_overflow_is_false() {
+		assert!(!can_buy(u64::MAX, u64::MAX, 1, 0));
+		assert!(!can_buy(u64::MAX, 1, u64::MAX, 0));
+		assert!(!can_buy(u64::MAX, 0, 1, u64::MAX));
+		// The sum fits, its msat don't.
+		assert!(!can_buy(u64::MAX, u64::MAX / 1000 + 1, 0, 0));
+		// The largest sum whose msat fit.
+		assert!(can_buy(u64::MAX, u64::MAX / 1000, 0, 0));
+	}
+
+	#[test]
+	fn splice_reserve_at_its_edges() {
+		// 1% of the value, rounded down.
+		assert_eq!(splice_reserve_sat(300_000, 354, false), Some(3_000));
+		assert_eq!(splice_reserve_sat(300_099, 354, false), Some(3_000));
+		assert_eq!(splice_reserve_sat(300_100, 354, false), Some(3_001));
+		// The dust limit is the floor.
+		assert_eq!(splice_reserve_sat(35_400, 354, false), Some(354));
+		assert_eq!(splice_reserve_sat(35_499, 354, false), Some(354));
+		assert_eq!(splice_reserve_sat(35_500, 354, false), Some(355));
+		assert_eq!(splice_reserve_sat(10_000, 354, false), Some(354));
+		// A zero-reserve channel stays zero.
+		assert_eq!(splice_reserve_sat(300_000, 354, true), Some(0));
+		// At the dust limit, and below it.
+		assert_eq!(splice_reserve_sat(354, 354, false), Some(354));
+		assert_eq!(splice_reserve_sat(353, 354, false), None);
+		assert_eq!(splice_reserve_sat(353, 354, true), None);
+		// The two post-splice values a purchase sees: channel + requested, and the larger actual
+		// value when the seller adds more. The larger value gives the larger reserve.
+		let channel_sat = 1_000_000;
+		let requested_sat = 2_000_000;
+		assert_eq!(splice_reserve_sat(channel_sat + requested_sat, 354, false), Some(30_000));
+		assert_eq!(
+			splice_reserve_sat(channel_sat + requested_sat + 500_000, 354, false),
+			Some(35_000)
+		);
 	}
 }
