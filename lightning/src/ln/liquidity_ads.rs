@@ -520,8 +520,9 @@ pub fn fees(
 /// channel balance to pay the liquidity fees". bLIP-36 doesn't say how "enough" is computed; both
 /// sides call this one function, so they reach the same answer.
 ///
-/// - `floor_balance_msat`: the buyer's balance as LDK counts it for a splice, after the commitment
-///   fee and pending HTLCs.
+/// - `floor_balance_msat`: the buyer's balance as LDK counts it for a splice: the lower of its
+///   balances on the two commitments, after pending HTLCs, and for the channel's funder after the
+///   anchors and the fee of a commitment with one more HTLC.
 /// - `fee_sat`: the fee from [`fees`], in sats.
 /// - `onchain_share_sat`: the buyer's share of the splice transaction's fee.
 /// - `new_reserve_sat`: the buyer's reserve after the splice, from [`splice_reserve_sat`].
@@ -547,8 +548,12 @@ pub fn can_buy(
 /// - on the seller's node, `dust_limit_sat` is the channel's counterparty dust limit, and
 ///   `is_0reserve` is whether the holder-selected reserve is zero today.
 ///
-/// Both name the same number, set from the buyer's dust limit. `None` if `post_channel_value_sat`
-/// is below `dust_limit_sat`.
+/// Both name the same number, set from the buyer's dust limit. Both sides pass the same
+/// `post_channel_value_sat`, known to both before the request: the channel's value plus the
+/// amount requested.
+///
+/// `None` if `post_channel_value_sat` is below `dust_limit_sat`; a caller treats that, and an
+/// overflow computing `post_channel_value_sat`, as "cannot buy".
 pub fn splice_reserve_sat(
 	post_channel_value_sat: u64, dust_limit_sat: u64, is_0reserve: bool,
 ) -> Option<u64> {
