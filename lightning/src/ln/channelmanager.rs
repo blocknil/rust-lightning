@@ -14119,6 +14119,29 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		Ok(())
 	}
 
+	/// Fails a contribution of ours that only pays our share of a splice's fee and is still
+	/// queued when our counterparty starts a splice or a replacement of one itself.
+	///
+	/// Such a contribution is for a splice we start now. Merged into the counterparty's round it
+	/// would add nothing, pay nothing and be reported to no one, and left queued it would start
+	/// by itself once that round is over, whether the round is accepted or refused. So it is
+	/// failed, with [`Event::SpliceNegotiationFailed`], and the counterparty's round is handled
+	/// without it.
+	fn fail_queued_fee_only_contribution(
+		&self, funded_channel: &mut FundedChannel<SP>, counterparty_node_id: &PublicKey,
+	) {
+		if let Some(splice_funding_failed) = funded_channel.take_queued_fee_only_contribution() {
+			let events = splice_negotiation_failed_events(
+				funded_channel.context.channel_id(),
+				*counterparty_node_id,
+				funded_channel.context.get_user_id(),
+				splice_funding_failed,
+				events::NegotiationFailureReason::CannotInitiateRbf,
+			);
+			self.pending_events.lock().unwrap().extend(events.map(|event| (event, None)));
+		}
+	}
+
 	/// Handle incoming splice request, transition channel to splice-pending (unless some check fails).
 	fn internal_splice_init(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceInit,
@@ -14148,6 +14171,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
 					let user_channel_id = funded_channel.context.get_user_id();
+					self.fail_queued_fee_only_contribution(funded_channel, counterparty_node_id);
 					match funded_channel.splice_init(
 						msg,
 						&self.entropy_source,
@@ -14205,6 +14229,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
 					let user_channel_id = funded_channel.context.get_user_id();
+					self.fail_queued_fee_only_contribution(funded_channel, counterparty_node_id);
 					match funded_channel.tx_init_rbf(
 						msg,
 						&self.entropy_source,
