@@ -649,8 +649,9 @@ pub struct ChannelConfig {
 	pub accept_underpaying_htlcs: bool,
 	/// The minimum number of confirmations we will wait for before sending `splice_locked` for a
 	/// splice which we do not contribute any inputs or outputs to. The shared funding input and
-	/// output a counterparty adds as the splice's initiator don't count as its contribution, so a
-	/// splice it starts adding nothing else is not held to this depth.
+	/// output a counterparty adds as the splice's initiator don't count as its contribution: a
+	/// splice it starts adding nothing else is held to this depth only if we don't contribute to
+	/// it either, or if its transaction's locktime is not final yet.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
 	/// funding transaction confirms, so RBFing splices will not be possible.
@@ -658,7 +659,9 @@ pub struct ChannelConfig {
 	/// Default value: `6`
 	pub inbound_splice_min_depth: u32,
 	/// The minimum number of confirmations we will wait for before sending `splice_locked` for a
-	/// splice which we contribute inputs or outputs to.
+	/// splice which we contribute inputs or outputs to. It alone applies to a splice our
+	/// counterparty starts and only we add inputs or outputs to, so setting it to zero locks such
+	/// a splice in before it confirms although the counterparty chose its feerate.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
 	/// funding transaction confirms, so RBFing splices will not be possible.
