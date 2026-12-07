@@ -19783,3 +19783,152 @@ fn blip36_tx_abort_with_no_splice_pending_is_not_echoed() {
 
 	blip36_assert_payments_flow(provider, wallet);
 }
+
+#[test]
+fn test_liquidity_ads_splice_reserve_matches_ldk_on_both_sides() {
+	// liquidity_ads::splice_reserve_sat must name the reserve LDK holds a buyer to after a splice,
+	// from the buyer's own node and from the seller's. The channel's two reserves differ (node 0
+	// opens zero-reserve for node 1, node 1 keeps 1% for node 0) and so do the dust limits, so
+	// reading the other side's fields gives the wrong number.
+	use crate::ln::liquidity_ads::splice_reserve_sat;
+
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	const CHANNEL_VALUE_SAT: u64 = 100_000;
+	const SPLICE_IN_SAT: u64 = 200_000;
+	const NODE_0_DUST_LIMIT_SAT: u64 = 354;
+	const NODE_1_DUST_LIMIT_SAT: u64 = 500;
+
+	nodes[0]
+		.node
+		.create_channel_to_trusted_peer_0reserve(node_id_1, CHANNEL_VALUE_SAT, 0, 42, None, None)
+		.unwrap();
+	let open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_id_1);
+	assert_eq!(open_channel.common_fields.dust_limit_satoshis, NODE_0_DUST_LIMIT_SAT);
+	nodes[1].node.handle_open_channel(node_id_0, &open_channel);
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match events[0] {
+		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			// Not a trusted peer: node 1 selects the usual reserve for node 0.
+			nodes[1]
+				.node
+				.accept_inbound_channel(&temporary_channel_id, &node_id_0, 0, None)
+				.unwrap();
+		},
+		_ => panic!("Unexpected event"),
+	};
+	let accept_channel = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_id_0);
+	nodes[0].node.handle_accept_channel(node_id_1, &accept_channel);
+
+	let (temporary_channel_id, tx, _) =
+		create_funding_transaction(&nodes[0], &node_id_1, CHANNEL_VALUE_SAT, 42);
+	nodes[0]
+		.node
+		.funding_transaction_generated(temporary_channel_id, node_id_1, tx.clone())
+		.unwrap();
+	nodes[1].node.handle_funding_created(
+		node_id_0,
+		&get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_id_1),
+	);
+	check_added_monitors(&nodes[1], 1);
+	expect_channel_pending_event(&nodes[1], &node_id_0);
+	nodes[0].node.handle_funding_signed(
+		node_id_1,
+		&get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_id_0),
+	);
+	check_added_monitors(&nodes[0], 1);
+	expect_channel_pending_event(&nodes[0], &node_id_1);
+	nodes[0].tx_broadcaster.clear();
+	let (channel_ready, channel_id) =
+		create_chan_between_nodes_with_value_confirm(&nodes[0], &nodes[1], &tx);
+	let (announcement, as_update, bs_update) =
+		create_chan_between_nodes_with_value_b(&nodes[0], &nodes[1], &channel_ready);
+	update_nodes_with_chan_announce(&nodes, 0, 1, &announcement, &as_update, &bs_update);
+
+	// Node 1's dust limit differs from node 0's, set on both nodes' views of it.
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(nodes[0], nodes[1], per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().counterparty_dust_limit_satoshis = NODE_1_DUST_LIMIT_SAT;
+	}
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(nodes[1], nodes[0], per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().holder_dust_limit_satoshis = NODE_1_DUST_LIMIT_SAT;
+	}
+
+	// Each node's view before the splice: (holder dust, counterparty dust, holder-selected
+	// reserve, counterparty-selected reserve).
+	let view = |node: &Node, counterparty: &Node| {
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(node, counterparty, per_peer_state_lock, peer_state_lock, channel_id);
+		(
+			chan.context().holder_dust_limit_satoshis,
+			chan.context().counterparty_dust_limit_satoshis,
+			chan.funding().holder_selected_channel_reserve_satoshis,
+			chan.funding().counterparty_selected_channel_reserve_satoshis.unwrap(),
+		)
+	};
+	let before_0 = view(&nodes[0], &nodes[1]);
+	let before_1 = view(&nodes[1], &nodes[0]);
+	assert_eq!(before_0, (NODE_0_DUST_LIMIT_SAT, NODE_1_DUST_LIMIT_SAT, 0, 1_000));
+	assert_eq!(before_1, (NODE_1_DUST_LIMIT_SAT, NODE_0_DUST_LIMIT_SAT, 1_000, 0));
+
+	let _ = provide_anchor_reserves(&nodes);
+	let contribution =
+		initiate_splice_in(&nodes[0], &nodes[1], channel_id, Amount::from_sat(SPLICE_IN_SAT));
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let after_0 = view(&nodes[0], &nodes[1]);
+	let after_1 = view(&nodes[1], &nodes[0]);
+	assert_eq!(after_0, (NODE_0_DUST_LIMIT_SAT, NODE_1_DUST_LIMIT_SAT, 0, 3_000));
+	assert_eq!(after_1, (NODE_1_DUST_LIMIT_SAT, NODE_0_DUST_LIMIT_SAT, 3_000, 0));
+	let details_0 = &nodes[0].node.list_channels()[0];
+	let details_1 = &nodes[1].node.list_channels()[0];
+	// The splice adds a few sats more than asked; the value LDK holds is the one used.
+	let post_value_sat = details_0.channel_value_satoshis;
+	assert!(post_value_sat >= CHANNEL_VALUE_SAT + SPLICE_IN_SAT);
+	assert!(post_value_sat < CHANNEL_VALUE_SAT + SPLICE_IN_SAT + 100);
+
+	// The buyer's reserve, from the buyer's node: its holder dust limit and whether the reserve
+	// its counterparty selected for it is zero.
+	let from_buyer = |(holder_dust, _, _, counterparty_selected): (u64, u64, u64, u64)| {
+		splice_reserve_sat(post_value_sat, holder_dust, counterparty_selected == 0).unwrap()
+	};
+	// The buyer's reserve, from the seller's node: its counterparty dust limit and whether the
+	// reserve it selected for the buyer is zero.
+	let from_seller = |(_, counterparty_dust, holder_selected, _): (u64, u64, u64, u64)| {
+		splice_reserve_sat(post_value_sat, counterparty_dust, holder_selected == 0).unwrap()
+	};
+
+	// Node 0 buys from node 1: 1% of the new value.
+	assert_eq!(from_buyer(before_0), 3_000);
+	assert_eq!(from_seller(before_1), 3_000);
+	assert_eq!(details_0.unspendable_punishment_reserve, Some(3_000));
+	assert_eq!(details_1.counterparty.unspendable_punishment_reserve, 3_000);
+	// Node 1 buys from node 0: still zero.
+	assert_eq!(from_buyer(before_1), 0);
+	assert_eq!(from_seller(before_0), 0);
+	assert_eq!(details_1.unspendable_punishment_reserve, Some(0));
+	assert_eq!(details_0.counterparty.unspendable_punishment_reserve, 0);
+	// The other side's fields name the other reserve.
+	assert_ne!(from_seller(before_0), from_buyer(before_0));
+}
