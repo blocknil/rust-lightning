@@ -823,14 +823,14 @@ mod tests {
 
 	#[test]
 	#[cfg(debug_assertions)]
-	#[should_panic]
+	#[should_panic(expected = "assertion failed")]
 	fn unknown_never_writes_a_known_type() {
 		let _ = PaymentDetails::Unknown { payment_type: 128, data: vec![] }.encode();
 	}
 
 	#[test]
 	#[cfg(debug_assertions)]
-	#[should_panic]
+	#[should_panic(expected = "assertion failed")]
 	fn will_fund_rates_never_write_more_rates_than_their_count_holds() {
 		let rates = WillFundRates {
 			funding_rates: vec![rate_1(); u16::MAX as usize + 1],
