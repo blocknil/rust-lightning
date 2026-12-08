@@ -7540,6 +7540,12 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 /// the application answers or quiescence ends.
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct PendingFundingRequest {
+	/// A random value that names this request and no other, so that an answer meant for an
+	/// earlier request on the channel (one dropped at a disconnect, or one whose event is
+	/// replayed after a restart) can't be taken as the answer to this one. Random, not a
+	/// counter: nothing here is persisted, and a counter would start again after a restart.
+	#[allow(dead_code)] // Read by the answer, which is not built yet.
+	request_id: [u8; 32],
 	/// The message, kept whole: the answer carries on from it as `splice_init` handling does for
 	/// a splice with no request.
 	#[allow(dead_code)] // Read by the answer, which is not built yet.
@@ -7552,7 +7558,10 @@ pub(super) enum SpliceInitResponse {
 	Ack(msgs::SpliceAck),
 	/// Blocknil patch (bLIP-36 1/6): the message asks us to add funds and we sell liquidity. It
 	/// is recorded and nothing is sent: the application answers, see [`PendingFundingRequest`].
-	FundingRequested,
+	FundingRequested {
+		/// The value that names the recorded request.
+		request_id: [u8; 32],
+	},
 }
 
 #[cfg(any(test, fuzzing))]
@@ -14560,15 +14569,19 @@ where
 		// is odd) and handles the splice as it always did.
 		//
 		// A contribution of our own that is queued is left queued: it is not the seller's part
-		// of a purchase, which comes with the answer.
+		// of a purchase, which comes with the answer. The one exception is a queued contribution
+		// that only pays our share of a fee: our caller has failed it before calling us, as it
+		// does for every `splice_init`, since such a contribution is never kept for later.
 		if sells_liquidity && msg.request_funding.is_some() {
 			log_info!(
 				logger,
 				"Received splice_init with a funding request for channel {}; waiting for it to be accepted or rejected",
 				self.context.channel_id,
 			);
-			self.pending_funding_request = Some(PendingFundingRequest { splice_init: msg.clone() });
-			return Ok(SpliceInitResponse::FundingRequested);
+			let request_id = entropy_source.get_secure_random_bytes();
+			self.pending_funding_request =
+				Some(PendingFundingRequest { request_id, splice_init: msg.clone() });
+			return Ok(SpliceInitResponse::FundingRequested { request_id });
 		}
 
 		let feerate = FeeRate::from_sat_per_kwu(msg.funding_feerate_per_kw as u64);
@@ -16166,6 +16179,12 @@ where
 	/// Blocknil patch (ldk3-quiescence-276): the [`QuiescentAction`] waiting for quiescence, if any.
 	pub(super) fn queued_quiescent_action(&self) -> Option<&QuiescentAction> {
 		self.quiescent_action.as_ref()
+	}
+
+	/// Blocknil patch (bLIP-36 1/6): the id of the funding request waiting for our answer, if any.
+	#[cfg(test)]
+	pub(super) fn pending_funding_request_id(&self) -> Option<[u8; 32]> {
+		self.pending_funding_request.as_ref().map(|request| request.request_id)
 	}
 
 	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
