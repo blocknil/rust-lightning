@@ -767,7 +767,8 @@ pub fn splice_reserve_sat(
 /// seller's, so that the two sides sign different commitments.
 ///
 /// Both are thread-local: a test's nodes run on its thread, and no other test sees them. Each
-/// returns a guard that sets the switch back when dropped.
+/// returns a guard that puts back the value the switch had before it when dropped, so that
+/// guards may nest.
 #[cfg(test)]
 pub(crate) mod test_switches {
 	use core::cell::Cell;
@@ -777,26 +778,27 @@ pub(crate) mod test_switches {
 		static BUYER_FEE_SKEW_SAT: Cell<u64> = Cell::new(0);
 	}
 
-	/// Sets its switch back when dropped.
+	/// Puts back, when dropped, the value its switch had before it was set.
 	#[must_use]
-	pub(crate) struct Guard {
-		fee_skew: bool,
+	pub(crate) enum Guard {
+		Sold(bool),
+		FeeSkew(u64),
 	}
 
 	impl Drop for Guard {
 		fn drop(&mut self) {
-			if self.fee_skew {
-				BUYER_FEE_SKEW_SAT.with(|skew| skew.set(0));
-			} else {
-				FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(false));
+			match *self {
+				Guard::Sold(previous) => {
+					FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(previous))
+				},
+				Guard::FeeSkew(previous) => BUYER_FEE_SKEW_SAT.with(|skew| skew.set(previous)),
 			}
 		}
 	}
 
 	/// Types 0 and 130 are sold and may be asked for until the guard is dropped.
 	pub(crate) fn lift_fee_from_channel_balance_refusal() -> Guard {
-		FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(true));
-		Guard { fee_skew: false }
+		Guard::Sold(FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.replace(true)))
 	}
 
 	/// Whether types 0 and 130 are sold and may be asked for.
@@ -807,8 +809,7 @@ pub(crate) mod test_switches {
 	/// A buyer's record of a purchase has a service fee `skew_sat` above what [`super::fees`]
 	/// computes, until the guard is dropped. A seller's record is not touched.
 	pub(crate) fn skew_buyer_fee(skew_sat: u64) -> Guard {
-		BUYER_FEE_SKEW_SAT.with(|skew| skew.set(skew_sat));
-		Guard { fee_skew: true }
+		Guard::FeeSkew(BUYER_FEE_SKEW_SAT.with(|skew| skew.replace(skew_sat)))
 	}
 
 	pub(super) fn buyer_fee_skew_sat() -> u64 {
