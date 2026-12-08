@@ -62,8 +62,8 @@ use crate::ln::channel::{
 	self, hold_time_since, Channel, ChannelError, ChannelUpdateStatus, DisconnectResult,
 	FundedChannel, FundingTxSigned, InboundV1Channel, InteractiveTxMsgError, OutboundHop,
 	OutboundV1Channel, PendingV2Channel, ReconnectionMsg, ShutdownResult, SpliceFundingFailed,
-	SpliceFundingPromotion, SpliceRbfAbort, StfuResponse, UpdateFulfillCommitFetch,
-	WithChannelContext,
+	SpliceFundingPromotion, SpliceInitResponse, SpliceRbfAbort, StfuResponse,
+	UpdateFulfillCommitFetch, WithChannelContext,
 };
 use crate::ln::channel_state::ChannelDetails;
 use crate::ln::funding::{FundingContribution, FundingTemplate};
@@ -14197,6 +14197,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	fn internal_splice_init(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceInit,
 	) -> Result<(), MsgHandleErrInternal> {
+		// Blocknil patch (bLIP-36 1/6): only a node that has set rates of its own treats a
+		// `splice_init` with `request_funding` as a purchase. Read before the peer's lock is taken.
+		let sells_liquidity = self.will_fund_rates.read().unwrap().is_some();
+
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
 			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
@@ -14222,19 +14226,47 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
 					let user_channel_id = funded_channel.context.get_user_id();
+					// This comes before a funding request is recorded too: a queued contribution
+					// of ours that only pays a fee fails here even when the `splice_init` is
+					// then recorded and not answered. Any other queued contribution stays queued.
 					self.fail_queued_fee_only_contribution(funded_channel, counterparty_node_id);
 					match funded_channel.splice_init(
 						msg,
+						sells_liquidity,
 						&self.entropy_source,
 						&self.get_our_node_id(),
 						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
 						&self.logger,
 					) {
-						Ok(splice_ack_msg) => {
+						Ok(SpliceInitResponse::Ack(splice_ack_msg)) => {
 							peer_state.pending_msg_events.push(MessageSendEvent::SendSpliceAck {
 								node_id: *counterparty_node_id,
 								msg: splice_ack_msg,
 							});
+							Ok(())
+						},
+						// Blocknil patch (bLIP-36 1/6): the channel recorded a request to add
+						// funds and answered nothing. The application is asked, with the
+						// message's own fields; no `splice_ack` goes out here.
+						Ok(SpliceInitResponse::FundingRequested { request_id }) => {
+							let request = msg
+								.request_funding
+								.clone()
+								.expect("FundingRequested is only returned for a request");
+							self.pending_events.lock().unwrap().push_back((
+								events::Event::SpliceFundingRequested {
+									channel_id: msg.channel_id,
+									user_channel_id,
+									counterparty_node_id: *counterparty_node_id,
+									request_id,
+									request,
+									their_funding_contribution_satoshis: msg
+										.funding_contribution_satoshis,
+									funding_feerate_per_kw: msg.funding_feerate_per_kw,
+									locktime: msg.locktime,
+								},
+								None,
+							));
 							Ok(())
 						},
 						Err(err) => {
@@ -15277,6 +15309,17 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			},
 			None => Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id)),
 		}
+	}
+
+	/// Blocknil patch (bLIP-36 1/6): the id of the funding request waiting for our answer on the
+	/// channel, if any. For tests: the request is otherwise seen only through its event.
+	#[cfg(test)]
+	pub(crate) fn pending_funding_request_id(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+	) -> Option<[u8; 32]> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state = per_peer_state.get(counterparty_node_id)?.lock().unwrap();
+		peer_state.channel_by_id.get(channel_id)?.as_funded()?.pending_funding_request_id()
 	}
 
 	#[cfg(any(test, fuzzing, feature = "_test_utils"))]

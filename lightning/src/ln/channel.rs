@@ -2473,6 +2473,7 @@ where
 					pending_splice: None,
 					quiescent_action: None,
 					quiescent_for_our_proposal: false,
+					pending_funding_request: None,
 				};
 				let res = funded_channel.initial_commitment_signed_v2(msg, best_block, signer_provider, logger)
 					.map(|monitor| (Some(monitor), None))
@@ -7449,6 +7450,46 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 	/// [`QuiescentAction::DoNothing`] because the peer's `stfu` answered ours (`initiator = 0`), not
 	/// a crossing one; cleared whenever quiescence ends. Not persisted: quiescence never survives a reload.
 	quiescent_for_our_proposal: bool,
+
+	/// Blocknil patch (bLIP-36 1/6): the counterparty's `splice_init` that asks us to add funds
+	/// (liquidity ads' `request_funding`), received while we sell liquidity and not answered
+	/// yet: see [`PendingFundingRequest`]. While it is set the channel is quiescent with no
+	/// `pending_splice`, as it is between `stfu` and `splice_init`. Cleared whenever quiescence
+	/// ends, a disconnect included. Not persisted: quiescence never survives a reload, and a
+	/// request that isn't signed is lost like any unsigned negotiation.
+	pending_funding_request: Option<PendingFundingRequest>,
+}
+
+/// Blocknil patch (bLIP-36 1/6): a `splice_init` carrying liquidity ads' `request_funding` that
+/// we, as a seller, have not answered. Liquidity ads leaves the answer to the seller ("When
+/// receiving `request_funds`": reject, or send `will_fund`), and bLIP-36 (lines 182-195) has the
+/// seller check the request against the payments it holds, which only the application knows. So
+/// the channel answers nothing by itself: it keeps the message, as validated on receipt, until
+/// the application answers or quiescence ends.
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct PendingFundingRequest {
+	/// A random value that names this request and no other, so that an answer meant for an
+	/// earlier request on the channel (one dropped at a disconnect, or one whose event is
+	/// replayed after a restart) can't be taken as the answer to this one. Random, not a
+	/// counter: nothing here is persisted, and a counter would start again after a restart.
+	#[allow(dead_code)] // Read by the answer, which is not built yet.
+	request_id: [u8; 32],
+	/// The message, kept whole: the answer carries on from it as `splice_init` handling does for
+	/// a splice with no request.
+	#[allow(dead_code)] // Read by the answer, which is not built yet.
+	splice_init: msgs::SpliceInit,
+}
+
+/// What [`FundedChannel::splice_init`] did with a `splice_init` it accepted.
+pub(super) enum SpliceInitResponse {
+	/// The splice is under negotiation; this is our answer to send.
+	Ack(msgs::SpliceAck),
+	/// Blocknil patch (bLIP-36 1/6): the message asks us to add funds and we sell liquidity. It
+	/// is recorded and nothing is sent: the application answers, see [`PendingFundingRequest`].
+	FundingRequested {
+		/// The value that names the recorded request.
+		request_id: [u8; 32],
+	},
 }
 
 #[cfg(any(test, fuzzing))]
@@ -14272,6 +14313,15 @@ where
 			)));
 		}
 
+		// Blocknil patch (bLIP-36 1/6): a funding request we haven't answered counts as a splice
+		// under way: a second `splice_init` on top of it is refused the same way.
+		if self.pending_funding_request.is_some() {
+			return Err(ChannelError::WarnAndDisconnect(format!(
+				"Channel {} already has a funding request pending",
+				self.context.channel_id(),
+			)));
+		}
+
 		let their_funding_contribution = SignedAmount::from_sat(msg.funding_contribution_satoshis);
 		if their_funding_contribution == SignedAmount::ZERO {
 			return Err(ChannelError::WarnAndDisconnect(format!(
@@ -14410,11 +14460,40 @@ where
 		Ok((net_value, spliceable_balance))
 	}
 
+	/// Handles the counterparty's `splice_init`. `sells_liquidity` says whether this node has
+	/// set rates to sell inbound liquidity at (liquidity ads).
 	pub(crate) fn splice_init<ES: EntropySource, L: Logger>(
-		&mut self, msg: &msgs::SpliceInit, entropy_source: &ES, holder_node_id: &PublicKey,
-		min_funding_satoshis: u64, logger: &L,
-	) -> Result<msgs::SpliceAck, InteractiveTxMsgError> {
+		&mut self, msg: &msgs::SpliceInit, sells_liquidity: bool, entropy_source: &ES,
+		holder_node_id: &PublicKey, min_funding_satoshis: u64, logger: &L,
+	) -> Result<SpliceInitResponse, InteractiveTxMsgError> {
 		self.validate_splice_init(msg).map_err(|e| self.quiescent_negotiation_err(e))?;
+
+		// Blocknil patch (bLIP-36 1/6): a request to add funds is recorded, not answered.
+		// Liquidity ads ("When receiving `request_funds`") has the seller reject the request or
+		// answer with `will_fund`, and bLIP-36 (lines 182-195) has it check the payments the
+		// request names; that is the application's decision, so it is asked with an event and
+		// nothing is built or sent here. We stay quiescent with no `pending_splice`, and if no
+		// answer comes the quiescence timeout disconnects, which drops the request (see
+		// `exit_quiescence`).
+		//
+		// Only a node that sells liquidity does this. Any other node ignores the field (its TLV
+		// is odd) and handles the splice as it always did.
+		//
+		// A contribution of our own that is queued is left queued: it is not the seller's part
+		// of a purchase, which comes with the answer. The one exception is a queued contribution
+		// that only pays our share of a fee: our caller has failed it before calling us, as it
+		// does for every `splice_init`, since such a contribution is never kept for later.
+		if sells_liquidity && msg.request_funding.is_some() {
+			log_info!(
+				logger,
+				"Received splice_init with a funding request for channel {}; waiting for it to be accepted or rejected",
+				self.context.channel_id,
+			);
+			let request_id = entropy_source.get_secure_random_bytes();
+			self.pending_funding_request =
+				Some(PendingFundingRequest { request_id, splice_init: msg.clone() });
+			return Ok(SpliceInitResponse::FundingRequested { request_id });
+		}
 
 		let feerate = FeeRate::from_sat_per_kwu(msg.funding_feerate_per_kw as u64);
 		let (queued_net_value, holder_balance) = self
@@ -14498,14 +14577,14 @@ where
 			last_funding_feerate_sat_per_1000_weight: None,
 		});
 
-		Ok(msgs::SpliceAck {
+		Ok(SpliceInitResponse::Ack(msgs::SpliceAck {
 			channel_id: self.context.channel_id,
 			funding_contribution_satoshis: our_funding_contribution.to_sat(),
 			funding_pubkey: new_funding_pubkey,
 			require_confirmed_inputs: None,
-			// We don't sell inbound liquidity in a splice yet.
+			// A splice with no funding request, or on a node that doesn't sell liquidity.
 			provide_funding: None,
-		})
+		}))
 	}
 
 	/// Checks during handling tx_init_rbf for an existing splice
@@ -15986,6 +16065,11 @@ where
 		self.context.channel_state.clear_quiescent();
 		// Blocknil patch (ldk3-quiescence-276): every quiescence exit ends ours too.
 		self.quiescent_for_our_proposal = false;
+		// Blocknil patch (bLIP-36 1/6): a funding request we haven't answered lives only inside
+		// the quiescence it was made in. Whatever ends that quiescence (a disconnect above all,
+		// which is how a request nobody answers ends) drops it, so it can't be answered later
+		// on a channel that has moved on.
+		self.pending_funding_request = None;
 		was_quiescent
 	}
 
@@ -16006,6 +16090,12 @@ where
 	/// Blocknil patch (ldk3-quiescence-276): the [`QuiescentAction`] waiting for quiescence, if any.
 	pub(super) fn queued_quiescent_action(&self) -> Option<&QuiescentAction> {
 		self.quiescent_action.as_ref()
+	}
+
+	/// Blocknil patch (bLIP-36 1/6): the id of the funding request waiting for our answer, if any.
+	#[cfg(test)]
+	pub(super) fn pending_funding_request_id(&self) -> Option<[u8; 32]> {
+		self.pending_funding_request.as_ref().map(|request| request.request_id)
 	}
 
 	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
@@ -16359,6 +16449,7 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 			pending_splice: None,
 			quiescent_action: None,
 			quiescent_for_our_proposal: false,
+			pending_funding_request: None,
 		};
 
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
@@ -16697,6 +16788,7 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 			pending_splice: None,
 			quiescent_action: None,
 			quiescent_for_our_proposal: false,
+			pending_funding_request: None,
 		};
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
 			|| channel.context.signer_pending_channel_ready;
@@ -18598,6 +18690,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			pending_splice,
 			quiescent_action: None,
 			quiescent_for_our_proposal: false,
+			pending_funding_request: None,
 		})
 	}
 }

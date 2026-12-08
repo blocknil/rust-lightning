@@ -26,6 +26,7 @@ use crate::chain::transaction;
 use crate::ln::channel::FUNDING_CONF_DEADLINE_BLOCKS;
 use crate::ln::channelmanager::{InterceptId, PaymentId};
 use crate::ln::funding::FundingContribution;
+use crate::ln::liquidity_ads::RequestFunds;
 use crate::ln::msgs;
 use crate::ln::onion_utils::LocalHTLCFailureReason;
 use crate::ln::outbound_payment::RecipientOnionFields;
@@ -1875,6 +1876,57 @@ pub enum Event {
 		/// The outpoint of the round's new funding transaction.
 		new_funding_txo: OutPoint,
 	},
+	/// Used to indicate that the counterparty started a splice and asks us to add funds to it,
+	/// for a fee: its `splice_init` carries liquidity ads' `request_funding`. Raised only on a
+	/// node that sells liquidity, that is, one that has set rates with
+	/// [`ChannelManager::set_will_fund_rates`]. Any other node ignores the request and handles
+	/// the splice as one without it.
+	///
+	/// Nothing has been answered: the channel is quiescent and waits. If no answer is given, LDK
+	/// disconnects the counterparty once the quiescence has lasted two timer ticks (one to two
+	/// minutes), and the request is dropped, as it is at any disconnect. The fields are the
+	/// counterparty's, as received; nothing in `request` has been checked against our rates.
+	///
+	/// Blocknil patch (bLIP-36 1/6): liquidity ads leaves the answer to the seller ("When
+	/// receiving `request_funds`"), and bLIP-36 has the seller check the request against the
+	/// payments it holds for the buyer, which LDK doesn't know.
+	///
+	/// # Failure Behavior and Persistence
+	/// This event will eventually be replayed after failures-to-handle (i.e., the event handler
+	/// returning `Err(ReplayEvent ())`). Raising it does not by itself cause the
+	/// [`ChannelManager`] to be persisted, so it survives a restart only if the manager happened
+	/// to be written while it was pending. The request itself is never persisted: after a
+	/// restart or a disconnect the event refers to a request that is gone. `request_id` tells
+	/// such an event from one for the request that is pending now.
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	///
+	/// [`ChannelManager::set_will_fund_rates`]: crate::ln::channelmanager::ChannelManager::set_will_fund_rates
+	SpliceFundingRequested {
+		/// The `channel_id` of the channel the counterparty wants to splice.
+		channel_id: ChannelId,
+		/// The `user_channel_id` value passed in to [`ChannelManager::create_channel`] for outbound
+		/// channels, or to [`ChannelManager::accept_inbound_channel`] for inbound channels.
+		///
+		/// [`ChannelManager::create_channel`]: crate::ln::channelmanager::ChannelManager::create_channel
+		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
+		user_channel_id: u128,
+		/// The `node_id` of the channel counterparty, the buyer.
+		counterparty_node_id: PublicKey,
+		/// A random value naming this request and no other. An answer names the request it is
+		/// for with it, so an answer to a request that is gone (dropped at a disconnect or a
+		/// restart) is never applied to a later one on the same channel.
+		request_id: [u8; 32],
+		/// What the counterparty asks for: the amount, the rate it chose and how it pays the fee.
+		request: RequestFunds,
+		/// What the counterparty adds to (positive) or takes from (negative) the channel in this
+		/// splice, in satoshis: `splice_init`'s `funding_contribution_satoshis`.
+		their_funding_contribution_satoshis: i64,
+		/// The feerate the counterparty set for the splice transaction, per 1000 weight units.
+		funding_feerate_per_kw: u32,
+		/// The locktime the counterparty set for the splice transaction.
+		locktime: u32,
+	},
 	/// Used to indicate that a splice negotiation round for the given `channel_id` has failed.
 	///
 	/// Each splice attempt (initial or RBF) resolves to this event on failure, unless the
@@ -2779,6 +2831,30 @@ impl Writeable for Event {
 					(7, new_funding_txo, required),
 				});
 			},
+			&Event::SpliceFundingRequested {
+				ref channel_id,
+				ref user_channel_id,
+				ref counterparty_node_id,
+				ref request_id,
+				ref request,
+				ref their_funding_contribution_satoshis,
+				ref funding_feerate_per_kw,
+				ref locktime,
+			} => {
+				// Blocknil patch (bLIP-36 1/6): odd, so a build without the event skips it, and
+				// next to our other event (201), far from upstream's numbers (53 today).
+				203u8.write(writer)?;
+				write_tlv_fields!(writer, {
+					(1, channel_id, required),
+					(3, user_channel_id, required),
+					(5, counterparty_node_id, required),
+					(7, request, required),
+					(9, their_funding_contribution_satoshis, required),
+					(11, funding_feerate_per_kw, required),
+					(13, locktime, required),
+					(15, request_id, required),
+				});
+			},
 			&Event::SpliceNegotiationFailed {
 				ref channel_id,
 				ref user_channel_id,
@@ -3517,6 +3593,33 @@ impl MaybeReadable for Event {
 						user_channel_id: user_channel_id.0.unwrap(),
 						counterparty_node_id: counterparty_node_id.0.unwrap(),
 						new_funding_txo: new_funding_txo.0.unwrap(),
+					}))
+				};
+				f()
+			},
+			203u8 => {
+				let mut f = || {
+					_init_and_read_len_prefixed_tlv_fields!(reader, {
+						(1, channel_id, required),
+						(3, user_channel_id, required),
+						(5, counterparty_node_id, required),
+						(7, request, required),
+						(9, their_funding_contribution_satoshis, required),
+						(11, funding_feerate_per_kw, required),
+						(13, locktime, required),
+						(15, request_id, required),
+					});
+					Ok(Some(Event::SpliceFundingRequested {
+						channel_id: channel_id.0.unwrap(),
+						user_channel_id: user_channel_id.0.unwrap(),
+						counterparty_node_id: counterparty_node_id.0.unwrap(),
+						request_id: request_id.0.unwrap(),
+						request: request.0.unwrap(),
+						their_funding_contribution_satoshis: their_funding_contribution_satoshis
+							.0
+							.unwrap(),
+						funding_feerate_per_kw: funding_feerate_per_kw.0.unwrap(),
+						locktime: locktime.0.unwrap(),
 					}))
 				};
 				f()
