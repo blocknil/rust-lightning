@@ -1325,6 +1325,10 @@ pub(super) struct MonitorRestoreUpdates {
 	/// Whether the restoration changed serialized channel state that needs ChannelManager
 	/// persistence.
 	pub requires_channel_manager_persistence: bool,
+	/// Blocknil patch (Fix, F9-0): `commitment_update` is our initial `commitment_signed` of a
+	/// splice round, held until now, so any `tx_signatures` in `funding_tx_signed` must follow
+	/// it (BOLT 2: our `commitment_signed` precedes our `tx_signatures`).
+	pub sends_splice_initial_commitment_signed: bool,
 }
 
 /// The return value of `signer_maybe_unblocked`
@@ -1356,6 +1360,10 @@ pub(super) struct ReestablishResponses {
 	pub tx_abort: Option<msgs::TxAbort>,
 	pub splice_locked: Option<msgs::SpliceLocked>,
 	pub inferred_splice_locked: Option<msgs::SpliceLocked>,
+	/// Blocknil patch (Fix, F9-0): the new funding outpoint of a splice round whose initial
+	/// `commitment_signed` of ours is retransmitted now (or as soon as the signer returns it)
+	/// while the counterparty's is already processed and persisted: both are exchanged.
+	pub splice_commitments_signed: Option<bitcoin::OutPoint>,
 }
 
 /// The first message we send to our peer after connection
@@ -2389,6 +2397,7 @@ where
 					funding_tx: None,
 					splice_negotiated: None,
 					splice_locked: None,
+					monitor_update: None,
 				});
 			}
 
@@ -2404,6 +2413,7 @@ where
 					funding_tx: None,
 					splice_negotiated: None,
 					splice_locked: None,
+					monitor_update: None,
 				});
 			}
 			let err = format!("Channel {} not expecting funding signatures", context.channel_id);
@@ -2455,12 +2465,14 @@ where
 			);
 		}
 
-		let funding = pending_splice
-			.as_ref()
-			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
-			.and_then(|funding_negotiation| funding_negotiation.as_funding())
-			.unwrap_or(funding);
-		let commitment_signed = context.get_initial_commitment_signed_v2(funding, &&logger);
+		// Blocknil patch (Fix, F9-0): a splice's initial `commitment_signed` is not built here.
+		// It is sent once the monitor update set up below completes (see
+		// `monitor_pending_splice_commitment_signed`); a channel open's is sent at once, as before.
+		let commitment_signed = if pending_splice.is_some() {
+			None
+		} else {
+			context.get_initial_commitment_signed_v2(funding, &&logger)
+		};
 
 		let mut funding_tx_signed = FundingTxSigned {
 			commitment_signed,
@@ -2469,6 +2481,7 @@ where
 			funding_tx: None,
 			splice_negotiated: None,
 			splice_locked: None,
+			monitor_update: None,
 		};
 
 		// If we have a pending splice with a buffered initial commitment signed from our
@@ -2505,6 +2518,30 @@ where
 		// then close on our `tx_abort`.
 		if let Some(Err(_)) = funding_tx_signed.counterparty_initial_commitment_signed_result {
 			funding_tx_signed.commitment_signed = None;
+		}
+
+		// Blocknil patch (Fix, F9-0): BOLT 2 has the sender of a splice's `commitment_signed`
+		// "remember the details of this splice transaction" (bolt02 L1849). Ours waits for a
+		// monitor update to complete: the update of the counterparty's `commitment_signed` if it
+		// was processed above, or else one with no steps. A `ChannelManager` that writes itself
+		// before it lets its monitor updates complete (deferred monitors) so never sends ours
+		// before a copy holding the signed round is written; with inline monitors the update
+		// completes at once and nothing changes. A buffered `commitment_signed` that failed
+		// dropped the round, so nothing is held for it. See `blip36-stage-f-f9-0-b-design.md`
+		// and the patch inventory (`ldk-0.3-patch-inventory.md`).
+		if let Some(funded_channel) = self.as_funded_mut() {
+			if funded_channel.pending_splice.is_some() {
+				match funding_tx_signed.counterparty_initial_commitment_signed_result {
+					Some(Err(_)) => {},
+					Some(Ok(_)) => {
+						funded_channel.context.monitor_pending_splice_commitment_signed = true;
+					},
+					None => {
+						funding_tx_signed.monitor_update =
+							funded_channel.splice_initial_commitment_signed_barrier(&&logger);
+					},
+				}
+			}
 		}
 
 		// For zero conf channels, we don't expect the funding transaction to be ready for broadcast
@@ -4011,6 +4048,15 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	resend_order: RAACommitmentOrder,
 
 	monitor_pending_tx_signatures: bool,
+	/// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice round is held
+	/// until the monitor update in progress completes; [`FundedChannel::monitor_updating_restored`]
+	/// then sends it. BOLT 2 (bolt02 L1849) has the sender of a splice's `commitment_signed`
+	/// "remember the details of this splice transaction": with a `ChannelManager` written only
+	/// before a monitor update completes (deferred monitors), the message leaves only once a copy
+	/// holding the signed round is on disk. Not written: after a reload, the update is replayed
+	/// and the reestablish holds the message until it completes. See the patch inventory
+	/// (`ldk-0.3-patch-inventory.md`) and `blip36-stage-f-f9-0-b-design.md`.
+	monitor_pending_splice_commitment_signed: bool,
 	monitor_pending_channel_ready: bool,
 	monitor_pending_revoke_and_ack: bool,
 	monitor_pending_commitment_signed: bool,
@@ -4882,6 +4928,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			resend_order: RAACommitmentOrder::CommitmentFirst,
 
 			monitor_pending_tx_signatures: false,
+			monitor_pending_splice_commitment_signed: false,
 			monitor_pending_channel_ready: false,
 			monitor_pending_revoke_and_ack: false,
 			monitor_pending_commitment_signed: false,
@@ -5200,6 +5247,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			resend_order: RAACommitmentOrder::CommitmentFirst,
 
 			monitor_pending_tx_signatures: false,
+			monitor_pending_splice_commitment_signed: false,
 			monitor_pending_channel_ready: false,
 			monitor_pending_revoke_and_ack: false,
 			monitor_pending_commitment_signed: false,
@@ -7962,6 +8010,12 @@ pub(super) struct FundingTxSigned {
 
 	/// A `splice_locked` to send to the counterparty when the splice requires 0 confirmations.
 	pub splice_locked: Option<msgs::SpliceLocked>,
+
+	/// Blocknil patch (Fix, F9-0): a monitor update with no steps that our initial
+	/// `commitment_signed` of a splice waits for, made when no update of the counterparty's
+	/// initial `commitment_signed` was made in the same call to wait for instead. It must be
+	/// handled as any other monitor update; our `commitment_signed` is sent once it completes.
+	pub monitor_update: Option<ChannelMonitorUpdate>,
 }
 
 /// Information about a splice funding negotiation that has been completed.
@@ -9715,6 +9769,35 @@ where
 		Ok(self.push_ret_blockable_mon_update(monitor_update))
 	}
 
+	/// Blocknil patch (Fix, F9-0): a monitor update with no steps that our initial
+	/// `commitment_signed` of a splice waits for when no update of the counterparty's is made
+	/// with it (BOLT 2, bolt02 L1849: the sender "MUST remember the details of this splice
+	/// transaction"). The monitor applies an update step by step and checks only its id, so an
+	/// update with no steps changes nothing in it; it only orders our `commitment_signed` after
+	/// whatever the `ChannelManager` writes before the update completes. See
+	/// `blip36-stage-f-f9-0-b-design.md`.
+	fn splice_initial_commitment_signed_barrier<L: Logger>(
+		&mut self, logger: &L,
+	) -> Option<ChannelMonitorUpdate> {
+		self.context.latest_monitor_update_id += 1;
+		let monitor_update = ChannelMonitorUpdate {
+			update_id: self.context.latest_monitor_update_id,
+			updates: Vec::new(),
+			channel_id: Some(self.context.channel_id()),
+		};
+		self.monitor_updating_paused(
+			false,
+			false,
+			false,
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			logger,
+		);
+		self.context.monitor_pending_splice_commitment_signed = true;
+		self.push_ret_blockable_mon_update(monitor_update)
+	}
+
 	fn get_commitment_htlc_data<'a>(
 		htlcs_included: &'a [(HTLCOutputInCommitment, Option<&HTLCSource>)],
 	) -> (
@@ -10852,6 +10935,7 @@ where
 			funding_tx: None,
 			splice_negotiated: None,
 			splice_locked: None,
+			monitor_update: None,
 		};
 		if self.is_awaiting_monitor_update() && self.context.monitor_pending_tx_signatures {
 			// Although the user may have already provided our `tx_signatures`, we must not send
@@ -11079,24 +11163,58 @@ where
 		// the conservative side to avoid missing state changes.
 		let mut requires_channel_manager_persistence = false;
 
+		// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice round was held
+		// for the update that just completed (BOLT 2, bolt02 L1849; see
+		// `monitor_pending_splice_commitment_signed`). It is built first, before our
+		// `tx_signatures` are released below, so that a signer that can't sign it yet holds those
+		// too: they must follow it. The flag is cleared either way: with the peer away, the
+		// reestablish sends the message; with the signer pending, `signer_maybe_unblocked` does.
+		let held_splice_commitment_signed =
+			mem::take(&mut self.context.monitor_pending_splice_commitment_signed);
+		let splice_initial_commitment_signed = if held_splice_commitment_signed
+			&& !self.context.channel_state.is_peer_disconnected()
+		{
+			let funding = self
+				.pending_splice
+				.as_ref()
+				.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
+				.filter(|funding_negotiation| {
+					matches!(funding_negotiation, FundingNegotiation::AwaitingSignatures { .. })
+				})
+				.and_then(|funding_negotiation| funding_negotiation.as_funding());
+			debug_assert!(funding.is_some(), "A held commitment_signed is for a round being signed");
+			funding.and_then(|funding| self.context.get_initial_commitment_signed_v2(funding, logger))
+		} else {
+			None
+		};
+
 		// Blocknil patch (blip36-c10): `monitor_pending_tx_signatures` is set only when the
 		// counterparty's initial `commitment_signed` of a splice round is processed, which
-		// happens only once we have signed and sent ours, so both are now exchanged and theirs
-		// is persisted. Read before the round can move on below, once `tx_signatures` are
-		// exchanged.
-		let splice_commitments_signed = self
-			.context
-			.monitor_pending_tx_signatures
+		// happens only once we have signed ours. Theirs is now persisted, and both are exchanged
+		// once ours is queued to the peer. Ours was queued earlier unless it was held for this
+		// update (F9-0, above): then both are exchanged only if it is queued now, to a connected
+		// peer (or will be as soon as the signer returns it); otherwise the reestablish that
+		// sends it reports them. Read before the round can move on below, once `tx_signatures`
+		// are exchanged.
+		let commitments_exchanged = if held_splice_commitment_signed {
+			(splice_initial_commitment_signed.is_some() || self.context.signer_pending_funding)
+				&& !self.context.channel_state.is_peer_disconnected()
+				&& self
+					.context
+					.interactive_tx_signing_session
+					.as_ref()
+					.is_some_and(|session| session.has_received_commitment_signed())
+		} else {
+			self.context.monitor_pending_tx_signatures
+		};
+		let splice_commitments_signed = commitments_exchanged
 			.then(|| self.pending_splice.as_ref())
 			.flatten()
 			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
 			.and_then(|funding_negotiation| funding_negotiation.as_funding())
 			.and_then(|funding| funding.get_funding_txo())
 			.map(|funding_txo| funding_txo.into_bitcoin_outpoint());
-		debug_assert_eq!(
-			splice_commitments_signed.is_some(),
-			self.context.monitor_pending_tx_signatures
-		);
+		debug_assert_eq!(splice_commitments_signed.is_some(), commitments_exchanged);
 
 		// We want to clear that the monitor update for our `tx_signatures` has completed, but
 		// we may still need to hold back the message until it's ready to be sent.
@@ -11123,6 +11241,7 @@ where
 					funding_tx: None,
 					splice_negotiated: None,
 					splice_locked: None,
+					monitor_update: None,
 				});
 				requires_channel_manager_persistence = true;
 				if let Some(funding_tx) = signing_session.signed_tx() {
@@ -11211,12 +11330,14 @@ where
 		if self.context.channel_state.is_peer_disconnected() {
 			self.context.monitor_pending_revoke_and_ack = false;
 			self.context.monitor_pending_commitment_signed = false;
+			debug_assert!(splice_initial_commitment_signed.is_none());
 			return MonitorRestoreUpdates {
 				raa: None, commitment_update: None, commitment_order: RAACommitmentOrder::RevokeAndACKFirst,
 				accepted_htlcs, failed_htlcs, finalized_claimed_htlcs, pending_update_adds,
 				funding_broadcastable, channel_ready, channel_ready_order, announcement_sigs,
 				funding_tx_signed, splice_commitments_signed, committed_outbound_htlc_sources,
 				requires_channel_manager_persistence,
+				sends_splice_initial_commitment_signed: false,
 			};
 		}
 
@@ -11237,6 +11358,21 @@ where
 			commitment_update = None;
 		}
 
+		// Blocknil patch (Fix, F9-0): the held splice `commitment_signed` rides as the commitment
+		// update. No other can be pending: the channel is quiescent while a splice is signed.
+		let sends_splice_initial_commitment_signed = splice_initial_commitment_signed.is_some();
+		if let Some(commitment_signed) = splice_initial_commitment_signed {
+			debug_assert!(commitment_update.is_none() && raa.is_none());
+			commitment_update = Some(msgs::CommitmentUpdate {
+				commitment_signed: vec![commitment_signed],
+				update_add_htlcs: vec![],
+				update_fulfill_htlcs: vec![],
+				update_fail_htlcs: vec![],
+				update_fail_malformed_htlcs: vec![],
+				update_fee: None,
+			});
+		}
+
 		self.context.monitor_pending_revoke_and_ack = false;
 		self.context.monitor_pending_commitment_signed = false;
 		let commitment_order = self.context.resend_order.clone();
@@ -11249,6 +11385,7 @@ where
 			pending_update_adds, funding_broadcastable, channel_ready, channel_ready_order,
 			announcement_sigs, funding_tx_signed, splice_commitments_signed,
 			committed_outbound_htlc_sources, requires_channel_manager_persistence,
+			sends_splice_initial_commitment_signed,
 		}
 	}
 
@@ -11348,6 +11485,16 @@ where
 		} else { None };
 
 		let funding_commit_sig = if self.context.signer_pending_funding
+			&& self.pending_splice.is_some()
+			&& self.context.channel_state.is_monitor_update_in_progress()
+		{
+			// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice waits for
+			// the monitor update in progress (BOLT 2, bolt02 L1849; see
+			// `monitor_pending_splice_commitment_signed`), and its completion builds it.
+			log_trace!(logger, "Signer unblocked, but holding splice commitment_signed for a monitor update");
+			self.context.monitor_pending_splice_commitment_signed = true;
+			None
+		} else if self.context.signer_pending_funding
 			&& (self.is_v2_established() || self.pending_splice.is_some())
 		{
 			log_debug!(logger, "Attempting to generate pending initial commitment_signed...");
@@ -11414,6 +11561,7 @@ where
 				funding_tx: None,
 				splice_negotiated: None,
 				splice_locked: None,
+				monitor_update: None,
 			};
 			if let Some(funding_tx) = funding_tx {
 				let funding_logger = WithChannelContext::from(logger, &self.context, None);
@@ -11901,6 +12049,7 @@ where
 						"Signing was not completed for this funding transaction; it may be forgotten.".as_bytes().to_vec() });
 			}
 		}
+		let mut splice_commitments_signed = None;
 		if let Some(funding_txid) = retransmit_funding_commit_sig {
 			let funding = self
 				.pending_splice
@@ -11925,21 +12074,47 @@ where
 					)
 				})?;
 
-			commitment_update = self
-				.context
-				.get_initial_commitment_signed_v2(&funding, logger)
-				.map(|commitment_signed|
-					msgs::CommitmentUpdate {
-						commitment_signed: vec![commitment_signed],
-						update_add_htlcs: vec![],
-						update_fulfill_htlcs: vec![],
-						update_fail_htlcs: vec![],
-						update_fail_malformed_htlcs: vec![],
-						update_fee: None,
-					}
-				);
-			if commitment_update.is_none() {
+			let is_splice = self.pending_splice.is_some();
+			if is_splice && self.context.channel_state.is_monitor_update_in_progress() {
+				// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice waits
+				// for the monitor update in progress, as when it was first sent (BOLT 2, bolt02
+				// L1849; see `monitor_pending_splice_commitment_signed`), and our `tx_signatures`
+				// with it. The update's completion sends both.
+				log_debug!(logger, "Waiting for monitor update before retransmitting splice commitment_signed");
+				self.context.monitor_pending_splice_commitment_signed = true;
 				tx_signatures.take();
+			} else {
+				commitment_update = self
+					.context
+					.get_initial_commitment_signed_v2(&funding, logger)
+					.map(|commitment_signed|
+						msgs::CommitmentUpdate {
+							commitment_signed: vec![commitment_signed],
+							update_add_htlcs: vec![],
+							update_fulfill_htlcs: vec![],
+							update_fail_htlcs: vec![],
+							update_fail_malformed_htlcs: vec![],
+							update_fee: None,
+						}
+					);
+				if commitment_update.is_none() {
+					tx_signatures.take();
+				}
+				// Blocknil patch (Fix, F9-0, blip36-c10): with the counterparty's processed
+				// and persisted (no update is in progress), sending ours exchanges both.
+				let theirs_processed = self
+					.context
+					.interactive_tx_signing_session
+					.as_ref()
+					.is_some_and(|session| session.has_received_commitment_signed());
+				if is_splice
+					&& theirs_processed
+					&& (commitment_update.is_some() || self.context.signer_pending_funding)
+				{
+					splice_commitments_signed = funding
+						.get_funding_txo()
+						.map(|funding_txo| funding_txo.into_bitcoin_outpoint());
+				}
 			}
 		}
 
@@ -11962,6 +12137,7 @@ where
 					tx_abort: None,
 					splice_locked: None,
 					inferred_splice_locked: None,
+					splice_commitments_signed,
 				});
 			}
 
@@ -11977,6 +12153,7 @@ where
 				tx_abort,
 				splice_locked: None,
 				inferred_splice_locked: None,
+				splice_commitments_signed,
 			});
 		}
 
@@ -12110,6 +12287,7 @@ where
 				tx_abort,
 				splice_locked,
 				inferred_splice_locked,
+				splice_commitments_signed,
 			})
 		} else if msg.next_local_commitment_number == next_counterparty_commitment_number - 1
 			&& is_awaiting_remote_revoke
@@ -12139,6 +12317,7 @@ where
 					tx_abort,
 					splice_locked,
 					inferred_splice_locked,
+					splice_commitments_signed,
 				})
 			} else {
 				let commitment_update = if self.context.resend_order == RAACommitmentOrder::RevokeAndACKFirst
@@ -12168,6 +12347,7 @@ where
 					tx_abort,
 					splice_locked,
 					inferred_splice_locked,
+					splice_commitments_signed,
 				})
 			}
 		} else if msg.next_local_commitment_number < next_counterparty_commitment_number {
@@ -19994,6 +20174,8 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				resend_order,
 
 				monitor_pending_tx_signatures: monitor_pending_tx_signatures.is_some(),
+				// Not written; see its declaration.
+				monitor_pending_splice_commitment_signed: false,
 				monitor_pending_channel_ready,
 				monitor_pending_revoke_and_ack,
 				monitor_pending_commitment_signed,

@@ -7894,6 +7894,7 @@ impl<
 							funding_tx,
 							splice_negotiated,
 							splice_locked,
+							monitor_update,
 						}) => {
 							if let Some((funding_tx, tx_type)) = funding_tx {
 								let funded_chan = chan.as_funded_mut().expect(
@@ -7959,6 +7960,14 @@ impl<
 							}
 
 							if let Some(funded_chan) = chan.as_funded_mut() {
+								// A barrier is made only when the counterparty's made no update.
+								debug_assert!(
+									monitor_update.is_none()
+										|| matches!(
+											counterparty_initial_commitment_signed_result,
+											Some(Ok(None)) | None
+										)
+								);
 								match counterparty_initial_commitment_signed_result {
 									Some(Ok(Some(monitor_update))) => {
 										let funding_txo = funded_chan.funding.get_funding_txo();
@@ -8009,8 +8018,30 @@ impl<
 
 										monitor_update_result = Some(Err(err));
 									},
-									Some(Ok(None)) | None => {},
+									Some(Ok(None)) | None => {
+										// Blocknil patch (Fix, F9-0): the update our initial
+										// `commitment_signed` of a splice waits for, when the
+										// counterparty's made none (BOLT 2, bolt02 L1849).
+										// Ours is sent once it completes, not here.
+										if let Some(monitor_update) = monitor_update {
+											let funding_txo = funded_chan.funding.get_funding_txo();
+											if let Some(post_update_data) = self
+												.handle_new_monitor_update(
+													&mut peer_state.in_flight_monitor_updates,
+													&mut peer_state.monitor_update_blocked_actions,
+													&mut peer_state.pending_msg_events,
+													peer_state.is_connected,
+													funded_chan,
+													funding_txo.unwrap(),
+													monitor_update,
+												) {
+												monitor_update_result = Some(Ok(post_update_data));
+											}
+										}
+									},
 								}
+							} else {
+								debug_assert!(monitor_update.is_none());
 							}
 
 							funding_tx_signed_result = Ok(());
@@ -12027,7 +12058,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				updates.funding_tx_signed,
 				None,
 				updates.channel_ready_order,
-				TxSignaturesOrder::SignaturesFirst,
+				// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice, held
+				// for this update, goes before our `tx_signatures` (BOLT 2).
+				if updates.sends_splice_initial_commitment_signed {
+					TxSignaturesOrder::CommitmentFirst
+				} else {
+					TxSignaturesOrder::SignaturesFirst
+				},
 			);
 			needs_persist |= !htlc_forwards.is_empty();
 
@@ -13389,7 +13426,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		})?;
 		let mut peer_state_lock = peer_state_mutex.lock().unwrap();
 		let peer_state = &mut *peer_state_lock;
-		match peer_state.channel_by_id.entry(msg.channel_id) {
+		let mut post_monitor_update = None;
+		let result = match peer_state.channel_by_id.entry(msg.channel_id) {
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				let chan = chan_entry.get_mut();
 				match chan.tx_complete(msg, &self.fee_estimator, &self.logger) {
@@ -13424,6 +13462,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							funding_tx,
 							splice_negotiated,
 							splice_locked,
+							monitor_update,
 						}) = tx_complete_result.funding_tx_signed
 						{
 							// We shouldn't expect to see the splice negotiated or locked yet as we
@@ -13458,6 +13497,29 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								);
 							}
 
+							// Blocknil patch (Fix, F9-0): a splice we add nothing to is signed
+							// here, and our initial `commitment_signed` waits for this update
+							// (BOLT 2, bolt02 L1849); it is sent once the update completes.
+							if let Some(monitor_update) = monitor_update {
+								if let Some(funded_chan) = chan.as_funded_mut() {
+									let funding_txo = funded_chan.funding.get_funding_txo();
+									post_monitor_update = self.handle_new_monitor_update(
+										&mut peer_state.in_flight_monitor_updates,
+										&mut peer_state.monitor_update_blocked_actions,
+										&mut peer_state.pending_msg_events,
+										peer_state.is_connected,
+										funded_chan,
+										funding_txo.unwrap(),
+										monitor_update,
+									);
+								} else {
+									debug_assert!(
+										false,
+										"Only a splice holds its commitment_signed"
+									);
+								}
+							}
+
 							// We have a successful signing session that we need to persist.
 							self.needs_persist_flag.store(true, Ordering::Release);
 							self.event_persist_notifier.notify()
@@ -13480,7 +13542,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				&counterparty_node_id,
 				msg.channel_id,
 			)),
+		};
+		mem::drop(peer_state_lock);
+		mem::drop(per_peer_state);
+		if let Some(data) = post_monitor_update {
+			let _ = self.handle_post_monitor_update_chan_resume(data);
 		}
+		result
 	}
 
 	fn internal_tx_signatures(
@@ -13505,6 +13573,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								funding_tx,
 								splice_negotiated,
 								splice_locked,
+								monitor_update,
 							} = try_channel_entry!(
 								self,
 								peer_state,
@@ -13516,6 +13585,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							// `tx_signatures`.
 							debug_assert!(commitment_signed.is_none());
 							debug_assert!(counterparty_initial_commitment_signed_result.is_none());
+							debug_assert!(monitor_update.is_none());
 
 							if let Some(tx_signatures) = tx_signatures {
 								peer_state.pending_msg_events.push(
@@ -14622,6 +14692,20 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							}
 						}
 						let need_lnd_workaround = chan.context.workaround_lnd_bug_4006.take();
+						// Blocknil patch (Fix, F9-0, blip36-c10): our initial `commitment_signed`
+						// of a splice goes out now, and the counterparty's is persisted: both
+						// are exchanged. Raised before our `tx_signatures` go out below.
+						if let Some(new_funding_txo) = responses.splice_commitments_signed {
+							self.pending_events.lock().unwrap().push_back((
+								events::Event::SpliceCommitmentsSigned {
+									channel_id: msg.channel_id,
+									user_channel_id: chan.context.get_user_id(),
+									counterparty_node_id: *counterparty_node_id,
+									new_funding_txo,
+								},
+								None,
+							));
+						}
 						let inferred_splice_locked = responses.inferred_splice_locked;
 						let (tx_signatures_order, tx_signatures) = responses
 							.tx_signatures

@@ -1882,9 +1882,12 @@ pub enum Event {
 	///
 	/// It is raised when the counterparty's `commitment_signed` is processed and the resulting
 	/// monitor update has completed, so with asynchronous persistence only once that update
-	/// completes. LDK processes it only once we have provided our funding signatures, which is
-	/// when our own `commitment_signed` is sent; with an asynchronous signer that has yet to sign
-	/// it, ours is sent only once the signer returns, so the event can come before it.
+	/// completes, and once our own `commitment_signed` is queued to the connected counterparty.
+	/// LDK processes theirs only once we have provided our funding signatures. Ours waits for a
+	/// monitor update to complete (Blocknil patch, F9-0): if the counterparty is disconnected
+	/// then, the event is raised at the reconnection that sends ours. With an asynchronous
+	/// signer that has yet to sign ours, it is sent only once the signer returns, so the event
+	/// can come before it.
 	///
 	/// It may be raised more than once for the same round, for instance if it was not handled
 	/// before a restart. Handlers should be idempotent by `(channel_id, new_funding_txo)`.

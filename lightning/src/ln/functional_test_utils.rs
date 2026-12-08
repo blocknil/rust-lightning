@@ -1413,17 +1413,45 @@ macro_rules! _reload_node_inner {
 	($node: expr, $new_config: expr, $chanman_encoded: expr, $monitors_encoded: expr, $persister:
 	 ident, $new_chain_monitor: ident, $new_channelmanager: ident, $reconstruct_pending_htlcs: expr
 	) => {
+		$crate::_reload_node_inner!(
+			$node,
+			$new_config,
+			$chanman_encoded,
+			$monitors_encoded,
+			$persister,
+			$new_chain_monitor,
+			$new_channelmanager,
+			$reconstruct_pending_htlcs,
+			false
+		);
+	};
+	// The same, with the new chain monitor in deferred mode if `$deferred`.
+	($node: expr, $new_config: expr, $chanman_encoded: expr, $monitors_encoded: expr, $persister:
+	 ident, $new_chain_monitor: ident, $new_channelmanager: ident, $reconstruct_pending_htlcs: expr,
+	 $deferred: expr
+	) => {
 		let chanman_encoded = $chanman_encoded;
 
 		$persister = $crate::util::test_utils::TestPersister::new();
-		$new_chain_monitor = $crate::util::test_utils::TestChainMonitor::new(
-			Some($node.chain_source),
-			$node.tx_broadcaster.clone(),
-			$node.logger,
-			$node.fee_estimator,
-			&$persister,
-			&$node.keys_manager,
-		);
+		$new_chain_monitor = if $deferred {
+			$crate::util::test_utils::TestChainMonitor::new_deferred(
+				Some($node.chain_source),
+				$node.tx_broadcaster.clone(),
+				$node.logger,
+				$node.fee_estimator,
+				&$persister,
+				&$node.keys_manager,
+			)
+		} else {
+			$crate::util::test_utils::TestChainMonitor::new(
+				Some($node.chain_source),
+				$node.tx_broadcaster.clone(),
+				$node.logger,
+				$node.fee_estimator,
+				&$persister,
+				&$node.keys_manager,
+			)
+		};
 		$node.chain_monitor = &$new_chain_monitor;
 
 		$new_channelmanager = $crate::ln::functional_test_utils::_reload_node(
@@ -1483,6 +1511,30 @@ macro_rules! reload_node {
 			$new_chain_monitor,
 			$new_channelmanager,
 			$reconstruct_pending_htlcs
+		);
+	};
+}
+
+/// As [`reload_node!`], with the new chain monitor in deferred mode
+/// ([`TestChainMonitor::new_deferred`]): monitor updates are queued until flushed, as for a node
+/// that writes them in the background. Monitors are loaded from `$monitors_encoded` directly;
+/// updates the `ChannelManager` replays at startup are queued.
+///
+/// [`TestChainMonitor::new_deferred`]: crate::util::test_utils::TestChainMonitor::new_deferred
+#[macro_export]
+macro_rules! reload_node_deferred {
+	($node: expr, $chanman_encoded: expr, $monitors_encoded: expr, $persister: ident, $new_chain_monitor: ident, $new_channelmanager: ident) => {
+		let config = $node.node.get_current_config();
+		$crate::_reload_node_inner!(
+			$node,
+			config,
+			$chanman_encoded,
+			$monitors_encoded,
+			$persister,
+			$new_chain_monitor,
+			$new_channelmanager,
+			None,
+			true
 		);
 	};
 }
