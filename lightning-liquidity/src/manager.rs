@@ -7,16 +7,17 @@
 // You may not use this file except in accordance with one or both of these
 // licenses.
 
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::events::{EventQueue, LiquidityEvent};
 use crate::lsps0::client::LSPS0ClientHandler;
+use crate::lsps0::extension::{LSPSExtensionHandler, LSPSExtensionMessageKind};
 use crate::lsps0::msgs::LSPS0Message;
 use crate::lsps0::ser::{
 	LSPSMessage, LSPSMethod, LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError,
-	RawLSPSMessage, JSONRPC_INVALID_MESSAGE_ERROR_CODE, JSONRPC_INVALID_MESSAGE_ERROR_MESSAGE,
-	LSPS_MESSAGE_TYPE_ID,
+	ParsedLSPSMessage, RawLSPSMessage, JSONRPC_INVALID_MESSAGE_ERROR_CODE,
+	JSONRPC_INVALID_MESSAGE_ERROR_MESSAGE, LSPS_MESSAGE_TYPE_ID,
 };
 use crate::lsps0::service::LSPS0ServiceHandler;
 use crate::lsps5::client::{LSPS5ClientConfig, LSPS5ClientHandler};
@@ -48,6 +49,7 @@ use lightning::ln::msgs::{ErrorAction, LightningError};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::ln::wire::CustomMessageReader;
 use lightning::sign::{EntropySource, NodeSigner};
+use lightning::util::errors::APIError;
 use lightning::util::logger::Level;
 use lightning::util::persist::{KVStore, KVStoreSync, KVStoreSyncWrapper};
 use lightning::util::ser::{LengthLimitedRead, LengthReadable};
@@ -292,6 +294,7 @@ pub struct LiquidityManager<
 	service_config: Option<LiquidityServiceConfig>,
 	_client_config: Option<LiquidityClientConfig>,
 	pending_msgs_or_needs_persist_notifier: Arc<Notifier>,
+	extension_handler: Option<Arc<dyn LSPSExtensionHandler>>,
 }
 
 #[cfg(feature = "time")]
@@ -504,7 +507,48 @@ where
 			service_config,
 			_client_config: client_config,
 			pending_msgs_or_needs_persist_notifier,
+			extension_handler: None,
 		})
+	}
+
+	/// Sets the handler of a vendor extension on the LSPS0 transport: from now on it receives the
+	/// messages that aren't LSPS's (see [`crate::lsps0::extension`]). Without one, they are treated
+	/// as before: a request for an unknown method is answered -32601 by an LSP, and anything else
+	/// that isn't LSPS's makes us ignore the peer for the rest of the connection.
+	pub fn set_extension_handler(&mut self, handler: Arc<dyn LSPSExtensionHandler>) {
+		self.extension_handler = Some(handler);
+	}
+
+	/// Queues a JSON-RPC message of a vendor extension for `counterparty_node_id`, on the LSPS0
+	/// transport. `payload` must pass [`LSPSExtensionMessageKind::of_outbound`]; in particular its
+	/// `method`, if any, can't be LSPS's. A request can't reuse the id of an LSPS request still
+	/// waiting for that peer's answer. Its `id` is not recorded: a response to it reaches the
+	/// extension handler, which must match it to its request. The handler must only answer the
+	/// ids of requests it received.
+	///
+	/// `Ok` means queued, not delivered. What is still queued for a peer when it disconnects is
+	/// dropped; a message queued after that, or racing it, may go out on the peer's next
+	/// connection. In one round, LSPS's own messages go out before the extension's.
+	pub fn send_extension_message(
+		&self, counterparty_node_id: &PublicKey, payload: String,
+	) -> Result<LSPSExtensionMessageKind, APIError> {
+		let kind = LSPSExtensionMessageKind::of_outbound(&payload)
+			.map_err(|err| APIError::APIMisuseError { err: err.to_string() })?;
+		if kind == LSPSExtensionMessageKind::Request {
+			let id = serde_json::from_str::<serde_json::Value>(&payload)
+				.ok()
+				.and_then(|v| v.get("id").and_then(|id| id.as_str()).map(String::from));
+			if let Some(id) = id {
+				let outstanding = self.request_id_to_method_map.lock().unwrap();
+				if outstanding.contains_key(&(*counterparty_node_id, LSPSRequestId(id))) {
+					return Err(APIError::APIMisuseError {
+						err: "the id of an LSPS request still waiting for an answer".to_string(),
+					});
+				}
+			}
+		}
+		self.pending_messages.enqueue_raw(counterparty_node_id, payload);
+		Ok(kind)
 	}
 
 	/// Returns a reference to the LSPS0 client-side handler.
@@ -842,19 +886,28 @@ where
 			}
 		}
 
-		let message = {
+		let parsed = {
 			{
 				let mut request_id_to_method_map = self.request_id_to_method_map.lock().unwrap();
-				LSPSMessage::from_str_with_id_map(
+				LSPSMessage::parse(
 					&msg.payload,
-					sender_node_id,
+					Some(sender_node_id),
 					&mut request_id_to_method_map,
+					self.extension_handler.is_some(),
 				)
 			}
 			.map_err(|_| self.ignore_peer_after_bad_message(sender_node_id))?
 		};
 
-		self.handle_lsps_message(message, &sender_node_id)
+		match parsed {
+			ParsedLSPSMessage::Lsps(message) => self.handle_lsps_message(message, &sender_node_id),
+			ParsedLSPSMessage::Extension(kind) => {
+				if let Some(handler) = &self.extension_handler {
+					handler.handle_message(sender_node_id, kind, msg.payload);
+				}
+				Ok(())
+			},
+		}
 	}
 
 	fn get_and_clear_pending_msg(&self) -> Vec<(PublicKey, Self::CustomMessage)> {
@@ -875,6 +928,8 @@ where
 			}
 		}
 
+		let extension_messages = self.pending_messages.get_and_clear_pending_raw_msgs();
+
 		pending_messages
 			.into_iter()
 			.filter_map(|(public_key, msg)| {
@@ -882,6 +937,11 @@ where
 					.ok()
 					.map(|payload| (public_key, RawLSPSMessage { payload }))
 			})
+			.chain(
+				extension_messages
+					.into_iter()
+					.map(|(public_key, payload)| (public_key, RawLSPSMessage { payload })),
+			)
 			.collect()
 	}
 
@@ -915,6 +975,8 @@ where
 	fn peer_disconnected(&self, counterparty_node_id: bitcoin::secp256k1::PublicKey) {
 		// If the peer was misbehaving, drop it from the ignored list to cleanup the kept state.
 		self.ignored_peers.write().unwrap().remove(&counterparty_node_id);
+		// An extension's message still queued was meant for this connection, not the next one.
+		self.pending_messages.remove_raw_msgs_for(&counterparty_node_id);
 
 		if let Some(lsps1_service_handler) = self.lsps1_service_handler.as_ref() {
 			lsps1_service_handler.peer_disconnected(counterparty_node_id);
@@ -1045,6 +1107,22 @@ where
 			},
 		}?;
 		Ok(Self { inner })
+	}
+
+	/// Sets the handler of a vendor extension on the LSPS0 transport.
+	///
+	/// Wraps [`LiquidityManager::set_extension_handler`].
+	pub fn set_extension_handler(&mut self, handler: Arc<dyn LSPSExtensionHandler>) {
+		self.inner.set_extension_handler(handler)
+	}
+
+	/// Queues a JSON-RPC message of a vendor extension.
+	///
+	/// Wraps [`LiquidityManager::send_extension_message`].
+	pub fn send_extension_message(
+		&self, counterparty_node_id: &PublicKey, payload: String,
+	) -> Result<LSPSExtensionMessageKind, APIError> {
+		self.inner.send_extension_message(counterparty_node_id, payload)
 	}
 
 	/// Returns a reference to the LSPS0 client-side handler.
