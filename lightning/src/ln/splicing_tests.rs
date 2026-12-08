@@ -26141,3 +26141,73 @@ fn do_blip36_zero_buyer_reload_at_signing(cancel_after_reload: bool) {
 	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_balance_before);
 	blip36_assert_payments_flow(provider, wallet);
 }
+
+// bLIP-36 stage F, step F4: tests added by its review.
+
+#[test]
+fn blip36_channel_closed_while_funding_request_pending() {
+	// F4, from its review. The channel closes while a request waits for its answer: by our
+	// force-close, and by the peer's `error`. The application is told the channel closed,
+	// and gets no `SpliceFundingRequestCancelled` beside it; nothing panics.
+	do_blip36_channel_closed_while_funding_request_pending(true);
+	do_blip36_channel_closed_while_funding_request_pending(false);
+}
+
+#[cfg(test)]
+fn do_blip36_channel_closed_while_funding_request_pending(closed_by_us: bool) {
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, blip36_request_funds());
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), Some(request_id));
+
+	if closed_by_us {
+		provider
+			.node
+			.force_close_broadcasting_latest_txn(&channel_id, &wallet_id, "test".to_owned())
+			.unwrap();
+	} else {
+		let error = msgs::ErrorMessage { channel_id, data: "test".to_owned() };
+		provider.node.handle_error(wallet_id, &error);
+	}
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert!(matches!(events[0], Event::ChannelClosed { .. }), "{events:?}");
+	assert!(provider.node.list_channels().is_empty());
+	check_closed_broadcast(provider, 1, closed_by_us);
+	check_added_monitors(provider, 1);
+
+	// The wallet's attempt ends at the disconnect.
+	wallet.node.peer_disconnected(provider_id);
+	provider.node.peer_disconnected(wallet_id);
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn blip36_tx_abort_then_disconnect_raises_one_cancelled_event() {
+	// F4, from its review. The wallet's `tx_abort` ends its request, which the application is
+	// told once; the disconnect that follows has no request left to report.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, blip36_request_funds());
+
+	let tx_abort = blip36_wallet_gives_up(provider, wallet, channel_id, &wallet_contribution);
+	blip36_tx_abort_ends_funding_request(provider, wallet, channel_id, &tx_abort);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	let events = wallet.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+
+	blip36_reconnect(provider, wallet, true);
+	blip36_assert_payments_flow(provider, wallet);
+}
