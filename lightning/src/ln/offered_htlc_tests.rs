@@ -2129,7 +2129,9 @@ fn offered_htlcs_that_come_to_more_than_the_total_pass_in_the_order_of_the_parts
 fn offered_htlcs_that_come_to_all_the_bitcoin_there_is_are_refused() {
 	// Two offers of half of 21 million bitcoin each, for a payment of that total. Each is
 	// accepted alone. Together they reach the total, which would complete the payment, but
-	// parts that come to as much as there is are refused, as they are for parts held.
+	// offers that come to as much as there is are refused: by the bound the check puts on
+	// the amounts offered, before the receive path's own rule on the sum of the onions'
+	// amounts sees them, and with the failure that rule gives.
 	network!(nodes, chanmon_cfgs);
 	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
 	let wallet = &nodes[WALLET];
@@ -2210,4 +2212,59 @@ fn offered_htlc_to_forward_is_checked_as_coming_in_on_an_unannounced_channel() {
 	nodes[WALLET].node.peer_disconnected(id(&nodes, BEYOND));
 	nodes[BEYOND].node.peer_disconnected(id(&nodes, WALLET));
 	assert_refused_as_the_htlc(&nodes, &offer, LocalHTLCFailureReason::PeerOffline);
+}
+
+#[test]
+fn offered_htlcs_of_two_payments_are_each_checked_against_their_own() {
+	// Offers of two payment hashes are passed together. The wallet holds a half of the
+	// first payment; the second has offers only. Each offer is checked against the parts
+	// held and the offers of its own payment, in any interleaving, and the bound on the
+	// amounts is per payment.
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = 2 * AMOUNT_MSAT;
+	// The first payment: a half held, an offer of the other half, and one after the total.
+	let (_, hash_one, secret_one) = invoice(&nodes);
+	let fields_one = RecipientOnionFields::secret_only(secret_one, total_msat);
+	let (held_offer, _) = send_direct_from(&nodes, PAYER, hash_one, fields_one.clone(), None, None);
+	add_direct(&nodes, &held_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let height = wallet_height(&nodes) + 1;
+	let one_add = offer_only(&nodes, hash_one, &fields_one, AMOUNT_MSAT, &session_key(21), height);
+	let one = check_offer_from(&nodes, PAYER, &one_add, &[]).unwrap();
+	let one_after_add =
+		offer_only(&nodes, hash_one, &fields_one, AMOUNT_MSAT, &session_key(22), height);
+	let one_after = check_offer_from(&nodes, PAYER, &one_after_add, &[]).unwrap();
+	// The second payment: halves offered, the first with nearly all the bitcoin there is
+	// as its amount.
+	let (_, hash_two, secret_two) = invoice(&nodes);
+	let fields_two = RecipientOnionFields::secret_only(secret_two, total_msat);
+	let offer_two = |amount_msat, key| {
+		let mut add =
+			offer_only(&nodes, hash_two, &fields_two, AMOUNT_MSAT, &session_key(key), height);
+		add.amount_msat = amount_msat;
+		let alone = check_offer_from(&nodes, PAYER, &add, &[]).unwrap();
+		(add, alone)
+	};
+	let (_, two_a) = offer_two(msgs::MAX_VALUE_MSAT - AMOUNT_MSAT - 1, 23);
+	let (_, two_b) = offer_two(AMOUNT_MSAT, 24);
+	let (_, two_c) = offer_two(AMOUNT_MSAT + 1, 25);
+
+	// The bound is per payment: the first payment's offer passes beside the large one.
+	assert_eq!(check_offer_from(&nodes, PAYER, &one_add, &[&two_a]), Ok(one.clone()));
+	assert_eq!(recheck(&nodes, &[&two_a, &one]), Vec::new());
+	assert_eq!(recheck(&nodes, &[&one, &two_a]), Vec::new());
+	// The half held is counted for the first payment wherever its offers come among those
+	// passed, also after two offers of the second.
+	let one_refused = wallet.node.offered_htlc_payment_details_failure(&one_after);
+	let checked = check_offer_from(&nodes, PAYER, &one_after_add, &[&two_a, &one]);
+	assert_eq!(checked, Err(one_refused.clone()));
+	assert_eq!(recheck(&nodes, &[&two_b, &one, &one_after]), vec![(2, one_refused.clone())]);
+	assert_eq!(recheck(&nodes, &[&two_a, &two_b, &one, &one_after]), vec![(3, one_refused)]);
+	// The second payment: its other half is within the bound after the large one by one
+	// msat, and one msat more is over it.
+	assert_eq!(recheck(&nodes, &[&one, &two_a, &two_b]), Vec::new());
+	let two_c_refused = wallet.node.offered_htlc_payment_details_failure(&two_c);
+	assert_eq!(recheck(&nodes, &[&one, &two_a, &two_c]), vec![(2, two_c_refused)]);
 }

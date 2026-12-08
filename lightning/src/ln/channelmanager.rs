@@ -16768,9 +16768,11 @@ impl<
 	/// covers the offer, where it saves its record of the purchase and sends its
 	/// `commitment_signed`. Only open offers are passed, each once, in the order in which they
 	/// were accepted, and never the offer being checked. An offer is never passed again after
-	/// that signing step, also if the purchase then fails. Without the open offers two offers
-	/// would each be checked alone, and two that cannot be parts of one payment would both
-	/// be accepted.
+	/// that signing step, also if the purchase then fails. An offer that the peer has dropped
+	/// (it disconnected, it cancelled the offer, its own timeout for it ran out) is no longer
+	/// open either, and the caller stops passing it; passing it on only refuses more than
+	/// need be. Without the open offers two offers would each be checked alone, and two that
+	/// cannot be parts of one payment would both be accepted.
 	///
 	/// What is checked is this, and nothing is matched, skipped or counted once for twice:
 	/// all that we hold or are claiming for the payment hashes involved, then every offer in
@@ -16815,8 +16817,12 @@ impl<
 	/// of the offer being checked are added up, and the offer that takes the sum to 21
 	/// million bitcoin or more is refused with `incorrect_or_unknown_payment_details`, or
 	/// named if it is in `accepted`, without being put through the code that receives an
-	/// HTLC. No HTLC gets this failure for its own amount, since its channel bounds it. This
-	/// is a difference from handling the HTLC that is not among the cases put to the owner.
+	/// HTLC. What is added up is the amount offered, not the onion's. An offer in `accepted`
+	/// that fails when it is read again is not in the sum, nor is one refused by this bound;
+	/// one that passes the bound and is then failed by the code that receives an HTLC is,
+	/// which can only refuse more. No HTLC gets this failure for its own amount, since its
+	/// channel bounds it. This is a difference from handling the HTLC that is not among the
+	/// cases put to the owner.
 	///
 	/// An offer is for a payment to us, and in that an offered forward differs from handling
 	/// the HTLC in three cases: an HTLC that we would in fact forward, hold for
