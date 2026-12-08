@@ -1893,8 +1893,13 @@ pub enum Event {
 	///
 	/// # Failure Behavior and Persistence
 	/// This event will eventually be replayed after failures-to-handle (i.e., the event handler
-	/// returning `Err(ReplayEvent ())`) and will be persisted across restarts. The request
-	/// itself is not: after a restart or a disconnect the event refers to a request that is gone.
+	/// returning `Err(ReplayEvent ())`). Raising it does not by itself cause the
+	/// [`ChannelManager`] to be persisted, so it survives a restart only if the manager happened
+	/// to be written while it was pending. The request itself is never persisted: after a
+	/// restart or a disconnect the event refers to a request that is gone. `request_id` tells
+	/// such an event from one for the request that is pending now.
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
 	///
 	/// [`ChannelManager::set_will_fund_rates`]: crate::ln::channelmanager::ChannelManager::set_will_fund_rates
 	SpliceFundingRequested {
@@ -1908,6 +1913,10 @@ pub enum Event {
 		user_channel_id: u128,
 		/// The `node_id` of the channel counterparty, the buyer.
 		counterparty_node_id: PublicKey,
+		/// A random value naming this request and no other. An answer names the request it is
+		/// for with it, so an answer to a request that is gone (dropped at a disconnect or a
+		/// restart) is never applied to a later one on the same channel.
+		request_id: [u8; 32],
 		/// What the counterparty asks for: the amount, the rate it chose and how it pays the fee.
 		request: RequestFunds,
 		/// What the counterparty adds to (positive) or takes from (negative) the channel in this
@@ -2826,6 +2835,7 @@ impl Writeable for Event {
 				ref channel_id,
 				ref user_channel_id,
 				ref counterparty_node_id,
+				ref request_id,
 				ref request,
 				ref their_funding_contribution_satoshis,
 				ref funding_feerate_per_kw,
@@ -2842,6 +2852,7 @@ impl Writeable for Event {
 					(9, their_funding_contribution_satoshis, required),
 					(11, funding_feerate_per_kw, required),
 					(13, locktime, required),
+					(15, request_id, required),
 				});
 			},
 			&Event::SpliceNegotiationFailed {
@@ -3596,11 +3607,13 @@ impl MaybeReadable for Event {
 						(9, their_funding_contribution_satoshis, required),
 						(11, funding_feerate_per_kw, required),
 						(13, locktime, required),
+						(15, request_id, required),
 					});
 					Ok(Some(Event::SpliceFundingRequested {
 						channel_id: channel_id.0.unwrap(),
 						user_channel_id: user_channel_id.0.unwrap(),
 						counterparty_node_id: counterparty_node_id.0.unwrap(),
+						request_id: request_id.0.unwrap(),
 						request: request.0.unwrap(),
 						their_funding_contribution_satoshis: their_funding_contribution_satoshis
 							.0
