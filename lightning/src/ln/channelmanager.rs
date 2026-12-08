@@ -62,8 +62,8 @@ use crate::ln::channel::{
 	self, hold_time_since, Channel, ChannelError, ChannelUpdateStatus, DisconnectResult,
 	FundedChannel, FundingTxSigned, InboundV1Channel, InteractiveTxMsgError, OutboundHop,
 	OutboundV1Channel, PendingV2Channel, ReconnectionMsg, ShutdownResult, SpliceFundingFailed,
-	SpliceFundingPromotion, SpliceRbfAbort, StfuResponse, UpdateFulfillCommitFetch,
-	WithChannelContext,
+	SpliceFundingPromotion, SpliceInitResponse, SpliceRbfAbort, StfuResponse,
+	UpdateFulfillCommitFetch, WithChannelContext,
 };
 use crate::ln::channel_state::ChannelDetails;
 use crate::ln::funding::{FundingContribution, FundingTemplate};
@@ -14260,6 +14260,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	fn internal_splice_init(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceInit,
 	) -> Result<(), MsgHandleErrInternal> {
+		// Blocknil patch (bLIP-36 1/6): only a node that has set rates of its own treats a
+		// `splice_init` with `request_funding` as a purchase. Read before the peer's lock is taken.
+		let sells_liquidity = self.will_fund_rates.read().unwrap().is_some();
+
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
 			MsgHandleErrInternal::unreachable_no_such_peer(counterparty_node_id, msg.channel_id)
@@ -14288,16 +14292,40 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					self.fail_queued_fee_only_contribution(funded_channel, counterparty_node_id);
 					match funded_channel.splice_init(
 						msg,
+						sells_liquidity,
 						&self.entropy_source,
 						&self.get_our_node_id(),
 						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
 						&self.logger,
 					) {
-						Ok(splice_ack_msg) => {
+						Ok(SpliceInitResponse::Ack(splice_ack_msg)) => {
 							peer_state.pending_msg_events.push(MessageSendEvent::SendSpliceAck {
 								node_id: *counterparty_node_id,
 								msg: splice_ack_msg,
 							});
+							Ok(())
+						},
+						// Blocknil patch (bLIP-36 1/6): the channel recorded a request to add
+						// funds and answered nothing. The application is asked, with the
+						// message's own fields; no `splice_ack` goes out here.
+						Ok(SpliceInitResponse::FundingRequested) => {
+							let request = msg
+								.request_funding
+								.clone()
+								.expect("FundingRequested is only returned for a request");
+							self.pending_events.lock().unwrap().push_back((
+								events::Event::SpliceFundingRequested {
+									channel_id: msg.channel_id,
+									user_channel_id,
+									counterparty_node_id: *counterparty_node_id,
+									request,
+									their_funding_contribution_satoshis: msg
+										.funding_contribution_satoshis,
+									funding_feerate_per_kw: msg.funding_feerate_per_kw,
+									locktime: msg.locktime,
+								},
+								None,
+							));
 							Ok(())
 						},
 						Err(err) => {
