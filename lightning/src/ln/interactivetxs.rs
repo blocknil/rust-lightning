@@ -135,6 +135,9 @@ pub(crate) enum AbortReason {
 	InsufficientRbfFeerate,
 	/// The initiator's feerate exceeds our maximum.
 	FeeRateTooHigh,
+	/// The counterparty added an input of its own to a transaction in which it may add the
+	/// shared input only.
+	CounterpartyInputNotAllowed,
 	/// The user manually intervened to abort the funding negotiation via
 	/// [`ChannelManager::cancel_funding_contributed`].
 	///
@@ -196,6 +199,9 @@ impl Display for AbortReason {
 			AbortReason::MissingFundingInput => f.write_str("No shared funding input found"),
 			AbortReason::UnexpectedFundingInput => {
 				f.write_str("A funding (shared) input was seen, but we don't expect one")
+			},
+			AbortReason::CounterpartyInputNotAllowed => {
+				f.write_str("An input other than the shared input is not accepted in this splice")
 			},
 			AbortReason::MissingPrevTx => f.write_str(
 				"In tx_add_input, the prev_tx field must be filled in case of non-shared input",
@@ -968,6 +974,9 @@ struct NegotiationContext {
 	tx_locktime: AbsoluteLockTime,
 	/// The fee rate used for the transaction
 	feerate_sat_per_kw: u32,
+	/// Whether the counterparty may add the shared input and no other. See
+	/// [`InteractiveTxConstructorArgs::counterparty_adds_shared_input_only`].
+	counterparty_adds_shared_input_only: bool,
 }
 
 fn estimate_input_satisfaction_weight(prev_output: &TxOut) -> Weight {
@@ -1001,6 +1010,7 @@ impl NegotiationContext {
 		holder_node_id: PublicKey, counterparty_node_id: PublicKey, holder_is_initiator: bool,
 		shared_funding_input: Option<SharedOwnedInput>, shared_funding_output: SharedOwnedOutput,
 		tx_locktime: AbsoluteLockTime, feerate_sat_per_kw: u32,
+		counterparty_adds_shared_input_only: bool,
 	) -> Self {
 		NegotiationContext {
 			holder_node_id,
@@ -1015,6 +1025,7 @@ impl NegotiationContext {
 			outputs: new_hash_map(),
 			tx_locktime,
 			feerate_sat_per_kw,
+			counterparty_adds_shared_input_only,
 		}
 	}
 
@@ -1121,6 +1132,13 @@ impl NegotiationContext {
 				return Err(AbortReason::UnexpectedFundingInput);
 			}
 		} else if let Some(prevtx) = &msg.prevtx {
+			// Blocknil patch (bLIP-36 2/6): in a round where the counterparty may add the
+			// shared input only, any other input of its ends the round here, before it is
+			// taken into the transaction.
+			if self.counterparty_adds_shared_input_only {
+				return Err(AbortReason::CounterpartyInputNotAllowed);
+			}
+
 			let txid = prevtx.compute_txid();
 			let prev_outpoint = BitcoinOutPoint { txid, vout: msg.prevtx_out };
 			if self
@@ -1598,6 +1616,7 @@ impl StateMachine {
 		holder_node_id: PublicKey, counterparty_node_id: PublicKey, feerate_sat_per_kw: u32,
 		is_initiator: bool, tx_locktime: AbsoluteLockTime,
 		shared_funding_input: Option<SharedOwnedInput>, shared_funding_output: SharedOwnedOutput,
+		counterparty_adds_shared_input_only: bool,
 	) -> Self {
 		let context = NegotiationContext::new(
 			holder_node_id,
@@ -1607,6 +1626,7 @@ impl StateMachine {
 			shared_funding_output,
 			tx_locktime,
 			feerate_sat_per_kw,
+			counterparty_adds_shared_input_only,
 		);
 		if is_initiator {
 			Self::ReceivedChangeMsg(ReceivedChangeMsg(context))
@@ -2054,6 +2074,12 @@ pub(super) struct InteractiveTxConstructorArgs<'a, ES: EntropySource> {
 	pub shared_funding_input: Option<SharedOwnedInput>,
 	pub shared_funding_output: SharedOwnedOutput,
 	pub outputs_to_contribute: Vec<TxOut>,
+	/// Blocknil patch (bLIP-36 2/6): whether the counterparty may add the shared input and no
+	/// other input, so that the transaction spends, beside the shared input, only coins of
+	/// ours. A `tx_add_input` of the counterparty's for any other input then aborts the
+	/// negotiation with [`AbortReason::CounterpartyInputNotAllowed`]. Set by a seller of
+	/// liquidity for the splice it sells funds in.
+	pub counterparty_adds_shared_input_only: bool,
 }
 
 impl InteractiveTxConstructor {
@@ -2073,6 +2099,7 @@ impl InteractiveTxConstructor {
 			shared_funding_input,
 			shared_funding_output,
 			outputs_to_contribute,
+			counterparty_adds_shared_input_only,
 		} = args;
 
 		let state_machine = StateMachine::new(
@@ -2083,6 +2110,7 @@ impl InteractiveTxConstructor {
 			funding_tx_locktime,
 			shared_funding_input.clone(),
 			shared_funding_output.clone(),
+			counterparty_adds_shared_input_only,
 		);
 
 		let mut inputs_to_contribute: Vec<(SerialId, InputOwned)> = inputs_to_contribute
@@ -2486,6 +2514,7 @@ mod tests {
 					session.shared_output_a.1,
 				),
 				outputs_to_contribute: session.outputs_a,
+				counterparty_adds_shared_input_only: false,
 			});
 		let mut constructor_a = Some(constructor_a);
 		let mut constructor_b =
@@ -2515,6 +2544,7 @@ mod tests {
 					session.shared_output_b.1,
 				),
 				outputs_to_contribute: session.outputs_b,
+				counterparty_adds_shared_input_only: false,
 			}));
 		let mut message_send_b = None;
 
