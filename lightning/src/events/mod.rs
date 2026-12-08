@@ -1932,6 +1932,10 @@ pub enum Event {
 		/// funds out with outputs of its own (a splice-out inside a purchase). That is allowed,
 		/// with the reserves checked as for any splice; whether to sell to such a request is
 		/// the caller's decision.
+		///
+		/// Blocknil patch (bLIP-36 4/6): the value is zero for a counterparty that pays with
+		/// `from_future_htlc` (type 128) and adds nothing, not even its share of the on-chain
+		/// fee. Accepting such a request, we pay the on-chain fee of the whole transaction.
 		their_funding_contribution_satoshis: i64,
 		/// The feerate the counterparty set for the splice transaction, per 1000 weight units.
 		funding_feerate_per_kw: u32,
