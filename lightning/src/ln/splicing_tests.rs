@@ -27579,13 +27579,15 @@ fn blip36_buyer_aborts_on_an_amount_outside_the_rates_range() {
 	// F7, check 4. The amount the seller says it adds is held to the rate's range, 10,000 to
 	// 2,000,000 sats here, and is above zero, whatever least the request named (5,000 sats
 	// here, under the rate's minimum). Our provider never answers with such an amount, so
-	// `splice_ack`'s amount is rewritten on its way. At the range's lower end the wallet goes
-	// on: its first message of the transaction's construction goes out. (The upper end is a
-	// ceiling the wallet names itself, in the test after this one; here it names none.)
+	// `splice_ack`'s amount is rewritten on its way. At each end of the range the wallet goes
+	// on: its first message of the transaction's construction goes out. (It names no ceiling
+	// of its own here, so the rate's maximum is the most it takes; a ceiling under that is
+	// the test after this one.)
 	let range = "outside the rate's range of 10000 to 2000000 sats";
 	for (amount, min_funding_sats, refused) in [
 		(9_999, 5_000, Some(format!("contribution of 9999 sats is {range}"))),
 		(10_000, 5_000, None),
+		(2_000_000, 5_000, None),
 		(2_000_001, 5_000, Some(format!("contribution of 2000001 sats is {range}"))),
 		(0, 5_000, Some("contribution sells no funds: its value is 0 sats".to_owned())),
 		// Amounts taken out, whose size alone would pass for the least asked for. The
@@ -27693,24 +27695,60 @@ fn blip36_buyer_refuses_tx_init_rbf_of_its_purchase() {
 	// negotiation when it carries no `request_funding` and the previous transaction had one.
 	// The wallet bought funds in a splice that is signed and not locked: both nodes wait for
 	// confirmations here, so nothing about the channel's settings stops a replacement. The
-	// provider asks to replace it. The wallet, whose own contribution to the purchase carries
-	// the request, refuses with `tx_abort`: the replacement would have taken that
-	// contribution into a round with no purchase. The purchase is untouched and locks.
-	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
-	let provider_id = provider.node.get_our_node_id();
-	let wallet_id = wallet.node.get_our_node_id();
-	let prev_funding_txid = blip36_funding_txid(wallet);
-	let wallet_balance_before = blip36_balance_msat(wallet, provider, channel_id);
+	// wallet restarts: the request is kept with its contribution, so what follows does not
+	// depend on its memory. The provider asks to replace the splice. The wallet refuses with
+	// `tx_abort`: the replacement would have taken its contribution into a round with no
+	// purchase. The purchase is untouched and locks. For a buyer that pays its share of the
+	// fee and for one that adds nothing.
+	do_blip36_buyer_refuses_tx_init_rbf_of_its_purchase(Blip36Buyer::FeeOnly);
+	do_blip36_buyer_refuses_tx_init_rbf_of_its_purchase(Blip36Buyer::Zero);
+}
+
+#[cfg(test)]
+fn do_blip36_buyer_refuses_tx_init_rbf_of_its_purchase(buyer: Blip36Buyer) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let wallet_persister;
+	let wallet_chain_monitor;
+	let wallet_reload;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	blip36_set_will_fund_rates(&nodes[0], &nodes[1]);
+	let channel_id = blip36_open_channel(&nodes);
+	let prev_funding_txid = blip36_funding_txid(&nodes[1]);
+	let wallet_balance_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
 
 	let adds = Amount::from_sat(50_000);
-	let buyer = Blip36Buyer::FeeOnly;
-	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
-	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
-	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	let handshake = blip36_purchase_answered(&nodes[0], &nodes[1], channel_id, buyer, 50_000, adds);
+	let wallet_fee = handshake.wallet_contribution.estimated_fee().to_sat();
+	assert_eq!(wallet_fee == 0, buyer == Blip36Buyer::Zero);
+	blip36_build_splice_transaction(&nodes[0], &nodes[1], channel_id, &handshake);
+	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
 	assert!(signed.provider_splice_locked.is_none());
 	assert!(signed.wallet_splice_locked.is_none());
-	let details = wallet.node.list_channels()[0].splice_details.clone();
+	let details = nodes[1].node.list_channels()[0].splice_details.clone();
 	assert!(details.is_some());
+
+	// The wallet restarts and reconnects. Its purchase is as it was.
+	let wallet_ser = nodes[1].node.encode();
+	let wallet_monitor = get_monitor!(nodes[1], channel_id).encode();
+	nodes[0].node.peer_disconnected(wallet_id);
+	nodes[1].node.peer_disconnected(provider_id);
+	reload_node!(
+		nodes[1],
+		&wallet_ser,
+		&[&wallet_monitor],
+		wallet_persister,
+		wallet_chain_monitor,
+		wallet_reload
+	);
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	assert_eq!(wallet.node.list_channels()[0].splice_details, details);
 
 	// The provider makes the channel quiescent and asks to replace the splice, at a feerate
 	// high enough for a replacement, with its part as it was.
@@ -27750,9 +27788,87 @@ fn blip36_buyer_refuses_tx_init_rbf_of_its_purchase() {
 	assert_ne!(blip36_funding_txid(wallet), prev_funding_txid);
 	assert_eq!(
 		blip36_balance_msat(wallet, provider, channel_id),
-		wallet_balance_before - BLIP36_FEE_ONLY_SATS * 1_000
+		wallet_balance_before - wallet_fee * 1_000
 	);
 	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_buyer_does_not_replace_its_purchase() {
+	// 6/6's re-check. Liquidity ads has a `tx_init_rbf` carry `request_funding` when the
+	// transaction it replaces had one, and replacing a purchase with its request is stage G.
+	// So a wallet whose purchase is signed and not locked takes no other contribution: here
+	// a splice-in of 20,000 sats from a coin of its own, at a feerate that would replace the
+	// purchase. Both nodes wait for confirmations, so nothing about the channel's settings
+	// stops a replacement. `funding_contributed` returns `CannotInitiateRbf`, the coin is
+	// given back, and nothing goes out: no `stfu`. The purchase is untouched and locks; a
+	// splice-in is then taken.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let prev_funding_txid = blip36_funding_txid(wallet);
+	let wallet_balance_before = blip36_balance_msat(wallet, provider, channel_id);
+
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	assert!(signed.provider_splice_locked.is_none());
+	assert!(signed.wallet_splice_locked.is_none());
+	let details = wallet.node.list_channels()[0].splice_details.clone();
+	assert!(details.is_some());
+
+	let splice_in = || {
+		let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+		let is_replacement = funding_template.min_rbf_feerate().is_some();
+		let feerate = funding_template.min_rbf_feerate().unwrap_or(blip36_floor_feerate());
+		let coins = WalletSync::new(Arc::clone(&wallet.wallet_source), wallet.logger);
+		let value = Amount::from_sat(20_000);
+		let contribution =
+			funding_template.splice_in_sync(value, feerate, FeeRate::MAX, &coins).unwrap();
+		(is_replacement, contribution)
+	};
+	let (is_replacement, contribution) = splice_in();
+	assert!(is_replacement);
+	let (inputs, _) = contribution.clone().into_tx_parts();
+	assert_eq!(inputs.len(), 1);
+	let result = wallet.node.funding_contributed(&channel_id, &provider_id, contribution, None);
+	assert_eq!(
+		result,
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::CannotInitiateRbf,
+		})
+	);
+	// Its coin is given back, and nothing else is said.
+	let events = wallet.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	match &events[0] {
+		Event::DiscardFunding {
+			funding_info: FundingInfo::Contribution { inputs: discarded, .. },
+			..
+		} => assert_eq!(discarded, &vec![inputs[0].utxo.outpoint]),
+		event => panic!("Unexpected event {event:?}"),
+	}
+	blip36_assert_starts_nothing(wallet);
+	assert_eq!(wallet.node.list_channels()[0].splice_details, details);
+
+	// The purchase locks.
+	mine_transaction(provider, &signed.splice_tx);
+	mine_transaction(wallet, &signed.splice_tx);
+	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
+	assert!(locked.stfu.is_none());
+	assert_eq!(blip36_funding_txid(wallet), signed.splice_tx.compute_txid());
+	assert_ne!(blip36_funding_txid(wallet), prev_funding_txid);
+	assert_eq!(
+		blip36_balance_msat(wallet, provider, channel_id),
+		wallet_balance_before - BLIP36_FEE_ONLY_SATS * 1_000
+	);
+
+	// With the purchase locked, a splice-in is taken: the wallet's `stfu` goes out.
+	let (is_replacement, contribution) = splice_in();
+	assert!(!is_replacement);
+	wallet.node.funding_contributed(&channel_id, &provider_id, contribution, None).unwrap();
+	let _stfu = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
 }
 
 #[test]

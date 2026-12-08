@@ -376,8 +376,9 @@ impl ConstructedTransaction {
 			// negotiation if "the peer's paid feerate does not meet or exceed the agreed
 			// feerate (based on the minimum fee)", the check in the other branch below.
 			// bLIP-36 asks for that: for this payment type the seller "SHOULD allow the sender
-			// to contribute nothing" (its rule for `open_channel2`, which it applies to
-			// splices).
+			// to contribute nothing to the funding transaction if combined with bLIP 33"
+			// (its rule for `open_channel2`, which it applies to splices). We don't implement
+			// bLIP 33 and give the allowance without it (stage F design, F5).
 			//
 			// What is checked in place of that rule is the transaction: its fee is at least
 			// half of what the agreed feerate asks for its weight. That is eclair's rule for
