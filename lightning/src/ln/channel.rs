@@ -3187,8 +3187,12 @@ struct PendingFunding {
 	/// later round (a replacement, never a purchase) is taken for one.
 	///
 	/// Blocknil patch (bLIP-36 G2): written with the round, and only while the round itself is
-	/// written (when it awaits signatures), so that it is there after a restart. bLIP-36 (line
-	/// 227): the buyer "MUST persist the liquidity fees owed for this funding transaction".
+	/// written (when it awaits signatures), so that it is there after a restart. It is kept here
+	/// and on the candidate until the splice locks, no further. bLIP-36 line 227 (a buyer paying
+	/// with `from_future_htlc`) "MUST persist the liquidity fees owed for this funding
+	/// transaction and the corresponding `payment_hash`es", for the `update_add_htlc`s that
+	/// arrive after the lock; that is met past the lock, in ldk-node (stage F's F13), not by
+	/// this record.
 	liquidity_purchase: Option<LiquidityPurchase>,
 }
 
@@ -3208,9 +3212,12 @@ struct NegotiatedCandidate {
 	/// produced this candidate, as its buyer or its seller, moved here from
 	/// [`PendingFunding::liquidity_purchase`] at the exchange of `tx_signatures`. It goes with
 	/// the candidate: when the splice locks and the pending splice is dropped, or when the
-	/// channel is. bLIP-36 (line 227): the buyer "MUST persist the liquidity fees owed for this
-	/// funding transaction"; the seller keeps it so that it still knows, after a restart, that
-	/// the candidate is a purchase (infra `docs/notes/blip36-stage-g-design.md` §6 and §9).
+	/// channel is. It is kept until the lock only: bLIP-36 line 227's "MUST persist the
+	/// liquidity fees owed for this funding transaction and the corresponding `payment_hash`es"
+	/// (for a buyer paying with `from_future_htlc`, whose `update_add_htlc`s arrive after the
+	/// lock) is met past the lock, in ldk-node (stage F's F13). The seller keeps it so that it
+	/// still knows, after a restart, that the candidate is a purchase (infra
+	/// `docs/notes/blip36-stage-g-design.md` §6 and §9).
 	liquidity_purchase: Option<LiquidityPurchase>,
 }
 
@@ -22977,5 +22984,47 @@ mod tests {
 		node_a_chan.set_batch_ready();
 		assert_eq!(node_a_chan.context.channel_state, ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY));
 		assert!(node_a_chan.check_get_channel_ready(0, &&logger).is_some());
+	}
+
+	#[test]
+	fn blip36_g2_purchase_written_without_its_round_is_refused() {
+		// bLIP-36 G2: a pending splice's purchase is written only with the round it belongs to.
+		// One read without a round can only come from a damaged or a wrong store, and is
+		// refused, as a contribution without a round is. The same stream without the purchase
+		// is read, so the refusal is the purchase's.
+		use crate::ln::channel::PendingFunding;
+		use crate::ln::liquidity_ads::{
+			FundingRate, LiquidityPurchase, PaymentDetails, RequestFunds,
+		};
+		use crate::ln::msgs::DecodeError;
+		use crate::util::ser::Readable;
+		let request = RequestFunds {
+			requested_sats: 50_000,
+			funding_rate: FundingRate {
+				min_funding_amount_sat: 0,
+				max_funding_amount_sat: 1_000_000,
+				funding_weight: 668,
+				funding_fee_basis: 50,
+				funding_fee_base_sat: 0,
+				channel_creation_fee_sat: 0,
+			},
+			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![] },
+		};
+		let record = LiquidityPurchase::new(false, request, 50_000, 253).unwrap();
+		let write = |record: Option<&LiquidityPurchase>| {
+			let mut bytes = Vec::new();
+			let mut write = |w: &mut Vec<u8>| -> Result<(), crate::io::Error> {
+				write_tlv_fields!(w, { (410411, record, option) });
+				Ok(())
+			};
+			write(&mut bytes).unwrap();
+			bytes
+		};
+		let pending = PendingFunding::read(&mut &write(None)[..]).unwrap();
+		assert!(pending.funding_negotiation.is_none() && pending.liquidity_purchase.is_none());
+		match PendingFunding::read(&mut &write(Some(&record))[..]) {
+			Err(DecodeError::InvalidValue) => {},
+			other => panic!("a purchase without a round was read: {:?}", other.map(|_| ())),
+		}
 	}
 }
