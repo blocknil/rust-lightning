@@ -52,7 +52,7 @@ use crate::ln::chan_utils::{
 use crate::ln::channel_state::{
 	ChannelShutdownState, ConfirmedSpliceCandidate, CounterpartyForwardingInfo, InboundHTLCDetails,
 	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateDetails,
-	SpliceCandidateStatus, SpliceDetails,
+	SpliceCandidateStatus, SpliceDetails, SpliceSigning,
 };
 use crate::ln::channelmanager::{
 	self, BlindedFailure, ChannelReadyOrder, FundingConfirmedMessage, HTLCFailureMsg,
@@ -3096,6 +3096,12 @@ struct PendingFunding {
 	/// The feerate used in the last successfully negotiated funding transaction.
 	/// Used for validating the minimum feerate increase rule on RBF attempts.
 	last_funding_feerate_sat_per_1000_weight: Option<u32>,
+
+	/// Blocknil patch (LDK API): the request for funds we accepted for the round under
+	/// negotiation, as its seller. Set when we accept the request and cleared when another
+	/// round starts; only read while the round is under negotiation. Not persisted, so it is
+	/// gone after a restart.
+	sold_request: Option<RequestFunds>,
 }
 
 /// A funding candidate that has been negotiated, together with our contribution, if any, to the
@@ -3270,6 +3276,7 @@ impl Readable for PendingFunding {
 			sent_funding_txid,
 			received_funding_txid,
 			last_funding_feerate_sat_per_1000_weight,
+			sold_request: None,
 		})
 	}
 }
@@ -7840,6 +7847,60 @@ where
 				.iter_mut()
 				.map(|candidate| &mut candidate.funding),
 		)
+	}
+
+	/// Blocknil patch (LDK API): the splice whose transaction is built and whose signatures
+	/// are being exchanged, if there is one, for
+	/// [`crate::ln::channel_state::ChannelDetails::pending_splice_signing`].
+	pub fn pending_splice_signing(&self) -> Option<SpliceSigning> {
+		let pending_splice = self.pending_splice.as_ref()?;
+		let (is_initiator, funding) = match pending_splice.funding_negotiation.as_ref()? {
+			FundingNegotiation::AwaitingSignatures { is_initiator, funding, .. } => {
+				(*is_initiator, funding)
+			},
+			_ => return None,
+		};
+		let funding_txid = funding.get_funding_txid()?;
+		let signing_session = self.context.interactive_tx_signing_session.as_ref();
+		let we_signed = signing_session.is_some_and(|session| session.has_holder_witnesses());
+		let they_signed =
+			signing_session.is_some_and(|session| session.has_received_commitment_signed());
+		let contribution = pending_splice.negotiation_contribution.as_ref();
+		let purchase = if is_initiator {
+			// The buyer: its contribution carries the request, and what the seller adds is
+			// what the channel's value grows by beyond our own contribution.
+			contribution.and_then(|contribution| {
+				let request = contribution.funding_request()?;
+				let new_value = i64::try_from(funding.get_value_satoshis()).ok()?;
+				let value = i64::try_from(self.funding.get_value_satoshis()).ok()?;
+				let seller_adds =
+					new_value.checked_sub(value)?.checked_sub(contribution.net_value().to_sat())?;
+				Some((request.clone(), u64::try_from(seller_adds).ok()?))
+			})
+		} else {
+			// The seller: the request it accepted, and what its contribution adds.
+			pending_splice.sold_request.as_ref().and_then(|request| {
+				let adds = u64::try_from(contribution?.net_value().to_sat()).ok()?;
+				Some((request.clone(), adds))
+			})
+		};
+		Some(SpliceSigning { funding_txid, we_signed, they_signed, purchase })
+	}
+
+	/// Blocknil patch (LDK API): the splices whose signatures were exchanged and that are not
+	/// locked yet, oldest first, for
+	/// [`crate::ln::channel_state::ChannelDetails::unlocked_splice_txids`].
+	pub fn unlocked_splice_txids(&self) -> Vec<Txid> {
+		self.pending_splice
+			.as_ref()
+			.map(|pending_splice| {
+				pending_splice
+					.negotiated_candidates
+					.iter()
+					.filter_map(|candidate| candidate.funding.get_funding_txid())
+					.collect()
+			})
+			.unwrap_or_default()
 	}
 
 	/// Returns details about any pending splice attempts for inclusion in
@@ -14198,6 +14259,7 @@ where
 			sent_funding_txid: None,
 			received_funding_txid: None,
 			last_funding_feerate_sat_per_1000_weight: None,
+			sold_request: None,
 		});
 
 		msgs::SpliceInit {
@@ -14237,6 +14299,7 @@ where
 		pending_splice.funding_negotiation =
 			Some(FundingNegotiation::AwaitingAck { context, new_holder_funding_key });
 		pending_splice.negotiation_contribution = Some(contribution);
+		pending_splice.sold_request = None;
 
 		msgs::TxInitRbf {
 			channel_id: self.context.channel_id,
@@ -14716,6 +14779,7 @@ where
 			received_funding_txid: None,
 			sent_funding_txid: None,
 			last_funding_feerate_sat_per_1000_weight: None,
+			sold_request: None,
 		});
 
 		msgs::SpliceAck {
@@ -15019,7 +15083,8 @@ where
 			our_funding_contribution.to_sat(),
 			request.requested_sats,
 		);
-		Ok(self.start_splice_as_acceptor(
+		let sold_request = request.clone();
+		let splice_ack = self.start_splice_as_acceptor(
 			msg,
 			splice_funding,
 			our_funding_contribution,
@@ -15028,7 +15093,12 @@ where
 			entropy_source,
 			holder_node_id,
 			logger,
-		))
+		);
+		// Blocknil patch (LDK API): kept with the round, to be shown while it is signed.
+		if let Some(pending_splice) = self.pending_splice.as_mut() {
+			pending_splice.sold_request = Some(sold_request);
+		}
+		Ok(splice_ack)
 	}
 
 	/// Liquidity ads' rule for the funds a seller is paid for, and the rate's own range:
@@ -15296,6 +15366,7 @@ where
 		);
 		let pending_splice = self.pending_splice.as_mut().expect("pending_splice should exist");
 		pending_splice.funding_negotiation = Some(funding_negotiation);
+		pending_splice.sold_request = None;
 
 		Ok(msgs::TxAckRbf {
 			channel_id: self.context.channel_id,
