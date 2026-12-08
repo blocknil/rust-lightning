@@ -503,6 +503,34 @@ pub(super) fn verify<L: Logger>(
 	Ok((payment_preimage, min_final_cltv_expiry_delta))
 }
 
+/// Blocknil patch (LDK API): what a payment secret of ours binds a payment's HTLCs to besides
+/// the amount, read as [`verify`] reads it: the final CLTV delta, if the secret carries one,
+/// and the time after which the payment is no longer accepted. `None` for a secret of a kind
+/// we don't know. The secret is not verified here: this is for a
+/// secret that [`verify`] accepted.
+pub(super) fn bounds(
+	payment_secret: PaymentSecret, keys: &ExpandedKey,
+) -> Option<(Option<u16>, u64)> {
+	let (_, info_bytes) = decrypt_info(payment_secret, keys);
+	let mut expiry_bytes = [0; INFO_LEN - AMT_MSAT_LEN];
+	expiry_bytes.copy_from_slice(&info_bytes[AMT_MSAT_LEN..]);
+	let min_final_cltv_expiry_delta =
+		match Method::from_bits((info_bytes[0] & 0b1110_0000) >> METHOD_TYPE_OFFSET) {
+			Ok(Method::UserPaymentHashCustomFinalCltv)
+			| Ok(Method::LdkPaymentHashCustomFinalCltv) => {
+				// The first two bytes of the expiry are the delta's.
+				expiry_bytes[0] = 0;
+				expiry_bytes[1] = 0;
+				Some(min_final_cltv_expiry_delta_from_info(info_bytes))
+			},
+			Ok(Method::UserPaymentHash)
+			| Ok(Method::LdkPaymentHash)
+			| Ok(Method::SpontaneousPayment) => None,
+			Err(_) => return None,
+		};
+	Some((min_final_cltv_expiry_delta, u64::from_be_bytes(expiry_bytes)))
+}
+
 pub(super) fn get_payment_preimage(
 	payment_hash: PaymentHash, payment_secret: PaymentSecret, payment_metadata: Option<&mut [u8]>,
 	keys: &ExpandedKey,

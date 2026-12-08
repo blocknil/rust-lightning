@@ -3907,6 +3907,9 @@ fn create_htlc_intercepted_event(
 /// Blocknil patch (LDK API): an HTLC that a peer offered to send us without adding it to a
 /// channel (bLIP-36's `will_add_htlc`), and that [`ChannelManager::check_offered_htlc`] found we
 /// would accept as a payment to us if it were added now.
+///
+/// It holds the offer itself, so that it can be given back to
+/// [`ChannelManager::check_offered_htlc`] when another part of the same payment is offered.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OfferedHtlc {
 	/// The amount the sender's onion says this HTLC carries.
@@ -3916,31 +3919,95 @@ pub struct OfferedHtlc {
 	/// The payment secret in the sender's onion. `None` only for a spontaneous payment that
 	/// carries none.
 	pub payment_secret: Option<PaymentSecret>,
+	last_height: u32,
+	payment_expiry_time: Option<u64>,
 	incoming_shared_secret: [u8; 32],
 	trampoline_shared_secret: Option<[u8; 32]>,
 	blinded_failure: Option<BlindedFailure>,
+	// The offer as the `update_add_htlc` it stands for, any dummy hops peeled, and the peer
+	// that made it.
+	update_add_htlc: msgs::UpdateAddHTLC,
+	counterparty_node_id: PublicKey,
 }
 
-// Written by hand to leave the onion's shared secrets out.
+// Written by hand to leave the onion and its shared secrets out.
 impl core::fmt::Debug for OfferedHtlc {
 	fn fmt(&self, f: &mut core::fmt::Formatter) -> Result<(), core::fmt::Error> {
 		f.debug_struct("OfferedHtlc")
 			.field("onion_amount_msat", &self.onion_amount_msat)
 			.field("total_msat", &self.total_msat)
 			.field("payment_secret", &self.payment_secret.map(|_| "(set)"))
+			.field("last_height", &self.last_height)
+			.field("payment_expiry_time", &self.payment_expiry_time)
 			.finish_non_exhaustive()
 	}
 }
 
 impl OfferedHtlc {
-	/// The failure to answer the offer with when it is refused for a reason found after
-	/// [`ChannelManager::check_offered_htlc`] accepted it (the other parts never came, a fee is
-	/// too high), as we would fail the HTLC itself for that reason: encrypted for the sender
-	/// with the onion's shared secret, or, inside a blinded path, the one failure a blinded
-	/// hop gives whatever the reason.
+	/// The payment hash of the offered HTLC.
+	pub fn payment_hash(&self) -> PaymentHash {
+		self.update_add_htlc.payment_hash
+	}
+
+	/// The last block height at which this HTLC, added to a channel, still passes the checks
+	/// of its expiry that we make of a payment to us: with our best block above this height
+	/// it is failed. It is the lower of the two bounds we hold a received HTLC to: its expiry
+	/// must leave us the blocks we need to claim it on chain, and it must be no sooner than
+	/// the final CLTV delta bound into the payment secret, if one is.
 	///
-	/// `data` is the failure's data as BOLT 4 defines it for `reason`, empty for most.
-	pub fn failure(&self, reason: LocalHTLCFailureReason, data: Vec<u8>) -> OfferedHtlcFailure {
+	/// An offer accepted at exactly this height is failed if its HTLC arrives one block
+	/// later, so a caller that pays for something on the strength of the offer wants a margin
+	/// below it.
+	pub fn last_height(&self) -> u32 {
+		self.last_height
+	}
+
+	/// The time, in seconds since the Unix epoch, after which we no longer accept a part of
+	/// this payment: the expiry bound into the payment secret when it was created, which we
+	/// compare with the latest block time we have seen. `None` for a spontaneous payment,
+	/// whose secret, if it has one, is the sender's.
+	pub fn payment_expiry_time(&self) -> Option<u64> {
+		self.payment_expiry_time
+	}
+
+	/// The failure to answer the offer with when it is refused for `reason`, found after
+	/// [`ChannelManager::check_offered_htlc`] accepted it, as we would fail the HTLC itself
+	/// for that reason: encrypted for the sender with the onion's shared secret, or, inside a
+	/// blinded path, the one failure a blinded hop gives whatever the reason.
+	///
+	/// Only for a reason whose failure message carries no data. For any other this returns
+	/// `Err`: the data is not the caller's to make up. `incorrect_or_unknown_payment_details`
+	/// is built by [`ChannelManager::offered_htlc_payment_details_failure`].
+	///
+	/// An offer may be answered with a failure only while it is an offer: not once we have
+	/// signed for what the offer bought (bLIP-36: no `will_fail_htlc` after the splice's
+	/// `commitment_signed`), and not once the HTLC itself has arrived, which is then failed
+	/// as any HTLC is. Keeping to that is the caller's part.
+	pub fn failure(&self, reason: LocalHTLCFailureReason) -> Result<OfferedHtlcFailure, ()> {
+		match reason {
+			LocalHTLCFailureReason::TemporaryNodeFailure
+			| LocalHTLCFailureReason::PermanentNodeFailure
+			| LocalHTLCFailureReason::RequiredNodeFeature
+			| LocalHTLCFailureReason::PaymentSecretRequired
+			| LocalHTLCFailureReason::PermanentChannelFailure
+			| LocalHTLCFailureReason::RequiredChannelFeature
+			| LocalHTLCFailureReason::UnknownNextPeer
+			| LocalHTLCFailureReason::CLTVExpiryTooFar
+			| LocalHTLCFailureReason::MPPTimeout => Ok(self.failure_with_data(reason, Vec::new())),
+			_ => Err(()),
+		}
+	}
+
+	/// The failure to answer the offer with when the payment's other parts did not come in
+	/// time: `mpp_timeout`, as we fail the parts of a payment we hold when it stays
+	/// incomplete. See [`Self::failure`] for when an offer may still be failed.
+	pub fn mpp_timeout_failure(&self) -> OfferedHtlcFailure {
+		self.failure_with_data(LocalHTLCFailureReason::MPPTimeout, Vec::new())
+	}
+
+	fn failure_with_data(
+		&self, reason: LocalHTLCFailureReason, data: Vec<u8>,
+	) -> OfferedHtlcFailure {
 		get_htlc_forward_failure(
 			&self.blinded_failure,
 			&HTLCFailReason::reason(reason, data),
@@ -9469,7 +9536,6 @@ impl<
 		}
 	}
 
-	//
 	// Blocknil patch (LDK API): `offered_claimable_payments` is passed on to
 	// `handle_claimable_htlc`; `None` for HTLCs we received.
 	fn process_receive_htlcs(
@@ -16746,28 +16812,54 @@ impl<
 	/// `will_fail_htlc` or `will_fail_malformed_htlc` if it would have failed that HTLC.
 	///
 	/// The offer is put through the code that handles an `update_add_htlc` once it is
-	/// committed, at the current block height and time, and against the payments we hold now:
+	/// committed, at the current block height and time, against the payments we hold now
+	/// and against `accepted`, the offers of the same payment that were accepted before and
+	/// are still open:
 	///
 	/// - the onion is read with our node key;
-	/// - it must be for us: an HTLC to forward is refused with `unknown_next_peer`, as an
-	///   offer is only for a payment to us;
+	/// - an onion that has us forward the HTLC is put through the checks of a forward, and
+	///   fails as the HTLC would (see below for one we would in fact forward);
 	/// - the amount and expiry are checked against the onion, and the expiry against the
 	///   chain;
 	/// - the payment secret, and the amount, expiry and final CLTV delta bound into it, are
 	///   verified;
-	/// - it is checked against the payment's other parts that we hold, and against a payment
-	///   of this hash that is being claimed.
+	/// - it is checked against the payment's other parts, those we hold and those in
+	///   `accepted`, by the code that checks a received part against the parts held: one
+	///   payment secret, one payment metadata, one total, one set of even custom TLVs, one
+	///   kind of payment, a sum that had not reached the total before this part; and against
+	///   a payment of this hash that is being claimed.
 	///
-	/// On success the HTLC, added now, would be accepted and held as a part of its payment.
-	/// On failure the result is what we would have sent for it. Nothing is kept and nothing
-	/// changes: no payment becomes claimable, no event is raised, and the offer is not
-	/// remembered, so two parts offered for one payment are each checked alone, and it is for
-	/// the caller to hold them to one total and one payment secret
-	/// ([`Self::received_amount_msat`] gives those of the parts we hold).
+	/// On success the HTLC, added now after those in `accepted`, would be accepted and held as
+	/// a part of its payment. On failure the result is what we would have sent for it.
+	/// Nothing is kept and nothing changes: no payment becomes claimable, no event is raised,
+	/// and the offer is not remembered.
+	///
+	/// So the offers of one payment are the caller's to keep: every [`OfferedHtlc`] returned
+	/// for a payment hash is passed in `accepted` when another HTLC of that hash is offered,
+	/// until it is failed, has expired, or its HTLC has been added. Without them two offers
+	/// would each be checked alone, and two that cannot be parts of one payment would both
+	/// be accepted. In `accepted`:
+	///
+	/// - the order does not matter for offers that were each accepted with the earlier ones
+	///   passed in;
+	/// - an offer of another payment hash changes nothing;
+	/// - an offer whose HTLC we hold by now is ignored: it is recognized by its onion, so it
+	///   is not counted twice. A caller that cannot tell which HTLC has arrived for which
+	///   offer may therefore leave the offer in until the payment is claimed or failed. The
+	///   same goes for an offer that is in `accepted` twice, or that is the offer being
+	///   checked;
+	/// - an offer that we would no longer accept (its expiry is too close by now, the
+	///   payment was claimed) is ignored, as its HTLC would be failed and would not count.
 	///
 	/// What is not checked, because it needs the HTLC in a channel: the channel's own limits
 	/// (its balance, reserve, HTLC count and dust exposure) and a fee skimmed by the
 	/// counterparty. The amount given here must cover the onion's amount in full.
+	///
+	/// An offer is for a payment to us, and that is the one way in which this differs from
+	/// handling the HTLC: an HTLC that we would in fact forward, hold for interception, or
+	/// receive as a phantom node is refused with `unknown_next_peer`. A forward that we would
+	/// fail gets the failure we would send, with the channel it would come in on taken to be
+	/// unannounced.
 	///
 	/// The payer's onion decides the HTLC's kind: a blinded final hop is checked, with
 	/// `blinding_point` as it would come in `update_add_htlc`, and is failed as a blinded hop
@@ -16775,11 +16867,11 @@ impl<
 	pub fn check_offered_htlc(
 		&self, counterparty_node_id: &PublicKey, amount_msat: u64, payment_hash: PaymentHash,
 		cltv_expiry: u32, onion_routing_packet: msgs::OnionPacket,
-		blinding_point: Option<PublicKey>,
+		blinding_point: Option<PublicKey>, accepted: &[&OfferedHtlc],
 	) -> Result<OfferedHtlc, OfferedHtlcFailure> {
 		// The offer as the `update_add_htlc` it stands for. Its channel and id are not known
 		// and are not part of any failure.
-		let mut update_add_htlc = msgs::UpdateAddHTLC {
+		let update_add_htlc = msgs::UpdateAddHTLC {
 			channel_id: ChannelId([0; 32]),
 			htlc_id: 0,
 			amount_msat,
@@ -16792,7 +16884,190 @@ impl<
 			accountable: None,
 			custom_tlvs: Vec::new(),
 		};
+		let (update_add_htlc, info) =
+			self.offered_htlc_info(counterparty_node_id, update_add_htlc)?;
+		let (payment_data, trampoline_shared_secret, secret_is_ours) = match &info.routing {
+			PendingHTLCRouting::Receive { payment_data, trampoline_shared_secret, .. } => {
+				(Some(payment_data), *trampoline_shared_secret, true)
+			},
+			PendingHTLCRouting::ReceiveKeysend {
+				payment_data,
+				has_recipient_created_payment_secret,
+				..
+			} => (payment_data.as_ref(), None, *has_recipient_created_payment_secret),
+			_ => {
+				debug_assert!(false, "a final hop is received");
+				let htlc_fail = self.htlc_failure_from_update_add_err(
+					&update_add_htlc,
+					counterparty_node_id,
+					LocalHTLCFailureReason::TemporaryNodeFailure,
+					false,
+					&info.incoming_shared_secret,
+				);
+				return Err(htlc_fail.into());
+			},
+		};
+		// What the payment secret binds the HTLC to, once the code below has verified it.
+		let secret_bounds = payment_data.filter(|_| secret_is_ours).and_then(|data| {
+			inbound_payment::bounds(data.payment_secret, &self.inbound_payment_key)
+		});
+		// The last height at which the checks of a final hop's expiry pass. When the HTLC is
+		// read: `cltv_expiry > height + HTLC_FAIL_BACK_BUFFER + 1`. When it is received:
+		// `cltv_expiry >= height + min_final_cltv_expiry_delta`, for a secret with a delta.
+		let mut last_height = cltv_expiry.saturating_sub(HTLC_FAIL_BACK_BUFFER + 2);
+		if let Some((Some(min_final_cltv_expiry_delta), _)) = secret_bounds {
+			last_height = cmp::min(
+				last_height,
+				cltv_expiry.saturating_sub(min_final_cltv_expiry_delta as u32),
+			);
+		}
+		let offered_htlc = OfferedHtlc {
+			onion_amount_msat: info.outgoing_amt_msat,
+			total_msat: payment_data.map(|data| data.total_msat).unwrap_or(info.outgoing_amt_msat),
+			payment_secret: payment_data.map(|data| data.payment_secret),
+			last_height,
+			payment_expiry_time: secret_bounds.map(|(_, expiry_time)| expiry_time),
+			incoming_shared_secret: info.incoming_shared_secret,
+			trampoline_shared_secret,
+			blinded_failure: info.routing.blinded_failure(),
+			update_add_htlc,
+			counterparty_node_id: *counterparty_node_id,
+		};
 
+		// The checks made when a received HTLC is added to our claimable payments, by the
+		// code that adds it, working on a copy of what we hold for this payment hash.
+		let mut held_onions = Vec::new();
+		let mut offered_claimable_payments = {
+			let claimable_payments = self.claimable_payments.lock().unwrap();
+			let mut offered_claimable_payments = ClaimablePayments {
+				claimable_payments: new_hash_map(),
+				pending_claiming_payments: new_hash_map(),
+			};
+			if let Some(payment) = claimable_payments.claimable_payments.get(&payment_hash) {
+				let htlcs = payment.htlcs.iter().map(|htlc| ClaimableHTLC {
+					mpp_part: MppPart {
+						prev_hop: htlc.mpp_part.prev_hop.clone(),
+						cltv_expiry: htlc.mpp_part.cltv_expiry,
+						value: htlc.mpp_part.value,
+						sender_intended_value: htlc.mpp_part.sender_intended_value,
+						timer_ticks: htlc.mpp_part.timer_ticks,
+						total_value_received: htlc.mpp_part.total_value_received,
+					},
+					onion_payload: match &htlc.onion_payload {
+						OnionPayload::Invoice { _legacy_hop_data } => {
+							OnionPayload::Invoice { _legacy_hop_data: _legacy_hop_data.clone() }
+						},
+						OnionPayload::Spontaneous(preimage) => OnionPayload::Spontaneous(*preimage),
+					},
+					counterparty_skimmed_fee_msat: htlc.counterparty_skimmed_fee_msat,
+					update_add_custom_tlvs: htlc.update_add_custom_tlvs.clone(),
+				});
+				held_onions.extend(
+					payment
+						.htlcs
+						.iter()
+						.map(|htlc| htlc.mpp_part.prev_hop.incoming_packet_shared_secret),
+				);
+				offered_claimable_payments.claimable_payments.insert(
+					payment_hash,
+					ClaimablePayment {
+						purpose: payment.purpose.clone(),
+						onion_fields: payment.onion_fields.clone(),
+						htlcs: htlcs.collect(),
+					},
+				);
+			}
+			if let Some(claiming) = claimable_payments.pending_claiming_payments.get(&payment_hash)
+			{
+				offered_claimable_payments
+					.pending_claiming_payments
+					.insert(payment_hash, claiming.clone());
+			}
+			offered_claimable_payments
+		};
+
+		// The offers accepted before come first, each read again as it would be read now,
+		// and the offer being checked comes last: the code that adds a received part then
+		// checks it against the parts held and against those offers, as it would if they had
+		// all been added in that order. An onion's shared secret tells one HTLC from every
+		// other, so an accepted offer whose HTLC is held by now, that is given twice, or that
+		// is the offer being checked, is left out by it and counted once.
+		const CHECKED_HTLC_ID: u64 = 0;
+		let pending_add = |htlc_id, counterparty_node_id: PublicKey, forward_info| {
+			HTLCForwardInfo::AddHTLC(PendingAddHTLCInfo {
+				forward_info,
+				prev_outbound_scid_alias: 0,
+				prev_htlc_id: htlc_id,
+				prev_counterparty_node_id: counterparty_node_id,
+				prev_channel_id: ChannelId([0; 32]),
+				prev_funding_outpoint: OutPoint { txid: Txid::all_zeros(), index: 0 },
+				prev_user_channel_id: 0,
+			})
+		};
+		let mut pending_forwards = Vec::with_capacity(accepted.len() + 1);
+		held_onions.push(offered_htlc.incoming_shared_secret);
+		for accepted_htlc in accepted {
+			if held_onions.contains(&accepted_htlc.incoming_shared_secret) {
+				continue;
+			}
+			held_onions.push(accepted_htlc.incoming_shared_secret);
+			let accepted_info = self.offered_htlc_info(
+				&accepted_htlc.counterparty_node_id,
+				accepted_htlc.update_add_htlc.clone(),
+			);
+			if let Ok((_, accepted_info)) = accepted_info {
+				let htlc_id = CHECKED_HTLC_ID + 1 + pending_forwards.len() as u64;
+				pending_forwards.push(pending_add(
+					htlc_id,
+					accepted_htlc.counterparty_node_id,
+					accepted_info,
+				));
+			}
+		}
+		pending_forwards.push(pending_add(CHECKED_HTLC_ID, *counterparty_node_id, info));
+		let mut unused_events = VecDeque::new();
+		let mut failed_forwards = Vec::new();
+		self.process_receive_htlcs(
+			Some(&mut offered_claimable_payments),
+			&mut pending_forwards,
+			&mut unused_events,
+			&mut failed_forwards,
+		);
+		// A failure of an offer accepted before only leaves that offer out. The failure of
+		// the offer being checked is the answer.
+		let failed = failed_forwards.into_iter().find(|(htlc_source, ..)| match htlc_source {
+			HTLCSource::PreviousHopData(prev_hop) => prev_hop.htlc_id == CHECKED_HTLC_ID,
+			_ => true,
+		});
+		match failed {
+			// As `fail_htlc_backwards_internal` fails a received HTLC.
+			Some((HTLCSource::PreviousHopData(prev_hop), _, onion_error, _)) => {
+				Err(get_htlc_forward_failure(
+					&prev_hop.blinded_failure,
+					&onion_error,
+					&prev_hop.incoming_packet_shared_secret,
+					&prev_hop.trampoline_shared_secret,
+					&prev_hop.phantom_shared_secret,
+					prev_hop.htlc_id,
+				)
+				.into())
+			},
+			Some(_) => {
+				debug_assert!(false, "a received HTLC has a previous hop");
+				Err(offered_htlc
+					.failure_with_data(LocalHTLCFailureReason::TemporaryNodeFailure, Vec::new()))
+			},
+			None => Ok(offered_htlc),
+		}
+	}
+
+	/// Blocknil patch (LDK API): the first half of [`Self::check_offered_htlc`], what is done
+	/// with an `update_add_htlc` when it is read: the onion is decoded, any dummy hops are
+	/// peeled, a forward is refused, and a final hop is checked against its onion and the
+	/// chain. Returns the `update_add_htlc` as peeled and what it has us receive.
+	fn offered_htlc_info(
+		&self, counterparty_node_id: &PublicKey, mut update_add_htlc: msgs::UpdateAddHTLC,
+	) -> Result<(msgs::UpdateAddHTLC, PendingHTLCInfo), OfferedHtlcFailure> {
 		// As `process_pending_update_add_htlcs`: read the onion, peeling any dummy hops.
 		//
 		// Each peel must find a valid HMAC for the next hop, and each hop takes at least 33
@@ -16841,13 +17116,21 @@ impl<
 		};
 		let shared_secret = hop.shared_secret().secret_bytes();
 
-		// An offer is for a payment to us. An HTLC we are asked to forward is refused the way
-		// one for a channel we don't have is.
-		if next_packet_details_opt.is_some() {
+		// An onion that has us forward the HTLC: the checks of a forward, as
+		// `process_pending_update_add_htlcs` makes them, give the failure. The channel the
+		// HTLC would come in on is not known and is taken to be unannounced, which matters
+		// only to a node that intercepts forwards. An offer is for a payment to us, so an
+		// HTLC that passes them, which we would forward, intercept or receive as a phantom
+		// node, is refused as one for a channel we don't have.
+		if let Some(next_packet_details) = next_packet_details_opt.as_ref() {
+			let reason = self
+				.can_forward_htlc_should_intercept(&update_add_htlc, false, next_packet_details)
+				.err()
+				.unwrap_or(LocalHTLCFailureReason::UnknownNextPeer);
 			let htlc_fail = self.htlc_failure_from_update_add_err(
 				&update_add_htlc,
 				counterparty_node_id,
-				LocalHTLCFailureReason::UnknownNextPeer,
+				reason,
 				hop.is_intro_node_blinded_forward(),
 				&shared_secret,
 			);
@@ -16866,114 +17149,22 @@ impl<
 					inbound_err,
 				)
 			})?;
-		let (payment_data, trampoline_shared_secret) = match &info.routing {
-			PendingHTLCRouting::Receive { payment_data, trampoline_shared_secret, .. } => {
-				(Some(payment_data), *trampoline_shared_secret)
-			},
-			PendingHTLCRouting::ReceiveKeysend { payment_data, .. } => {
-				(payment_data.as_ref(), None)
-			},
-			_ => {
-				debug_assert!(false, "a final hop is received");
-				let htlc_fail = self.htlc_failure_from_update_add_err(
-					&update_add_htlc,
-					counterparty_node_id,
-					LocalHTLCFailureReason::TemporaryNodeFailure,
-					false,
-					&shared_secret,
-				);
-				return Err(htlc_fail.into());
-			},
-		};
-		let offered_htlc = OfferedHtlc {
-			onion_amount_msat: info.outgoing_amt_msat,
-			total_msat: payment_data.map(|data| data.total_msat).unwrap_or(info.outgoing_amt_msat),
-			payment_secret: payment_data.map(|data| data.payment_secret),
-			incoming_shared_secret: info.incoming_shared_secret,
-			trampoline_shared_secret,
-			blinded_failure: info.routing.blinded_failure(),
-		};
+		Ok((update_add_htlc, info))
+	}
 
-		// The checks made when a received HTLC is added to our claimable payments, by the
-		// code that adds it, working on a copy of what we hold for this payment hash.
-		let mut offered_claimable_payments = {
-			let claimable_payments = self.claimable_payments.lock().unwrap();
-			let mut offered_claimable_payments = ClaimablePayments {
-				claimable_payments: new_hash_map(),
-				pending_claiming_payments: new_hash_map(),
-			};
-			if let Some(payment) = claimable_payments.claimable_payments.get(&payment_hash) {
-				let htlcs = payment.htlcs.iter().map(|htlc| ClaimableHTLC {
-					mpp_part: MppPart {
-						prev_hop: htlc.mpp_part.prev_hop.clone(),
-						cltv_expiry: htlc.mpp_part.cltv_expiry,
-						value: htlc.mpp_part.value,
-						sender_intended_value: htlc.mpp_part.sender_intended_value,
-						timer_ticks: htlc.mpp_part.timer_ticks,
-						total_value_received: htlc.mpp_part.total_value_received,
-					},
-					onion_payload: match &htlc.onion_payload {
-						OnionPayload::Invoice { _legacy_hop_data } => {
-							OnionPayload::Invoice { _legacy_hop_data: _legacy_hop_data.clone() }
-						},
-						OnionPayload::Spontaneous(preimage) => OnionPayload::Spontaneous(*preimage),
-					},
-					counterparty_skimmed_fee_msat: htlc.counterparty_skimmed_fee_msat,
-					update_add_custom_tlvs: htlc.update_add_custom_tlvs.clone(),
-				});
-				offered_claimable_payments.claimable_payments.insert(
-					payment_hash,
-					ClaimablePayment {
-						purpose: payment.purpose.clone(),
-						onion_fields: payment.onion_fields.clone(),
-						htlcs: htlcs.collect(),
-					},
-				);
-			}
-			if let Some(claiming) = claimable_payments.pending_claiming_payments.get(&payment_hash)
-			{
-				offered_claimable_payments
-					.pending_claiming_payments
-					.insert(payment_hash, claiming.clone());
-			}
-			offered_claimable_payments
-		};
-		let mut pending_forwards = vec![HTLCForwardInfo::AddHTLC(PendingAddHTLCInfo {
-			forward_info: info,
-			prev_outbound_scid_alias: 0,
-			prev_htlc_id: 0,
-			prev_counterparty_node_id: *counterparty_node_id,
-			prev_channel_id: ChannelId([0; 32]),
-			prev_funding_outpoint: OutPoint { txid: Txid::all_zeros(), index: 0 },
-			prev_user_channel_id: 0,
-		})];
-		let mut unused_events = VecDeque::new();
-		let mut failed_forwards = Vec::new();
-		self.process_receive_htlcs(
-			Some(&mut offered_claimable_payments),
-			&mut pending_forwards,
-			&mut unused_events,
-			&mut failed_forwards,
+	/// Blocknil patch (LDK API): the failure to answer an accepted offer with when it is
+	/// refused after all as a payment we don't know or whose details are wrong
+	/// (`incorrect_or_unknown_payment_details`), exactly as we fail an HTLC for it: with the
+	/// offered amount and our current block height as its data. See
+	/// [`OfferedHtlc::failure`] for when an offer may still be failed.
+	pub fn offered_htlc_payment_details_failure(
+		&self, offered_htlc: &OfferedHtlc,
+	) -> OfferedHtlcFailure {
+		let err_data = invalid_payment_err_data(
+			offered_htlc.update_add_htlc.amount_msat,
+			self.best_block.read().unwrap().height,
 		);
-		match failed_forwards.pop() {
-			// As `fail_htlc_backwards_internal` fails a received HTLC.
-			Some((HTLCSource::PreviousHopData(prev_hop), _, onion_error, _)) => {
-				Err(get_htlc_forward_failure(
-					&prev_hop.blinded_failure,
-					&onion_error,
-					&prev_hop.incoming_packet_shared_secret,
-					&prev_hop.trampoline_shared_secret,
-					&prev_hop.phantom_shared_secret,
-					prev_hop.htlc_id,
-				)
-				.into())
-			},
-			Some(_) => {
-				debug_assert!(false, "a received HTLC has a previous hop");
-				Err(offered_htlc.failure(LocalHTLCFailureReason::TemporaryNodeFailure, Vec::new()))
-			},
-			None => Ok(offered_htlc),
-		}
+		offered_htlc.failure_with_data(LocalHTLCFailureReason::IncorrectPaymentDetails, err_data)
 	}
 
 	/// Blocknil patch (LDK API): what we hold of a payment that is to us and that we have not
