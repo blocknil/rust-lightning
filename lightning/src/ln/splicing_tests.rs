@@ -19790,9 +19790,9 @@ fn blip36_quiesce_to_splice_init<'a, 'b, 'c, 'd>(
 }
 
 /// Handles the node's `FundingTransactionReadyForSigning` event by signing its inputs and calling
-/// `funding_transaction_signed`.
+/// `funding_transaction_signed`. Returns the transaction as the node was asked to sign it.
 #[cfg(test)]
-fn blip36_sign_funding_transaction<'a, 'b, 'c, 'd>(node: &'a Node<'b, 'c, 'd>) {
+fn blip36_sign_funding_transaction<'a, 'b, 'c, 'd>(node: &'a Node<'b, 'c, 'd>) -> Transaction {
 	match get_event!(node, Event::FundingTransactionReadyForSigning) {
 		Event::FundingTransactionReadyForSigning {
 			channel_id,
@@ -19800,10 +19800,12 @@ fn blip36_sign_funding_transaction<'a, 'b, 'c, 'd>(node: &'a Node<'b, 'c, 'd>) {
 			unsigned_transaction,
 			..
 		} => {
-			let partially_signed_tx = node.wallet_source.sign_tx(unsigned_transaction).unwrap();
+			let partially_signed_tx =
+				node.wallet_source.sign_tx(unsigned_transaction.clone()).unwrap();
 			node.node
 				.funding_transaction_signed(&channel_id, &counterparty_node_id, partially_signed_tx)
 				.unwrap();
+			unsigned_transaction
 		},
 		_ => unreachable!(),
 	}
@@ -30391,6 +30393,77 @@ enum Blip36AfterAbort {
 	LostThenRestart,
 }
 
+/// The transaction that spends the old funding once both sides have closed the channel.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blip36SpendsOldFunding {
+	/// A commitment transaction on the old funding, which is all that can confirm: the
+	/// side that aborted never signed the splice transaction's spend of the old funding.
+	Commitment,
+	/// A transaction with the splice transaction's txid, which could only confirm if the
+	/// side that aborted signed it after all.
+	Splice,
+}
+
+/// What the node's monitor reports at this point of a close, for `channel_id`: the coins and
+/// the change scripts of each `DiscardFunding`, and the number of its `SpendableOutputs`,
+/// each for one output. The monitor reports nothing else, and the node's `ChannelManager`
+/// reports and stores nothing.
+#[cfg(test)]
+fn blip36_monitor_reports_at_close<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: &ChannelId,
+) -> (Vec<(Vec<bitcoin::OutPoint>, Vec<ScriptBuf>)>, usize) {
+	let mut discarded = Vec::new();
+	let mut spendable = 0;
+	for event in node.chain_monitor.chain_monitor.get_and_clear_pending_events() {
+		match event {
+			Event::DiscardFunding {
+				channel_id: discarded_for,
+				funding_info: FundingInfo::Contribution { inputs, outputs },
+			} => {
+				assert_eq!(discarded_for, *channel_id);
+				discarded.push((inputs, outputs));
+			},
+			Event::SpendableOutputs { outputs, channel_id: spendable_for, .. } => {
+				assert_eq!(spendable_for, Some(*channel_id));
+				assert_eq!(outputs.len(), 1);
+				spendable += 1;
+			},
+			event => panic!("Unexpected event {event:?}"),
+		}
+	}
+	assert!(node.node.get_and_clear_pending_events().is_empty());
+	assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+	check_added_monitors(node, 0);
+	(discarded, spendable)
+}
+
+/// All that the node's monitor reports at this point is that the fee of a commitment
+/// transaction of `channel_id` is to be bumped. Returns the commitment transaction of each
+/// such report. (Compare these by txid: each report carries signatures made anew.)
+#[cfg(test)]
+fn blip36_monitor_asks_for_a_bump<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: &ChannelId,
+) -> Vec<Transaction> {
+	let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+	let bumped = events.into_iter().map(|event| match event {
+		Event::BumpTransaction(BumpTransactionEvent::ChannelClose {
+			channel_id: bumped,
+			commitment_tx,
+			..
+		}) => {
+			assert_eq!(bumped, *channel_id);
+			commitment_tx
+		},
+		event => panic!("Unexpected event {event:?}"),
+	});
+	let bumped = bumped.collect();
+	assert!(node.node.get_and_clear_pending_events().is_empty());
+	assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+	check_added_monitors(node, 0);
+	bumped
+}
+
 /// What a node's monitors say it can claim on chain, in sats.
 #[cfg(test)]
 fn blip36_claimable_sats<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>) -> u64 {
@@ -30444,8 +30517,11 @@ fn blip36_expect_sellers_round_failed<'a, 'b, 'c>(
 /// released its `tx_signatures` (`released` then names the round's transaction):
 ///
 /// - not released: `SpliceNegotiationFailed` for its `contribution`, because the channel is
-///   closing. No `DiscardFunding` comes with it, also for a contribution with a coin:
-///   funding that was committed is not reported as free to spend.
+///   closing. No `DiscardFunding` comes with it, also for a contribution with a coin: a coin
+///   in funding that was committed is withheld at the close. The node's monitor releases it,
+///   with a `DiscardFunding` of its own, when the close matures on the old funding: when a
+///   commitment transaction on it has `ANTI_REORG_DELAY` confirmations, or as many as the
+///   node's `to_self_delay` if that commitment transaction is the node's own.
 /// - released: `SpliceNegotiated` for the new funding. With the node's signatures out, the
 ///   splice transaction is its peer's to complete, so the node is not told that the round
 ///   failed.
@@ -30627,7 +30703,9 @@ fn blip36_purchase_with_an_invalid_commitment_signed_at_the_seller_closes_at_the
 	// open there. The wallet had the new funding in its monitor, so it closes the channel
 	// when the `tx_abort` reaches it, at once or at the reconnection. The provider never
 	// released its `tx_signatures`, so the splice transaction cannot confirm, and the
-	// commitment transaction on the old funding pays each side what it had.
+	// commitment transaction on the old funding pays each side what it had. The close is
+	// followed until it matures: no `DiscardFunding` comes from either monitor, since
+	// the provider was told that its coin is free at its abort and the wallet added none.
 	//
 	// A wallet that is the first to send `tx_signatures` had sent them with its
 	// `commitment_signed`. The provider ignores them. That wallet is told at the close that
@@ -30673,11 +30751,51 @@ fn blip36_purchase_with_an_invalid_commitment_signed_at_the_buyer_closes_at_the_
 	//
 	// A provider that is the first to send `tx_signatures` had sent them when it had the
 	// wallet's `commitment_signed`. The wallet ignores them. That provider is told at the
-	// close that its splice was negotiated (`SpliceNegotiated`), not that it failed, and
-	// in neither order is its coin reported as free (`DiscardFunding`).
+	// close that its splice was negotiated (`SpliceNegotiated`), not that it failed.
+	//
+	// In neither order is the provider's coin reported as free (`DiscardFunding`) at the
+	// close: it is withheld while the splice transaction could still confirm. The
+	// provider's monitor reports it, once, when the close matures: with
+	// `ANTI_REORG_DELAY` confirmations of the commitment transaction if that is the
+	// wallet's (the buyer with no balance, which broadcasts its own), and only with as
+	// many as the delay on the provider's own output, `BREAKDOWN_TIMEOUT` here, if it is
+	// the provider's (the buyer that pays its share of the fee). The wallet is told
+	// nothing of the kind.
 	do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
 		Blip36InvalidCommitmentSigned::AtBuyer,
 	);
+}
+
+#[test]
+fn blip36_purchase_with_an_invalid_commitment_signed_then_a_splice_that_confirms_is_followed() {
+	// The two tests in which a side closes the channel on the `tx_abort`, with one thing
+	// changed: once both sides have closed, it is not a commitment transaction that
+	// spends the old funding but a transaction with the splice transaction's txid. The
+	// side that closed kept the new funding in its monitor at the close (which is why its
+	// coin, if it added one, was withheld then, and why a side that had released its
+	// `tx_signatures` was told `SpliceNegotiated`). Its monitor follows the transaction:
+	// from the first confirmation it claims with its commitment transaction on the new
+	// funding, and with `ANTI_REORG_DELAY` confirmations it is on the new funding for
+	// good. That commitment transaction pays the provider 109,058 sats (the 59,056 it could claim
+	// before, and the 50,002 it added) and the wallet 39,848 (its 40,000 less its 152
+	// sat share of the splice's mining fee, and less nothing else).
+	//
+	// What this shows is the monitor of the side that closed. What it does not show:
+	// - that such a transaction can confirm. It cannot unless the side that aborted
+	//   signs the spend of the old funding after all, which it never did; the
+	//   transaction mined here is not validly signed, it only has the txid.
+	// - anything good for the side that aborted, which dropped the round: its monitor
+	//   does not know the new funding and goes on reporting its claim on the old one.
+	//   That is pinned here as what happens, not as what should.
+	for case in [Blip36InvalidCommitmentSigned::AtBuyer, Blip36InvalidCommitmentSigned::AtSeller] {
+		do_blip36_purchase_with_an_invalid_commitment_signed(
+			case,
+			Blip36Buyer::FeeOnly,
+			Blip36SignsFirst::Provider,
+			Blip36AfterAbort::Delivered,
+			Blip36SpendsOldFunding::Splice,
+		);
+	}
 }
 
 #[test]
@@ -30708,6 +30826,7 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
 					buyer,
 					signs_first,
 					after,
+					Blip36SpendsOldFunding::Commitment,
 				);
 			}
 		}
@@ -30717,11 +30836,14 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
 #[cfg(test)]
 fn do_blip36_purchase_with_an_invalid_commitment_signed(
 	case: Blip36InvalidCommitmentSigned, buyer: Blip36Buyer, signs_first: Blip36SignsFirst,
-	after: Blip36AfterAbort,
+	after: Blip36AfterAbort, spends_old_funding: Blip36SpendsOldFunding,
 ) {
 	use Blip36InvalidCommitmentSigned::*;
 	// Shown if the run fails.
-	println!("{case:?}, {buyer:?}, {signs_first:?} sends tx_signatures first, {after:?}");
+	println!(
+		"{case:?}, {buyer:?}, {signs_first:?} sends tx_signatures first, {after:?}, \
+		 {spends_old_funding:?} confirms"
+	);
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let (provider_persister, wallet_persister);
@@ -30808,6 +30930,14 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 	);
 	assert_eq!(provider_contribution.net_value().to_sat() as u64, provider_added);
 
+	// A node signs. The round's transaction, as the nodes are asked to sign it, is kept
+	// for `Blip36SpendsOldFunding::Splice`.
+	let unsigned_splice_tx = core::cell::RefCell::new(None);
+	let sign = |node: &Node| {
+		let unsigned_tx = blip36_sign_funding_transaction(node);
+		assert_eq!(unsigned_tx.compute_txid(), funding_txid);
+		*unsigned_splice_tx.borrow_mut() = Some(unsigned_tx);
+	};
 	// What a node sends when it signs or when it has the other's `commitment_signed`: its
 	// own `commitment_signed`, and its `tx_signatures` if it may send them already.
 	let commitment_signed_of = |node: &Node, peer_id: PublicKey| {
@@ -30832,7 +30962,7 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 	// A node that has no `commitment_signed` of its peer's processed sends its own alone
 	// when it signs, and stores nothing.
 	let signs_with_nothing_set_aside = |node: &Node, peer_id: PublicKey| {
-		blip36_sign_funding_transaction(node);
+		sign(node);
 		check_added_monitors(node, 0);
 		let (commitment_signed, tx_signatures) = commitment_signed_of(node, peer_id);
 		assert_eq!(tx_signatures, None);
@@ -30846,21 +30976,19 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 		assert!(node.node.get_and_clear_pending_msg_events().is_empty());
 	};
 	// A node that has signed finds the `commitment_signed` that reaches it invalid: it
-	// aborts, and the round that ended is to be persisted.
+	// aborts. (That the `ChannelManager` asks to be persisted is not asserted here: it
+	// asks for that at every `commitment_signed` and at every signing, so it would tell
+	// nothing. That the round's end is in what the node writes is shown by the restarts
+	// further down, which start from it.)
 	let aborts_at_commitment_signed =
 		|node: &Node, peer_id: PublicKey, msg: &msgs::CommitmentSigned| {
-			let _ = node.node.get_and_clear_needs_persistence();
 			node.node.handle_commitment_signed(peer_id, msg);
-			assert!(node.node.get_and_clear_needs_persistence());
 			expect_invalid_initial_commitment_signed_abort(node, channel_id)
 		};
 	// A node finds the `commitment_signed` it had set aside invalid when it signs: it
-	// aborts, sends no `commitment_signed` of its own, and the round that ended is to be
-	// persisted.
+	// aborts, and sends no `commitment_signed` of its own.
 	let aborts_at_signing = |node: &Node| {
-		let _ = node.node.get_and_clear_needs_persistence();
-		blip36_sign_funding_transaction(node);
-		assert!(node.node.get_and_clear_needs_persistence());
+		sign(node);
 		expect_invalid_initial_commitment_signed_abort(node, channel_id)
 	};
 
@@ -30872,11 +31000,11 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			// The provider signs, and its `commitment_signed` waits at the wallet. The
 			// wallet signs: it processes that message, stores the new funding, and sends
 			// its own `commitment_signed`, with its `tx_signatures` if it is first.
-			blip36_sign_funding_transaction(provider);
+			sign(provider);
 			let (provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			sets_aside(wallet, provider_id, &provider_commit_sig);
-			blip36_sign_funding_transaction(wallet);
+			sign(wallet);
 			check_added_monitors(wallet, 1);
 			let (mut wallet_commit_sig, tx_signatures) = commitment_signed_of(wallet, provider_id);
 			assert_eq!(tx_signatures.is_some(), wallet_is_first);
@@ -30899,7 +31027,7 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 		AtBuyerBeforeItSigned => {
 			// The provider signs. The wallet sets its `commitment_signed` aside, and finds
 			// it invalid when it signs.
-			blip36_sign_funding_transaction(provider);
+			sign(provider);
 			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			corrupt_commitment_signed_signature(&mut provider_commit_sig);
@@ -30910,7 +31038,7 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			// Both sign before either has the other's `commitment_signed`. The provider
 			// processes the wallet's: it stores the new funding, and sends its
 			// `tx_signatures` if it is first.
-			blip36_sign_funding_transaction(provider);
+			sign(provider);
 			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			let wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
@@ -30932,7 +31060,7 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 		AtBoth => {
 			// Both sign before either has the other's `commitment_signed`, and each finds
 			// the other's invalid.
-			blip36_sign_funding_transaction(provider);
+			sign(provider);
 			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			let mut wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
@@ -31128,7 +31256,11 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 
 	// The disconnect that follows the warning. With a restart, each node that aborted
 	// starts again from what it had written right after its abort. Restarted or not, it
-	// reports nothing more for the round, which is still gone.
+	// reports nothing more for the round, which is still gone. What the restart shows is
+	// that the node raises nothing for the round from the channel and the monitor it reads
+	// back: the round's end is in what it wrote. It does not show that an event is not
+	// handed over twice: the node had handed its events over before it was written, and
+	// LDK hands an event that was pending at a write over again after a restart.
 	let restart = after != Blip36AfterAbort::Delivered;
 	let provider_ser = nodes[0].node.encode();
 	let provider_monitor = get_monitor!(nodes[0], channel_id).encode();
@@ -31302,24 +31434,205 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			assert_eq!(broadcast_txids, expected);
 			commit_txn.push(commit_tx);
 		}
-		// The commitment transaction that confirms, the wallet's if it was broadcast and
-		// else that of the side that closed first, pays the wallet its balance, and
-		// leaves each side with what it could have claimed on chain before the purchase:
-		// its balance, less the commitment's fee and anchors for the provider, which
-		// opened the channel. The purchase moved nothing.
+		// The side that closed on the `tx_abort`, which has the new funding in its
+		// monitor, and the side that aborted, which does not.
 		let closer = if case == AtSeller { 1 } else { 0 };
-		let confirmed = if wallet_msat == 0 { &commit_txn[1] } else { &commit_txn[closer] };
-		let pays_wallet =
-			confirmed.output.iter().filter(|output| output.value.to_sat() == wallet_msat / 1_000);
-		assert_eq!(pays_wallet.count(), if wallet_msat == 0 { 0 } else { 1 });
+		let [closed, aborted] = if closer == 1 { [wallet, provider] } else { [provider, wallet] };
+		// All a monitor has reported so far is that the fee of its commitment
+		// transaction is to be bumped, once, for each side that did not broadcast it.
+		for (idx, node) in [provider, wallet].into_iter().enumerate() {
+			let bumped = blip36_monitor_asks_for_a_bump(node, &channel_id);
+			let bumped = bumped.iter().map(|tx| tx.compute_txid()).collect::<Vec<_>>();
+			let broadcast_it = idx == 1 && wallet_msat == 0;
+			let expected = if broadcast_it { vec![] } else { vec![commit_txn[idx].compute_txid()] };
+			assert_eq!(bumped, expected);
+		}
+
+		// The test nodes are told of a block in one of several ways, picked anew at each
+		// run (`ConnectStyle`). In some, a monitor hears of the block before it hears of
+		// the transactions in it, and so repeats what it does at any new block while its
+		// commitment transaction is not confirmed: it asks for the bump again, or
+		// broadcasts the transaction again. What is expected below at the block that
+		// spends the old funding follows the way in use.
+		let block_first = matches!(
+			*provider.connect_style.borrow(),
+			ConnectStyle::BestBlockFirst
+				| ConnectStyle::BestBlockFirstSkippingBlocks
+				| ConnectStyle::BestBlockFirstReorgsOnlyTip
+				| ConnectStyle::ReplayedFullBlockViaListen
+		);
+		assert_eq!(*provider.connect_style.borrow(), *wallet.connect_style.borrow());
+
+		if spends_old_funding == Blip36SpendsOldFunding::Splice {
+			// A transaction with the splice transaction's txid confirms: the round's
+			// transaction as the nodes were asked to sign it, with the witness of a
+			// commitment transaction on its spend of the old funding, which carries the
+			// old funding's script as the monitors' test checks ask. Witnesses are not in
+			// a txid, and a monitor knows a funding transaction by its txid.
+			let mut splice_tx: Transaction = unsigned_splice_tx.borrow().clone().unwrap();
+			let old_funding = prev_funding.into_bitcoin_outpoint();
+			let spends = splice_tx.input.iter_mut().find(|i| i.previous_output == old_funding);
+			spends.unwrap().witness = commit_txn[closer].input[0].witness.clone();
+			assert_eq!(splice_tx.compute_txid(), funding_txid);
+			mine_transaction(provider, &splice_tx);
+			mine_transaction(wallet, &splice_tx);
+			// The side that closed claims on the new funding from now on, where the
+			// provider has what it added and the wallet has paid its share of the
+			// splice's mining fee: nothing else has left the wallet's balance. The side
+			// that aborted does not know the funding, and its monitor says what it said.
+			let on_old_funding = [provider_claimable, wallet_claimable];
+			let on_new_funding =
+				[provider_claimable + provider_added, wallet_claimable - wallet_fee];
+			assert_eq!(on_old_funding, [59_056, 40_000]);
+			assert_eq!(on_new_funding, [109_058, 39_848]);
+			assert_eq!(blip36_claimable_sats(closed), on_new_funding[closer]);
+			assert_eq!(blip36_claimable_sats(aborted), on_old_funding[1 - closer]);
+			// With that block, the monitor of the side that closed asks for the fee of
+			// its commitment transaction on the new funding to be bumped: that
+			// transaction spends the new funding, and pays the provider 109,058 sats and
+			// the wallet 39,848. The monitor of the side that aborted asks for nothing
+			// new. (Before either, a monitor that heard of the block first asked again
+			// for the bump of its commitment transaction on the old funding.)
+			let spent_by = |bumped: &[Transaction]| {
+				bumped.iter().map(|tx| tx.input[0].previous_output.txid).collect::<Vec<_>>()
+			};
+			let repeated = if block_first { vec![prev_funding_txid] } else { vec![] };
+			let pays_on_new_funding = |commitment_tx: &Transaction| {
+				assert_eq!(commitment_tx.input.len(), 1);
+				assert_eq!(commitment_tx.input[0].previous_output.txid, funding_txid);
+				let new_funding =
+					&splice_tx.output[commitment_tx.input[0].previous_output.vout as usize];
+				assert_eq!(new_funding.value.to_sat(), 100_000 + provider_added - wallet_fee);
+				let mut pays = commitment_tx
+					.output
+					.iter()
+					.map(|output| output.value.to_sat())
+					.filter(|sats| *sats != 330)
+					.collect::<Vec<_>>();
+				pays.sort();
+				assert_eq!(pays, vec![39_848, 109_058]);
+			};
+			let bumped = blip36_monitor_asks_for_a_bump(closed, &channel_id);
+			assert_eq!(spent_by(&bumped), [repeated.clone(), vec![funding_txid]].concat());
+			pays_on_new_funding(bumped.last().unwrap());
+			let bumped = blip36_monitor_asks_for_a_bump(aborted, &channel_id);
+			assert_eq!(spent_by(&bumped), repeated);
+			// With `ANTI_REORG_DELAY` confirmations, the monitor of the side that closed
+			// is on the new funding for good, and asks for that bump once more. Nothing
+			// was broadcast, and the provider's coin, which is in the transaction that
+			// confirmed, was never reported as free.
+			connect_blocks(provider, ANTI_REORG_DELAY - 1);
+			connect_blocks(wallet, ANTI_REORG_DELAY - 1);
+			let bumped = blip36_monitor_asks_for_a_bump(closed, &channel_id);
+			assert_eq!(spent_by(&bumped), vec![funding_txid]);
+			pays_on_new_funding(&bumped[0]);
+			assert_eq!(blip36_monitor_asks_for_a_bump(aborted, &channel_id), vec![]);
+			assert_eq!(blip36_claimable_sats(closed), on_new_funding[closer]);
+			assert_eq!(blip36_claimable_sats(aborted), on_old_funding[1 - closer]);
+			for node in [provider, wallet] {
+				assert_eq!(node.tx_broadcaster.txn_broadcast(), vec![]);
+			}
+			// The monitor of the side that closed no longer watches the old funding. A
+			// chain filter cannot be told to stop, and the check the test nodes make
+			// when they are dropped compares what the filter was told with what the
+			// monitor would tell it now, so the test's filter is told here.
+			closed.chain_source.remove_watched_by_txid(prev_funding_txid);
+			return;
+		}
+
+		// The commitment transaction that confirms, the wallet's if it was broadcast and
+		// else that of the side that closed first, pays each side what it could have
+		// claimed on chain before the purchase and nothing else but anchors: the wallet
+		// its balance, if it has one, and the provider, which opened the channel, its
+		// balance less the commitment's fee and anchors. The purchase moved nothing.
+		let holder = if wallet_msat == 0 { 1 } else { closer };
+		let confirmed = &commit_txn[holder];
+		let mut pays = confirmed
+			.output
+			.iter()
+			.map(|output| output.value.to_sat())
+			.filter(|sats| *sats != 330)
+			.collect::<Vec<_>>();
+		pays.sort();
+		let mut expected = vec![provider_claimable];
+		if wallet_msat != 0 {
+			expected.insert(0, wallet_claimable);
+		}
+		assert_eq!(pays, expected);
 		mine_transaction(provider, confirmed);
 		mine_transaction(wallet, confirmed);
 		assert_eq!(blip36_claimable_sats(provider), provider_claimable);
 		assert_eq!(blip36_claimable_sats(wallet), wallet_claimable);
-		for node in [provider, wallet] {
-			assert!(node.node.get_and_clear_pending_events().is_empty());
-			check_added_monitors(node, 0);
+		// Nothing new is reported or broadcast at that block. (A monitor that heard of
+		// the block first repeated itself before: it asked again for the bump of its
+		// commitment transaction, or, for a wallet with no balance, broadcast it again.)
+		for (idx, node) in [provider, wallet].into_iter().enumerate() {
+			let own = commit_txn[idx].compute_txid();
+			let broadcast_it = idx == 1 && wallet_msat == 0;
+			let bumped = blip36_monitor_asks_for_a_bump(node, &channel_id);
+			let bumped = bumped.iter().map(|tx| tx.compute_txid()).collect::<Vec<_>>();
+			assert_eq!(bumped, if block_first && !broadcast_it { vec![own] } else { vec![] });
+			let again = node.tx_broadcaster.txn_broadcast();
+			let again = again.iter().map(|tx| tx.compute_txid()).collect::<Vec<_>>();
+			assert_eq!(again, if block_first && broadcast_it { vec![own] } else { vec![] });
 		}
+
+		// The close matures. What a side's monitor reports for it, it reports once: its
+		// output of the commitment transaction as spendable, if it has one, and, for a
+		// provider that closed with the new funding in its monitor, `DiscardFunding` for
+		// its coin and its change: the coin was withheld at the close, and is free now
+		// that the old funding is spent for good by a transaction that is not the
+		// splice. A provider that aborted was told so at its abort, and is not told
+		// again. The wallet added no coin, and is told nothing of the kind.
+		let (coins, change) = provider_contribution.clone().into_contributed_inputs_and_outputs();
+		assert_eq!(coins, vec![provider_coins[0].utxo.outpoint]);
+		assert_eq!(change.len(), 1);
+		let reports_once = |idx: usize| {
+			let discarded = if idx == 0 && case == AtBuyer {
+				vec![(coins.clone(), change.clone())]
+			} else {
+				vec![]
+			};
+			let spendable = if idx == 0 || wallet_msat != 0 { 1 } else { 0 };
+			(discarded, spendable)
+		};
+		// With `ANTI_REORG_DELAY` confirmations, the side whose commitment transaction
+		// it is not has its report.
+		connect_blocks(provider, ANTI_REORG_DELAY - 1);
+		connect_blocks(wallet, ANTI_REORG_DELAY - 1);
+		for (idx, node) in [provider, wallet].into_iter().enumerate() {
+			let expected = if idx == holder { (vec![], 0) } else { reports_once(idx) };
+			assert_eq!(blip36_monitor_reports_at_close(node, &channel_id), expected, "{idx}");
+		}
+		// The side whose commitment transaction it is waits for the delay on its own
+		// output, `BREAKDOWN_TIMEOUT` here: it has nothing one block before the
+		// transaction has that many confirmations, and its report with that block. So a
+		// provider whose own commitment transaction confirms waits that long for its
+		// coin.
+		connect_blocks(provider, BREAKDOWN_TIMEOUT as u32 - ANTI_REORG_DELAY - 1);
+		connect_blocks(wallet, BREAKDOWN_TIMEOUT as u32 - ANTI_REORG_DELAY - 1);
+		for node in [provider, wallet] {
+			assert_eq!(blip36_monitor_reports_at_close(node, &channel_id), (vec![], 0));
+		}
+		connect_blocks(provider, 1);
+		connect_blocks(wallet, 1);
+		for (idx, node) in [provider, wallet].into_iter().enumerate() {
+			let expected = if idx == holder { reports_once(idx) } else { (vec![], 0) };
+			assert_eq!(blip36_monitor_reports_at_close(node, &channel_id), expected, "{idx}");
+		}
+		// Nothing more is reported or broadcast, and nothing is left to claim.
+		connect_blocks(provider, 1);
+		connect_blocks(wallet, 1);
+		for node in [provider, wallet] {
+			assert_eq!(blip36_monitor_reports_at_close(node, &channel_id), (vec![], 0));
+			assert_eq!(node.tx_broadcaster.txn_broadcast(), vec![]);
+			assert_eq!(blip36_claimable_sats(node), 0);
+		}
+		// The monitor of the side that closed no longer watches the new funding. A chain
+		// filter cannot be told to stop, and the check the test nodes make when they are
+		// dropped compares what the filter was told with what the monitor would tell it
+		// now, so the test's filter is told here.
+		closed.chain_source.remove_watched_by_txid(funding_txid);
 		return;
 	}
 
