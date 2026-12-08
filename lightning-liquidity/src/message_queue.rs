@@ -10,6 +10,7 @@
 //! Holds types and traits used to implement message queues for [`LSPSMessage`]s.
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::lsps0::ser::LSPSMessage;
@@ -24,17 +25,35 @@ use bitcoin::secp256k1::PublicKey;
 /// [`LiquidityManager`]: crate::LiquidityManager
 pub struct MessageQueue {
 	queue: Mutex<VecDeque<(PublicKey, LSPSMessage)>>,
+	// The payloads of a vendor extension's messages, sent as they are.
+	raw_queue: Mutex<VecDeque<(PublicKey, String)>>,
 	pending_msgs_notifier: Arc<Notifier>,
 }
 
 impl MessageQueue {
 	pub(crate) fn new(pending_msgs_notifier: Arc<Notifier>) -> Self {
 		let queue = Mutex::new(VecDeque::new());
-		Self { queue, pending_msgs_notifier }
+		let raw_queue = Mutex::new(VecDeque::new());
+		Self { queue, raw_queue, pending_msgs_notifier }
 	}
 
 	pub(crate) fn get_and_clear_pending_msgs(&self) -> Vec<(PublicKey, LSPSMessage)> {
 		self.queue.lock().unwrap().drain(..).collect()
+	}
+
+	pub(crate) fn get_and_clear_pending_raw_msgs(&self) -> Vec<(PublicKey, String)> {
+		self.raw_queue.lock().unwrap().drain(..).collect()
+	}
+
+	/// Drops the serialized payloads still queued for `counterparty_node_id`.
+	pub(crate) fn remove_raw_msgs_for(&self, counterparty_node_id: &PublicKey) {
+		self.raw_queue.lock().unwrap().retain(|(to, _)| to != counterparty_node_id);
+	}
+
+	/// Queues an already serialized payload and wakes the background processor.
+	pub(crate) fn enqueue_raw(&self, counterparty_node_id: &PublicKey, payload: String) {
+		self.raw_queue.lock().unwrap().push_back((*counterparty_node_id, payload));
+		self.pending_msgs_notifier.notify();
 	}
 
 	pub(crate) fn notifier(&self) -> MessageQueueNotifierGuard<'_> {
