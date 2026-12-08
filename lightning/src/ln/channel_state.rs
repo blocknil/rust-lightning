@@ -518,6 +518,21 @@ pub struct ChannelDetails {
 	///
 	/// `None` for objects serialized before this field was added.
 	pub pending_splice_signing: Option<SpliceSigning>,
+	/// Blocknil patch (LDK API, bLIP-36 stage G3): each side's balance as a splice of the
+	/// channel's current funding would count it, or `None` if it can't be computed (or for an
+	/// object serialized before this field was added). Read-only: nothing in LDK acts on it.
+	///
+	/// bLIP-36 has a buyer of liquidity pay from its channel balance, and its seller require
+	/// that, when the buyer "has enough channel balance" to pay the fee (lines 183 and 219),
+	/// and doesn't say how that balance is counted. This is the balance LDK holds each side's
+	/// reserve against when it checks a splice, so a buyer reading its own side and a seller
+	/// reading the buyer's (the counterparty's) side reach the same answer as LDK, and as each
+	/// other. See [`SpliceBalanceFloor`].
+	///
+	/// [`Self::next_splice_out_maximum_sat`] does not serve for this: it is our side only, and
+	/// it takes off the reserve of a channel made smaller by a splice-out, where a purchase of
+	/// funds makes the channel larger.
+	pub splice_balance_floor: Option<SpliceBalanceFloor>,
 }
 
 impl ChannelDetails {
@@ -645,6 +660,7 @@ impl ChannelDetails {
 			pending_splice_signing: channel
 				.as_funded()
 				.and_then(|chan| chan.pending_splice_signing()),
+			splice_balance_floor: channel.as_funded().and_then(|chan| chan.splice_balance_floor()),
 		}
 	}
 }
@@ -689,6 +705,9 @@ impl_writeable_tlv_based!(ChannelDetails, {
 	(49, current_dust_exposure_msat, option),
 	(51, splice_details, option),
 	(53, pending_splice_signing, option),
+	// Blocknil patch (LDK API): 53 is taken by a field of stage F's, and 55 was written by an
+	// earlier build of it with another type, so neither is reused.
+	(57, splice_balance_floor, option),
 	(_unused, user_channel_id, (static_value,
 		_user_channel_id_low.unwrap_or(0) as u128 | ((_user_channel_id_high.unwrap_or(0) as u128) << 64)
 	)),
@@ -815,6 +834,35 @@ impl_writeable_tlv_based!(SpliceSigning, {
 	(1, we_signed, required),
 	(3, they_signed, required),
 	(5, sold, option),
+});
+
+/// Blocknil patch (LDK API, bLIP-36 stage G3): each side's balance as a splice of the channel's
+/// current funding would count it, as reported in [`ChannelDetails::splice_balance_floor`].
+///
+/// For each side: the lower of its balances on the two commitment transactions (ours and our
+/// counterparty's), after the HTLCs pending in either direction, and, for the side that funded
+/// the channel, after the anchors and the fee of a commitment transaction with one more HTLC.
+/// A whole number of satoshis, given in millisatoshis.
+///
+/// A splice is refused unless each side that contributes to it is left with at least its
+/// reserve after the splice: this balance plus that side's contribution. So a buyer of
+/// liquidity can pay a fee from its balance, as bLIP-36's `from_channel_balance_for_future_htlc`
+/// asks, when this balance covers its share of the on-chain fee, the liquidity fee and its
+/// reserve after the splice ([`crate::ln::liquidity_ads::can_buy`]).
+///
+/// It is read outside quiescence, so an HTLC added before a splice starts can change it; the
+/// check LDK makes when the splice starts is the authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpliceBalanceFloor {
+	/// Our balance, in millisatoshis.
+	pub holder_msat: u64,
+	/// Our counterparty's balance, in millisatoshis.
+	pub counterparty_msat: u64,
+}
+
+impl_writeable_tlv_based!(SpliceBalanceFloor, {
+	(1, holder_msat, required),
+	(3, counterparty_msat, required),
 });
 
 /// A single splice or RBF round on a channel, as reported in [`SpliceDetails::candidates`].
@@ -1024,7 +1072,7 @@ mod tests {
 
 	use super::{
 		ChannelCounterparty, ChannelDetails, ChannelShutdownState, ConfirmedSpliceCandidate,
-		SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails,
+		SpliceBalanceFloor, SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails,
 	};
 
 	#[test]
@@ -1119,6 +1167,10 @@ mod tests {
 			// No round is being signed in this arrangement. The field's round trip is checked
 			// on the details of a channel that is signing a splice, in the splicing tests.
 			pending_splice_signing: None,
+			splice_balance_floor: Some(SpliceBalanceFloor {
+				holder_msat: 21_000,
+				counterparty_msat: 3_000,
+			}),
 		};
 		let mut buffer = Vec::new();
 		channel_details.write(&mut buffer).unwrap();
