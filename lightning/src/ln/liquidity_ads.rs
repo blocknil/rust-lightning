@@ -477,7 +477,8 @@ impl Readable for WillFund {
 }
 
 /// The fee a buyer pays for funds bought at a [`FundingRate`], in sats. Only [`fees`] builds
-/// one, so both parts are always within its bounds.
+/// one, and a stored purchase record reads one back only if its parts' sum, in msat, fits an
+/// `i64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fees {
 	mining_sat: u64,
@@ -497,7 +498,8 @@ impl Fees {
 
 	/// The whole fee.
 	pub fn total_sat(&self) -> u64 {
-		// `fees` bounds each part well below u64::MAX / 2, and nothing else builds a `Fees`.
+		// `fees` bounds each part well below u64::MAX / 2, and a record read back is refused
+		// unless the sum of its stored parts fits (`LiquidityPurchase::from_stored`).
 		self.mining_sat + self.service_sat
 	}
 }
@@ -593,9 +595,33 @@ impl LiquidityPurchase {
 			seller_contribution_sats,
 			false,
 		)?;
-		let fits = fees.total_sat().checked_mul(1000).is_some_and(|msat| msat <= i64::MAX as u64);
-		if !fits {
+		if !Self::fee_fits(&fees) {
 			return Err(());
+		}
+		Ok(Self { is_buyer, request, seller_contribution_sats, funding_feerate_per_kw, fees })
+	}
+
+	/// Whether the fee's two parts add up without overflow and the total in msat fits an `i64`,
+	/// so that [`Fees::total_sat`] and [`Self::fee_shift_msat`] can't overflow.
+	fn fee_fits(fees: &Fees) -> bool {
+		fees.mining_sat
+			.checked_add(fees.service_sat)
+			.and_then(|sat| sat.checked_mul(1000))
+			.is_some_and(|msat| msat <= i64::MAX as u64)
+	}
+
+	/// Blocknil patch (bLIP-36 G2): the record as it was stored, with the fee stored in it, which
+	/// is the fee both sides agreed when the round was and which their commitments carry. The
+	/// fee is not computed again: if a later release changed what [`fees`] or [`Self::new`]
+	/// give, recomputing would put this node's balances at odds with its peer's and its own
+	/// signed commitments. It is refused only if the stored fee would overflow the arithmetic
+	/// done on it ([`Self::fee_fits`]).
+	fn from_stored(
+		is_buyer: bool, request: RequestFunds, seller_contribution_sats: u64,
+		funding_feerate_per_kw: u32, fees: Fees,
+	) -> Result<Self, DecodeError> {
+		if !Self::fee_fits(&fees) {
+			return Err(DecodeError::InvalidValue);
 		}
 		Ok(Self { is_buyer, request, seller_contribution_sats, funding_feerate_per_kw, fees })
 	}
@@ -639,7 +665,7 @@ impl LiquidityPurchase {
 		match self.request.payment_details {
 			PaymentDetails::FromChannelBalance
 			| PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => {
-				// Fits: checked in `new`.
+				// Fits: checked in `new` and in `from_stored`.
 				let fee_msat = (self.fees.total_sat() * 1000) as i64;
 				if self.is_buyer {
 					-fee_msat
@@ -669,11 +695,13 @@ impl Writeable for LiquidityPurchase {
 	}
 }
 
-/// Blocknil patch (bLIP-36 G2): read back through [`LiquidityPurchase::new`], so that a record
-/// read is one `new` accepts, and refused if the fee written is not the one `new` computes from
-/// the fields written. The two can differ only if what was written was damaged, or if `fees`
-/// changed, which its frozen formula forbids (`fees_fixed_table`); in either case the record
-/// can't be trusted, and a channel that holds it is not read.
+/// Blocknil patch (bLIP-36 G2): read back with the fee that was written, through
+/// [`LiquidityPurchase::from_stored`], and refused only if that fee would overflow. Refusing a
+/// record whose fee is not the one [`LiquidityPurchase::new`] computes today would refuse the
+/// whole channel manager, so the node would not start, for a change in a later release that
+/// the record itself doesn't depend on (Esra, 2026-12-08: "Keep the stored fee"). The stored
+/// fee and the recomputed one are equal while `fees` keeps its frozen formula
+/// (`fees_fixed_table`); debug builds assert it.
 impl Readable for LiquidityPurchase {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		_init_and_read_len_prefixed_tlv_fields!(r, {
@@ -684,18 +712,26 @@ impl Readable for LiquidityPurchase {
 			(8, mining_sat, required),
 			(10, service_sat, required),
 		});
-		let purchase = Self::new(
+		let written =
+			Fees { mining_sat: mining_sat.0.unwrap(), service_sat: service_sat.0.unwrap() };
+		let purchase = Self::from_stored(
 			is_buyer.0.unwrap(),
 			request.0.unwrap(),
 			seller_contribution_sats.0.unwrap(),
 			funding_feerate_per_kw.0.unwrap(),
-		)
-		.map_err(|()| DecodeError::InvalidValue)?;
-		let written =
-			Fees { mining_sat: mining_sat.0.unwrap(), service_sat: service_sat.0.unwrap() };
-		if purchase.fees != written {
-			return Err(DecodeError::InvalidValue);
-		}
+			written,
+		)?;
+		debug_assert_eq!(
+			fees(
+				&purchase.request.funding_rate,
+				purchase.funding_feerate_per_kw,
+				purchase.request.requested_sats,
+				purchase.seller_contribution_sats,
+				false,
+			),
+			Ok(written),
+			"a stored liquidity fee is not the one `fees` computes from its record",
+		);
 		Ok(purchase)
 	}
 }
@@ -1466,10 +1502,10 @@ mod tests {
 	}
 
 	#[test]
-	fn liquidity_purchase_round_trips_and_refuses_a_fee_not_its_own() {
+	fn liquidity_purchase_round_trips_and_refuses_a_fee_that_overflows() {
 		// G2: a record is written with its fee and read back equal, for both sides and every
-		// payment type. A record whose written fee is not the one its fields give, or whose
-		// fields `new` refuses, is not read.
+		// payment type. A record whose written fee would overflow is not read; one whose fee
+		// is not the one its fields give is kept (`liquidity_purchase_keeps_the_stored_fee`).
 		let types = [
 			PaymentDetails::FromChannelBalance,
 			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: hashes() },
@@ -1501,11 +1537,74 @@ mod tests {
 			bytes
 		};
 		assert_eq!(write(169, 500, 200_000), purchase.encode());
-		for bytes in [write(169, 501, 200_000), write(170, 500, 200_000)] {
+		// A fee that would overflow `total_sat` or `fee_shift_msat` is refused on read.
+		for (mining_sat, service_sat) in [(u64::MAX, 1), (i64::MAX as u64 / 1000 + 1, 0)] {
+			let bytes = write(mining_sat, service_sat, 200_000);
 			assert_eq!(read_fails::<LiquidityPurchase>(&bytes), DecodeError::InvalidValue);
 		}
-		let too_much = write(169, 500, MAX_MONEY_SAT + 1);
-		assert_eq!(read_fails::<LiquidityPurchase>(&too_much), DecodeError::InvalidValue);
+	}
+
+	#[test]
+	fn liquidity_purchase_keeps_the_stored_fee() {
+		// G2 follow-up (Esra, 2026-12-08: "Keep the stored fee"): a record is rebuilt with the
+		// fee it was stored with, not the fee computed again, so a later change to `fees` or
+		// to the bounds of `new` can't refuse a stored channel or move its balances. Only a fee
+		// whose arithmetic would overflow is refused. `Readable` adds a debug assertion that
+		// the two agree (`liquidity_purchase_read_asserts_the_recomputed_fee_in_debug`).
+		let request = purchase_request(PaymentDetails::FromChannelBalance);
+		let other = Fees { mining_sat: 170, service_sat: 501 };
+		for is_buyer in [true, false] {
+			let kept =
+				LiquidityPurchase::from_stored(is_buyer, request.clone(), 200_000, 253, other)
+					.unwrap();
+			assert_eq!(kept.fees(), other);
+			assert_eq!(kept.fee_shift_msat(), if is_buyer { -671_000 } else { 671_000 });
+		}
+		// Fields `new` refuses today are kept too: the record is what was agreed.
+		let too_much = LiquidityPurchase::from_stored(
+			false,
+			request.clone(),
+			MAX_MONEY_SAT + 1,
+			253,
+			Fees { mining_sat: 169, service_sat: 500 },
+		);
+		assert!(too_much.is_ok());
+		assert!(LiquidityPurchase::new(false, request.clone(), MAX_MONEY_SAT + 1, 253).is_err());
+		// The largest fee whose msat total fits an `i64` is kept; one sat more is refused, as is
+		// a sum that overflows a `u64`.
+		let max_sat = i64::MAX as u64 / 1000;
+		for (fees, kept) in [
+			(Fees { mining_sat: max_sat - 1, service_sat: 1 }, true),
+			(Fees { mining_sat: max_sat, service_sat: 1 }, false),
+			(Fees { mining_sat: u64::MAX, service_sat: 1 }, false),
+		] {
+			let read = LiquidityPurchase::from_stored(true, request.clone(), 200_000, 253, fees);
+			assert_eq!(read.is_ok(), kept, "{:?}", fees);
+			if let Ok(read) = read {
+				assert_eq!(read.fee_shift_msat(), -((max_sat * 1000) as i64));
+			}
+		}
+	}
+
+	#[test]
+	#[cfg(debug_assertions)]
+	#[should_panic(expected = "a stored liquidity fee is not the one `fees` computes")]
+	fn liquidity_purchase_read_asserts_the_recomputed_fee_in_debug() {
+		let request = purchase_request(PaymentDetails::FromChannelBalance);
+		let mut bytes = Vec::new();
+		let write_fields = |w: &mut Vec<u8>| -> Result<(), io::Error> {
+			write_tlv_fields!(w, {
+				(0, false, required),
+				(2, request, required),
+				(4, 200_000u64, required),
+				(6, 253u32, required),
+				(8, 169u64, required),
+				(10, 501u64, required),
+			});
+			Ok(())
+		};
+		write_fields(&mut bytes).unwrap();
+		let _ = LiquidityPurchase::read(&mut &bytes[..]);
 	}
 
 	#[test]
