@@ -238,11 +238,14 @@ fn deliver<'a, 'b, 'c>(
 		observe_purchase(nodes, h);
 		match msg_event {
 			MessageSendEvent::UpdateHTLCs { updates, .. } => {
+				// Only a payment claimed during the round adds HTLC updates here.
 				assert!(updates.update_add_htlcs.is_empty(), "{updates:?}");
-				assert!(updates.update_fulfill_htlcs.is_empty(), "{updates:?}");
 				assert!(updates.update_fail_htlcs.is_empty(), "{updates:?}");
 				assert!(updates.update_fail_malformed_htlcs.is_empty(), "{updates:?}");
 				assert!(updates.update_fee.is_none(), "{updates:?}");
+				for fulfill in updates.update_fulfill_htlcs {
+					nodes[to].node.handle_update_fulfill_htlc(from_id, fulfill);
+				}
 				for commitment_signed in updates.commitment_signed.iter() {
 					if commitment_signed.funding_txid.is_some()
 						&& commitment_signed.funding_txid == h.round_txid.get()
@@ -261,6 +264,9 @@ fn deliver<'a, 'b, 'c>(
 				nodes[to]
 					.node
 					.handle_commitment_signed_batch_test(from_id, &updates.commitment_signed);
+			},
+			MessageSendEvent::SendRevokeAndACK { msg, .. } => {
+				nodes[to].node.handle_revoke_and_ack(from_id, &msg);
 			},
 			MessageSendEvent::SendTxSignatures { msg, .. } => {
 				nodes[to].node.handle_tx_signatures(from_id, &msg);
@@ -476,6 +482,8 @@ enum Restart {
 	Peer,
 	/// Both.
 	Both,
+	/// No one: the connection is lost and comes back, both nodes running.
+	NoOne,
 }
 
 /// One cell of the matrix.
@@ -493,6 +501,9 @@ struct KillCell {
 	/// X does not write from when it signs to when it dies (finding 5: a background processor
 	/// may skip writes across several steps).
 	x_skips_writes: bool,
+	/// At the kill point the connection is lost and comes back first, X writing nothing (finding
+	/// 4: a reconnection while X's update is in flight); then `restart` applies.
+	reconnect_before_kill: bool,
 }
 
 impl KillCell {
@@ -505,7 +516,12 @@ impl KillCell {
 			resign_after_reestablish: false,
 			restart: Restart::Killed,
 			x_skips_writes: false,
+			reconnect_before_kill: false,
 		}
+	}
+
+	fn plain(killed: usize, kill: Kill) -> Self {
+		KillCell { round: Round::PlainSplice, ..KillCell::purchase(128, false, killed, kill) }
 	}
 }
 
@@ -751,33 +767,62 @@ fn run_kill_cell(cell: KillCell) -> (Outcome, bool) {
 	h.round_txid.set(Some(round_txid));
 
 	drive_to_kill(&nodes, &h, &cell);
+
+	if cell.reconnect_before_kill {
+		// The connection drops and comes back while X's update is in flight: X must not resend
+		// its `commitment_signed` before the update completes.
+		let sent_before = h.commitment_signed_delivered.get()[x];
+		disconnect(&nodes, &h);
+		reconnect(&nodes, &h);
+		for _ in 0..3 {
+			for node in [x, y] {
+				handle_events(&nodes, &h, node);
+				deliver(&nodes, &h, node, false);
+				if node == y {
+					persist(&nodes, &h, y);
+				}
+			}
+		}
+		assert_eq!(h.commitment_signed_delivered.get()[x], sent_before, "{cell:?}");
+	}
+
+	// Who dies, and whether its disk held its signatures for the round.
+	let dead: Vec<usize> = match cell.restart {
+		Restart::Killed => vec![x],
+		Restart::Peer => vec![y],
+		Restart::Both => vec![x, y],
+		Restart::NoOne => vec![],
+	};
+	let signed_on_disk: Vec<bool> =
+		dead.iter().map(|&node| h.disk_holds_round_signed(node)).collect();
 	let x_signed_on_disk = h.disk_holds_round_signed(x);
-	if cell.restart != Restart::Peer {
-		peer_goes_on(&nodes, &h, y);
+	if !dead.is_empty() {
+		// The one left alive goes on alone; what it sends is lost.
+		if dead.len() == 1 {
+			peer_goes_on(&nodes, &h, peer(dead[0]));
+		}
+		disconnect(&nodes, &h);
+		if dead.contains(&x) {
+			restart_node!(nodes, h, x, rates.clone(), persister_x, chain_monitor_x, manager_x);
+		}
+		if dead.contains(&y) {
+			restart_node!(nodes, h, y, rates.clone(), persister_y, chain_monitor_y, manager_y);
+		}
+		// A restarted node replays at startup the updates its `ChannelManager` had in flight,
+		// and writes, before it reconnects.
+		for node in [PROVIDER, WALLET] {
+			handle_events(&nodes, &h, node);
+			persist(&nodes, &h, node);
+			handle_events(&nodes, &h, node);
+		}
+		if cell.resign_after_reestablish {
+			h.set_may_sign(x, false);
+		} else {
+			sign_if_asked(&nodes, &h, x);
+			persist(&nodes, &h, x);
+		}
+		reconnect(&nodes, &h);
 	}
-
-	disconnect(&nodes, &h);
-	if cell.restart != Restart::Peer {
-		restart_node!(nodes, h, x, rates.clone(), persister_x, chain_monitor_x, manager_x);
-	}
-	if cell.restart != Restart::Killed {
-		restart_node!(nodes, h, y, rates.clone(), persister_y, chain_monitor_y, manager_y);
-	}
-	// A restarted node replays at startup the updates its `ChannelManager` had in flight, and
-	// writes, before it reconnects.
-	for node in [PROVIDER, WALLET] {
-		handle_events(&nodes, &h, node);
-		persist(&nodes, &h, node);
-		handle_events(&nodes, &h, node);
-	}
-	if cell.resign_after_reestablish {
-		h.set_may_sign(x, false);
-	} else {
-		sign_if_asked(&nodes, &h, x);
-		persist(&nodes, &h, x);
-	}
-
-	reconnect(&nodes, &h);
 	pump(&nodes, &h);
 	assert!(h.to_sign.borrow().iter().all(|to_sign| to_sign.is_none()), "{cell:?}");
 
@@ -819,9 +864,14 @@ fn run_kill_cell(cell: KillCell) -> (Outcome, bool) {
 			// The `tx_abort` was sent and echoed.
 			let tx_aborts = h.tx_aborts_sent.get();
 			assert!(tx_aborts[0] > 0 && tx_aborts[1] > 0, "{cell:?}: {tx_aborts:?}");
-			// A node that kept the round reports it failed; a provider that added a coin gets it
-			// back.
-			assert!(failed(y) || cell.restart != Restart::Killed, "{cell:?}: {:?}", events[y]);
+			// A node that kept the round and added to it reports it failed (the wallet always
+			// adds; the provider only in a purchase); a provider that added a coin gets it back.
+			for node in [PROVIDER, WALLET] {
+				let contributed = node == WALLET || handshake.provider_contribution.is_some();
+				if contributed && !dead.contains(&node) {
+					assert!(failed(node), "{cell:?}: {:?}", events[node]);
+				}
+			}
 			if failed(PROVIDER) && handshake.provider_contribution.is_some() {
 				assert!(
 					events[PROVIDER]
@@ -833,8 +883,9 @@ fn run_kill_cell(cell: KillCell) -> (Outcome, bool) {
 			}
 		},
 	}
-	if x_signed_on_disk {
-		assert_eq!(outcome, Outcome::Completed, "{cell:?}");
+	// A node that died with its signatures for the round written completes it.
+	if signed_on_disk.contains(&true) {
+		assert_eq!(outcome, Outcome::Completed, "{cell:?}: {dead:?} {signed_on_disk:?}");
 	}
 
 	// Payments flow both ways.
@@ -1140,8 +1191,329 @@ fn f9_0_no_contribution_acceptor_killed_after_tx_complete_with_no_round_written(
 		resign_after_reestablish: false,
 		restart: Restart::Killed,
 		x_skips_writes: false,
+		reconnect_before_kill: false,
 	};
 	let (outcome, signed_on_disk) = run_kill_cell(cell);
 	assert!(!signed_on_disk);
 	assert_eq!(outcome, Outcome::Reset);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The kill matrix (design §5, amended by §8).
+// ---------------------------------------------------------------------------------------------
+
+const ALL_KILLS: [Kill; 6] = [Kill::K0a, Kill::K0b, Kill::K1, Kill::K2, Kill::K3, Kill::K4];
+
+/// Runs the cells, printing how each ended, and returns their outcomes.
+fn run_kill_cells(cells: Vec<KillCell>) -> Vec<(KillCell, Outcome)> {
+	cells
+		.into_iter()
+		.map(|cell| {
+			let (outcome, signed_on_disk) = run_kill_cell(cell);
+			println!(
+				"kill cell outcome: {outcome:?} (X signed on disk: {signed_on_disk}): {cell:?}"
+			);
+			(cell, outcome)
+		})
+		.collect()
+}
+
+/// Every purchase cell where `killed` is X: both orders of `tx_signatures`, both payment types,
+/// each kill point, the peer's `commitment_signed` stashed or arriving after (where X has not
+/// signed at the kill it makes no difference before K0b), and X signing again before or after
+/// the reestablish where it may come back unsigned (K0a to K2).
+fn do_kill_matrix_purchase(killed: usize) {
+	let mut cells = Vec::new();
+	for buyer_first in [true, false] {
+		for payment_type in [128, 130] {
+			for kill in ALL_KILLS {
+				let peer_cs_values: &[PeerCs] = match kill {
+					Kill::K0a => &[PeerCs::After],
+					_ => &[PeerCs::After, PeerCs::Stashed],
+				};
+				let resign_values: &[bool] = match kill {
+					Kill::K0a | Kill::K0b | Kill::K1 | Kill::K2 => &[false, true],
+					Kill::K3 | Kill::K4 => &[false],
+				};
+				for &peer_cs in peer_cs_values {
+					for &resign_after_reestablish in resign_values {
+						let mut cell = KillCell::purchase(payment_type, buyer_first, killed, kill);
+						cell.peer_cs = peer_cs;
+						cell.resign_after_reestablish = resign_after_reestablish;
+						cells.push(cell);
+					}
+				}
+			}
+		}
+	}
+	let outcomes = run_kill_cells(cells);
+	for (cell, outcome) in outcomes {
+		// From K2 on X's disk holds its signatures (checked in `run_kill_cell`), so the round
+		// completes; before, it may be reset or completed, by when X signs again.
+		if matches!(cell.kill, Kill::K2 | Kill::K3 | Kill::K4) {
+			assert_eq!(outcome, Outcome::Completed, "{cell:?}");
+		}
+	}
+}
+
+#[test]
+fn f9_0_kill_matrix_buyer_killed() {
+	do_kill_matrix_purchase(WALLET);
+}
+
+#[test]
+fn f9_0_kill_matrix_seller_killed() {
+	do_kill_matrix_purchase(PROVIDER);
+}
+
+#[test]
+fn f9_0_kill_matrix_plain_splice() {
+	// Finding 2: the provider adds nothing to the wallet's splice and signs at `tx_complete`,
+	// with nothing to wait for but its own write. For it there is no unsigned round: K0a is its
+	// update in flight with nothing written, K0b and K1 are the round written with its
+	// `commitment_signed` not yet out. The wallet, which signs alone, is killed too.
+	let mut cells = Vec::new();
+	for kill in ALL_KILLS {
+		cells.push(KillCell::plain(PROVIDER, kill));
+		for peer_cs in [PeerCs::After, PeerCs::Stashed] {
+			for resign_after_reestablish in [false, true] {
+				let mut cell = KillCell::plain(WALLET, kill);
+				cell.peer_cs = peer_cs;
+				cell.resign_after_reestablish = resign_after_reestablish;
+				cells.push(cell);
+			}
+		}
+	}
+	run_kill_cells(cells);
+}
+
+#[test]
+fn f9_0_kill_matrix_peer_and_both_restart() {
+	// Finding 6d: at K1 (X's update in flight) and K3 (X's `commitment_signed` out), the peer
+	// restarts instead, or both do.
+	let mut cells = Vec::new();
+	for restart in [Restart::Peer, Restart::Both] {
+		for kill in [Kill::K1, Kill::K3] {
+			for killed in [PROVIDER, WALLET] {
+				for buyer_first in [true, false] {
+					for peer_cs in [PeerCs::After, PeerCs::Stashed] {
+						let mut cell = KillCell::purchase(128, buyer_first, killed, kill);
+						cell.peer_cs = peer_cs;
+						cell.restart = restart;
+						cells.push(cell);
+					}
+				}
+				let mut cell = KillCell::plain(killed, kill);
+				cell.restart = restart;
+				cells.push(cell);
+			}
+		}
+	}
+	run_kill_cells(cells);
+}
+
+#[test]
+fn f9_0_kill_matrix_reconnect_while_update_in_flight() {
+	// Finding 4: X has signed and its update is in flight, unwritten, when the connection drops
+	// and comes back. The reestablish must not send X's `commitment_signed`; then either X
+	// writes and the round completes, or X dies before it writes.
+	let mut cells = Vec::new();
+	for restart in [Restart::NoOne, Restart::Killed] {
+		for killed in [PROVIDER, WALLET] {
+			for buyer_first in [true, false] {
+				for peer_cs in [PeerCs::After, PeerCs::Stashed] {
+					let mut cell = KillCell::purchase(128, buyer_first, killed, Kill::K1);
+					cell.peer_cs = peer_cs;
+					cell.restart = restart;
+					cell.reconnect_before_kill = true;
+					cells.push(cell);
+				}
+			}
+		}
+		// The provider adding nothing has its update in flight from `tx_complete`.
+		let mut cell = KillCell::plain(PROVIDER, Kill::K0a);
+		cell.restart = restart;
+		cell.reconnect_before_kill = true;
+		cells.push(cell);
+	}
+	for (cell, outcome) in run_kill_cells(cells) {
+		if cell.restart == Restart::NoOne {
+			assert_eq!(outcome, Outcome::Completed, "{cell:?}");
+		}
+	}
+}
+
+#[test]
+fn f9_0_kill_matrix_skipped_writes() {
+	// Finding 5: a background processor may not write between steps. X signs and then writes
+	// nothing while three rounds of the peer's messages are handled; its `commitment_signed`
+	// waits all that time, and X dies.
+	let mut cells = Vec::new();
+	for killed in [PROVIDER, WALLET] {
+		for buyer_first in [true, false] {
+			for peer_cs in [PeerCs::After, PeerCs::Stashed] {
+				let mut cell = KillCell::purchase(128, buyer_first, killed, Kill::K3);
+				cell.peer_cs = peer_cs;
+				cell.x_skips_writes = true;
+				cells.push(cell);
+			}
+		}
+	}
+	let mut cell = KillCell::plain(WALLET, Kill::K3);
+	cell.x_skips_writes = true;
+	cells.push(cell);
+	run_kill_cells(cells);
+}
+
+#[test]
+fn f9_0_blocked_monitor_update_holds_quiescence() {
+	// Finding 7, first half: a monitor update blocked (here until a `PaymentSent` event is
+	// handled) keeps the channel's monitor update in progress, so the node does not answer
+	// `stfu` and no splice reaches its signing step behind it. The splice goes on once the event
+	// is handled. A splice's update can't itself be put behind a blocked one: updates are only
+	// blocked when a `revoke_and_ack` is handled, and none is while the channel is quiescent.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	// The acceptor, adding nothing, pays the initiator.
+	let (acceptor, initiator) = (&nodes[0], &nodes[1]);
+	let acceptor_id = acceptor.node.get_our_node_id();
+	let initiator_id = initiator.node.get_our_node_id();
+	let channel_id = create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0).2;
+
+	let (preimage, payment_hash, ..) = route_payment(acceptor, &[initiator], 1_000_000);
+	initiator.node.claim_funds(preimage);
+	check_added_monitors(initiator, 1);
+	expect_payment_claimed!(initiator, payment_hash, 1_000_000);
+	let mut fulfill = get_htlc_update_msgs(initiator, &acceptor_id);
+	acceptor.node.handle_update_fulfill_htlc(initiator_id, fulfill.update_fulfill_htlcs.remove(0));
+	do_commitment_signed_dance(acceptor, initiator, &fulfill.commitment_signed, false, false);
+	let blocked = || {
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let channel =
+			get_channel_ref!(acceptor, initiator, per_peer_lock, peer_state_lock, channel_id);
+		channel.as_funded().unwrap().blocked_monitor_updates_pending()
+	};
+	assert_eq!(blocked(), 1);
+
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(60_000));
+	let contribution =
+		initiate_splice_in(initiator, acceptor, channel_id, Amount::from_sat(20_000));
+	let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, acceptor_id);
+	acceptor.node.handle_stfu(initiator_id, &stfu);
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	// The event is handled: the blocked update is released, the acceptor answers `stfu`, and
+	// the splice goes on with no close.
+	// (`expect_payment_sent` checks the released update.)
+	expect_payment_sent(acceptor, preimage, None, true, true);
+	assert_eq!(blocked(), 0);
+	let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, initiator_id);
+	initiator.node.handle_stfu(acceptor_id, &stfu);
+	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, acceptor_id);
+	acceptor.node.handle_splice_init(initiator_id, &splice_init);
+	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, initiator_id);
+	initiator.node.handle_splice_ack(acceptor_id, &splice_ack);
+	let new_funding_script = chan_utils::make_funding_redeemscript(
+		&splice_init.funding_pubkey,
+		&splice_ack.funding_pubkey,
+	)
+	.to_p2wsh();
+	complete_interactive_funding_negotiation(
+		initiator,
+		acceptor,
+		channel_id,
+		contribution,
+		new_funding_script,
+	);
+	let (splice_tx, _) =
+		sign_interactive_funding_tx(SignInteractiveFundingTxArgs::new(initiator, acceptor));
+	assert!(splice_tx.input.len() > 1);
+	for node in [acceptor, initiator] {
+		assert_eq!(node.node.list_channels().len(), 1);
+	}
+	expect_splice_pending_event(initiator, &acceptor_id);
+	send_payment(acceptor, &[initiator], 1_000_000);
+	send_payment(initiator, &[acceptor], 1_000_000);
+}
+
+#[test]
+fn f9_0_commitment_signed_waits_behind_an_unrelated_update_in_flight() {
+	// Finding 7, second half: an update made after ours, here the preimage of a payment the
+	// provider claims while the round is being signed, is in flight when ours completes. The
+	// channel resumes only when every update has completed, so our `commitment_signed` waits for
+	// it too, then goes out, the round completes, and the payment is claimed.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs_deferred(2, &chanmon_cfgs);
+	let reserve = Blip36Reserve::OnePercent;
+	let config = blip36_config(reserve, 0, 0);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[PROVIDER].node.get_our_node_id();
+	let channel_id = blip36_open_channel_with_reserve(&nodes, reserve, 40_000_000);
+	let prev_funding_txid = blip36_funding_txid(&nodes[WALLET]);
+	let h = Harness::new(channel_id);
+	let (preimage, payment_hash, ..) =
+		route_payment(&nodes[WALLET], &[&nodes[PROVIDER]], 1_000_000);
+
+	let handshake = blip36_wallet_starts_splice(
+		&nodes[PROVIDER],
+		&nodes[WALLET],
+		channel_id,
+		Blip36WalletSplice::In,
+		None,
+	);
+	nodes[WALLET].node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	for node in [PROVIDER, WALLET] {
+		nodes[node].chain_monitor.pause_flush.store(true, Ordering::Release);
+		persist(&nodes, &h, node);
+	}
+	complete_interactive_funding_negotiation_for_both(
+		&nodes[WALLET],
+		&nodes[PROVIDER],
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		None,
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	h.round_txid.set(Some(blip36_being_signed_txid(&nodes[WALLET])));
+
+	// The provider signed at `tx_complete`; it claims the payment, whose preimage update queues
+	// behind its own.
+	let provider_chain_monitor = &nodes[PROVIDER].chain_monitor.chain_monitor;
+	assert_eq!(provider_chain_monitor.pending_operation_count(), 1);
+	nodes[PROVIDER].node.claim_funds(preimage);
+	assert_eq!(provider_chain_monitor.pending_operation_count(), 2);
+
+	// Its own update is written and completes; the preimage's is not. Nothing goes out.
+	write_manager_only(&nodes, &h, PROVIDER);
+	provider_chain_monitor.flush(1, &nodes[PROVIDER].logger);
+	handle_events(&nodes, &h, PROVIDER);
+	assert!(nodes[PROVIDER].node.get_and_clear_pending_msg_events().is_empty());
+
+	// The preimage's completes: the round's `commitment_signed` goes out, and the round
+	// completes.
+	persist(&nodes, &h, PROVIDER);
+	assert_eq!(deliver(&nodes, &h, PROVIDER, false), 1);
+	assert!(h.commitment_signed_delivered.get()[PROVIDER]);
+	pump(&nodes, &h);
+	for node in [PROVIDER, WALLET] {
+		assert_eq!(blip36_funding_txid(&nodes[node]), h.round_txid.get().unwrap());
+		nodes[node].chain_source.remove_watched_by_txid(prev_funding_txid);
+		nodes[node].chain_monitor.pause_flush.store(false, Ordering::Release);
+		let _ = nodes[node].tx_broadcaster.txn_broadcast();
+	}
+	let events = core::mem::take(&mut *h.events.borrow_mut());
+	assert!(events[PROVIDER].iter().any(|event| matches!(
+		event,
+		Event::PaymentClaimed { payment_hash: claimed, .. } if *claimed == payment_hash
+	)));
+	assert!(events[WALLET].iter().any(|event| matches!(
+		event,
+		Event::PaymentSent { payment_hash: sent, .. } if *sent == payment_hash
+	)));
+	blip36_assert_payments_flow(&nodes[PROVIDER], &nodes[WALLET]);
 }
