@@ -1883,10 +1883,13 @@ pub enum Event {
 	/// the splice as one without it.
 	///
 	/// Nothing has been answered: the channel is quiescent and waits for
-	/// [`ChannelManager::accept_splice_funding_request`]. If no answer is given, LDK
+	/// [`ChannelManager::accept_splice_funding_request`] or
+	/// [`ChannelManager::reject_splice_funding_request`]. If no answer is given, LDK
 	/// disconnects the counterparty once the quiescence has lasted two timer ticks (one to two
-	/// minutes), and the request is dropped, as it is at any disconnect. The fields are the
-	/// counterparty's, as received; nothing in `request` has been checked against our rates.
+	/// minutes), and the request is dropped, as it is at any disconnect. A request that ends
+	/// with no answer of ours is reported with [`Event::SpliceFundingRequestCancelled`]. The
+	/// fields are the counterparty's, as received; nothing in `request` has been checked
+	/// against our rates.
 	///
 	/// Blocknil patch (bLIP-36 1/6): liquidity ads leaves the answer to the seller ("When
 	/// receiving `request_funds`"), and bLIP-36 has the seller check the request against the
@@ -1904,6 +1907,7 @@ pub enum Event {
 	///
 	/// [`ChannelManager::set_will_fund_rates`]: crate::ln::channelmanager::ChannelManager::set_will_fund_rates
 	/// [`ChannelManager::accept_splice_funding_request`]: crate::ln::channelmanager::ChannelManager::accept_splice_funding_request
+	/// [`ChannelManager::reject_splice_funding_request`]: crate::ln::channelmanager::ChannelManager::reject_splice_funding_request
 	SpliceFundingRequested {
 		/// The `channel_id` of the channel the counterparty wants to splice.
 		channel_id: ChannelId,
@@ -1922,12 +1926,69 @@ pub enum Event {
 		/// What the counterparty asks for: the amount, the rate it chose and how it pays the fee.
 		request: RequestFunds,
 		/// What the counterparty adds to (positive) or takes from (negative) the channel in this
-		/// splice, in satoshis: `splice_init`'s `funding_contribution_satoshis`.
+		/// splice, in satoshis: `splice_init`'s `funding_contribution_satoshis`. A request
+		/// with a positive value is refused when it is accepted. The value may be negative: by
+		/// the counterparty's share of the on-chain fee alone, or by more, when it also takes
+		/// funds out with outputs of its own (a splice-out inside a purchase). That is allowed,
+		/// with the reserves checked as for any splice; whether to sell to such a request is
+		/// the caller's decision.
 		their_funding_contribution_satoshis: i64,
 		/// The feerate the counterparty set for the splice transaction, per 1000 weight units.
 		funding_feerate_per_kw: u32,
 		/// The locktime the counterparty set for the splice transaction.
 		locktime: u32,
+	},
+	/// Used to indicate that a funding request we were told of with
+	/// [`Event::SpliceFundingRequested`] ended before we answered it. The request named by
+	/// `request_id` is gone: it can no longer be accepted or rejected, and what the application
+	/// keeps for it can be cleared.
+	///
+	/// Raised for a request that neither
+	/// [`ChannelManager::accept_splice_funding_request`] nor
+	/// [`ChannelManager::reject_splice_funding_request`] has answered, when:
+	/// * the counterparty gives the request up with `tx_abort`, which we echo;
+	/// * the counterparty sends `tx_init_rbf` on top of it, which we refuse with `tx_abort`;
+	/// * the connection to the counterparty ends, whoever ends it and why. That includes our
+	///   own disconnect of a counterparty whose request was not answered within two timer
+	///   ticks, or that sent a message that has no place while its request waits (a second
+	///   `splice_init`, `stfu`, `shutdown`, a message of a transaction negotiation).
+	///
+	/// Not raised:
+	/// * for a request we accepted, whatever becomes of its splice (a failure of the splice is
+	///   reported with [`Event::SpliceNegotiationFailed`]), or for one we rejected, whatever
+	///   ends it afterwards. An accept that was refused with an error is no answer: the
+	///   request still waits, and the event is raised if it then ends;
+	/// * after a restart. The request is not persisted, so nothing is left to end: an
+	///   application must drop every request it holds when it starts;
+	/// * when the channel is closed while the request waits. [`Event::ChannelClosed`] tells of
+	///   that, and no request outlives its channel.
+	///
+	/// Blocknil patch (bLIP-36 3/6): the answer to a funding request is the application's, so
+	/// the application holds state for a request while it decides (bLIP-36 has the seller
+	/// check the request against the payments it holds). This is how it learns that the
+	/// decision is no longer wanted.
+	///
+	/// # Failure Behavior and Persistence
+	/// This event will eventually be replayed after failures-to-handle (i.e., the event handler
+	/// returning `Err(ReplayEvent ())`). Like [`Event::SpliceFundingRequested`] it survives a
+	/// restart only if the [`ChannelManager`] happened to be written while it was pending.
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	/// [`ChannelManager::accept_splice_funding_request`]: crate::ln::channelmanager::ChannelManager::accept_splice_funding_request
+	/// [`ChannelManager::reject_splice_funding_request`]: crate::ln::channelmanager::ChannelManager::reject_splice_funding_request
+	SpliceFundingRequestCancelled {
+		/// The `channel_id` of the channel the request was made on.
+		channel_id: ChannelId,
+		/// The `user_channel_id` value passed in to [`ChannelManager::create_channel`] for outbound
+		/// channels, or to [`ChannelManager::accept_inbound_channel`] for inbound channels.
+		///
+		/// [`ChannelManager::create_channel`]: crate::ln::channelmanager::ChannelManager::create_channel
+		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
+		user_channel_id: u128,
+		/// The `node_id` of the channel counterparty, the buyer.
+		counterparty_node_id: PublicKey,
+		/// The `request_id` of the [`Event::SpliceFundingRequested`] this ends.
+		request_id: [u8; 32],
 	},
 	/// Used to indicate that a splice negotiation round for the given `channel_id` has failed.
 	///
@@ -2857,6 +2918,22 @@ impl Writeable for Event {
 					(15, request_id, required),
 				});
 			},
+			&Event::SpliceFundingRequestCancelled {
+				ref channel_id,
+				ref user_channel_id,
+				ref counterparty_node_id,
+				ref request_id,
+			} => {
+				// Blocknil patch (bLIP-36 3/6): odd, so a build without the event skips it, and
+				// next to our other events (201, 203), far from upstream's numbers (53 today).
+				205u8.write(writer)?;
+				write_tlv_fields!(writer, {
+					(1, channel_id, required),
+					(3, user_channel_id, required),
+					(5, counterparty_node_id, required),
+					(7, request_id, required),
+				});
+			},
 			&Event::SpliceNegotiationFailed {
 				ref channel_id,
 				ref user_channel_id,
@@ -3622,6 +3699,23 @@ impl MaybeReadable for Event {
 							.unwrap(),
 						funding_feerate_per_kw: funding_feerate_per_kw.0.unwrap(),
 						locktime: locktime.0.unwrap(),
+					}))
+				};
+				f()
+			},
+			205u8 => {
+				let mut f = || {
+					_init_and_read_len_prefixed_tlv_fields!(reader, {
+						(1, channel_id, required),
+						(3, user_channel_id, required),
+						(5, counterparty_node_id, required),
+						(7, request_id, required),
+					});
+					Ok(Some(Event::SpliceFundingRequestCancelled {
+						channel_id: channel_id.0.unwrap(),
+						user_channel_id: user_channel_id.0.unwrap(),
+						counterparty_node_id: counterparty_node_id.0.unwrap(),
+						request_id: request_id.0.unwrap(),
 					}))
 				};
 				f()
