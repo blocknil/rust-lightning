@@ -4260,6 +4260,7 @@ mod tests {
 			current_dust_exposure_msat: None,
 			splice_details: None,
 			pending_splice_signing: None,
+			splice_balance_floor: None,
 		}
 	}
 
@@ -9963,6 +9964,7 @@ pub(crate) mod bench_utils {
 			current_dust_exposure_msat: None,
 			splice_details: None,
 			pending_splice_signing: None,
+			splice_balance_floor: None,
 		}
 	}
 
