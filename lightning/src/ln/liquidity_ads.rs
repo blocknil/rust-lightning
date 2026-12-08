@@ -554,8 +554,8 @@ pub fn fees(
 ///
 /// Its inputs are wire values only, the same on both sides: the request (sent in `splice_init`),
 /// the feerate of `splice_init` and the seller's contribution in `splice_ack`. So the two sides'
-/// records differ only in [`Self::is_buyer`]. Only [`Self::new`] builds one, and it computes
-/// [`Self::fees`] with [`fees`], so a record's fee always matches its inputs.
+/// records differ only in [`Self::is_buyer`]. [`Self::new`] builds one, computing [`Self::fees`]
+/// with [`fees`]; a record read back keeps the fee it was stored with, which is the one agreed.
 ///
 /// Blocknil patch (bLIP-36 stage G, steps G1 and G2; infra `docs/notes/blip36-stage-g-design.md`
 /// §5 and §6). Kept with the round under negotiation, then with the splice candidate the round
@@ -619,7 +619,8 @@ impl LiquidityPurchase {
 	}
 
 	/// Blocknil patch (bLIP-36 G2): the record as it was stored, with the fee stored in it, which
-	/// is the fee both sides agreed when the round was and which their commitments carry. The
+	/// is the fee both sides agreed when the round was (for types 0 and 130, the one their
+	/// commitments carry). The
 	/// fee is not computed again: if a later release changed what [`fees`] or [`Self::new`]
 	/// give, recomputing would put this node's balances at odds with its peer's and its own
 	/// signed commitments. It is refused only if the stored fee would overflow the arithmetic
@@ -655,7 +656,8 @@ impl LiquidityPurchase {
 		self.funding_feerate_per_kw
 	}
 
-	/// The fee, as [`fees`] computed it from the other fields.
+	/// The fee agreed when the record was built (by [`Self::new`], with [`fees`]), kept as stored
+	/// when the record is read back.
 	pub fn fees(&self) -> Fees {
 		self.fees
 	}
@@ -729,17 +731,23 @@ impl Readable for LiquidityPurchase {
 			funding_feerate_per_kw.0.unwrap(),
 			written,
 		)?;
-		debug_assert_eq!(
-			Self::new(
-				purchase.is_buyer,
-				purchase.request.clone(),
-				purchase.seller_contribution_sats,
-				purchase.funding_feerate_per_kw,
-			)
-			.map(|recomputed| recomputed.fees),
-			Ok(written),
-			"a stored liquidity fee is not the one `new` computes from its record",
-		);
+		#[cfg(test)]
+		let check_stored_fee = !test_switches::stored_fee_check_off();
+		#[cfg(not(test))]
+		let check_stored_fee = true;
+		if check_stored_fee {
+			debug_assert_eq!(
+				Self::new(
+					purchase.is_buyer,
+					purchase.request.clone(),
+					purchase.seller_contribution_sats,
+					purchase.funding_feerate_per_kw,
+				)
+				.map(|recomputed| recomputed.fees),
+				Ok(written),
+				"a stored liquidity fee is not the one `new` computes from its record",
+			);
+		}
 		Ok(purchase)
 	}
 }
@@ -812,6 +820,7 @@ pub(crate) mod test_switches {
 	std::thread_local! {
 		static FEE_FROM_CHANNEL_BALANCE_SOLD: Cell<bool> = Cell::new(false);
 		static BUYER_FEE_SKEW_SAT: Cell<u64> = Cell::new(0);
+		static STORED_FEE_CHECK_OFF: Cell<bool> = Cell::new(false);
 	}
 
 	/// Puts back, when dropped, the value its switch had before it was set.
@@ -819,6 +828,7 @@ pub(crate) mod test_switches {
 	pub(crate) enum Guard {
 		Sold(bool),
 		FeeSkew(u64),
+		StoredFeeCheckOff(bool),
 	}
 
 	impl Drop for Guard {
@@ -828,6 +838,9 @@ pub(crate) mod test_switches {
 					FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(previous))
 				},
 				Guard::FeeSkew(previous) => BUYER_FEE_SKEW_SAT.with(|skew| skew.set(previous)),
+				Guard::StoredFeeCheckOff(previous) => {
+					STORED_FEE_CHECK_OFF.with(|off| off.set(previous))
+				},
 			}
 		}
 	}
@@ -850,6 +863,17 @@ pub(crate) mod test_switches {
 
 	pub(super) fn buyer_fee_skew_sat() -> u64 {
 		BUYER_FEE_SKEW_SAT.with(|skew| skew.get())
+	}
+
+	/// A purchase record is read without the debug assertion that its stored fee is the one
+	/// [`super::LiquidityPurchase::new`] computes, until the guard is dropped, so a test can read
+	/// a record whose fee differs through the real reader.
+	pub(crate) fn turn_off_stored_fee_check() -> Guard {
+		Guard::StoredFeeCheckOff(STORED_FEE_CHECK_OFF.with(|off| off.replace(true)))
+	}
+
+	pub(super) fn stored_fee_check_off() -> bool {
+		STORED_FEE_CHECK_OFF.with(|off| off.get())
 	}
 }
 
@@ -1650,6 +1674,34 @@ mod tests {
 			if let Ok(read) = read {
 				assert_eq!(read.fee_shift_msat(), -((max_sat * 1000) as i64));
 			}
+		}
+	}
+
+	#[test]
+	fn liquidity_purchase_read_keeps_a_stored_fee_not_its_own() {
+		// Through the real reader: a record whose stored fee is not the one `new` computes from
+		// its fields is read back with the stored fee (the debug assertion is turned off here,
+		// so the test also runs in debug builds).
+		let request = purchase_request(PaymentDetails::FromChannelBalance);
+		for (is_buyer, shift_msat) in [(true, -670_000), (false, 670_000)] {
+			let mut bytes = Vec::new();
+			let write_fields = |w: &mut Vec<u8>| -> Result<(), io::Error> {
+				write_tlv_fields!(w, {
+					(0, is_buyer, required),
+					(2, request, required),
+					(4, 200_000u64, required),
+					(6, 253u32, required),
+					(8, 169u64, required),
+					(10, 501u64, required),
+				});
+				Ok(())
+			};
+			write_fields(&mut bytes).unwrap();
+			let _check_off = test_switches::turn_off_stored_fee_check();
+			let read = LiquidityPurchase::read(&mut &bytes[..]).unwrap();
+			assert_eq!(read.fees(), Fees { mining_sat: 169, service_sat: 501 });
+			assert_eq!(read.fee_shift_msat(), shift_msat);
+			assert_eq!(read.encode(), bytes);
 		}
 	}
 
