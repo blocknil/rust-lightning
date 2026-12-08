@@ -826,9 +826,10 @@ pub struct SpliceSigning {
 	/// If we are the seller of funds in this round (we accepted a request for funds): the
 	/// request, and the amount in satoshis we add to the channel for it.
 	///
-	/// It is kept in memory only: `None` after a restart, and always `None` for the buyer and
-	/// for a round in which nothing is sold. A seller keeps its own record of what it sold
-	/// and uses this to confirm it.
+	/// It is written with the round, so it is kept across a restart (but for a round written
+	/// by a build from before bLIP-36 stage G2, which did not write it). It is always `None`
+	/// for the buyer and for a round in which nothing is sold. A seller keeps its own record of
+	/// what it sold and uses this to confirm it.
 	pub sold: Option<(RequestFunds, u64)>,
 }
 
