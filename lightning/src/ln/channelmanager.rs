@@ -5277,6 +5277,10 @@ impl<
 	/// contribution and is tied to it: once the attempt is no longer pending, a contribution built
 	/// from the template is rejected by [`ChannelManager::funding_contributed`] as stale, even if
 	/// it kept none of the attempt's inputs and outputs, and a fresh template must be obtained.
+	///
+	/// Blocknil patch (bLIP-36 6/6): a template to replace a pending splice is handed out
+	/// also when that splice asked for funds; a contribution built from it is then refused by
+	/// [`ChannelManager::funding_contributed`] until the purchase locks.
 	#[rustfmt::skip]
 	pub fn splice_channel(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
@@ -7260,6 +7264,14 @@ impl<
 	/// [`FundingTemplate::nothing`] that carries no such request is refused with
 	/// [`NegotiationFailed`] and [`ContributionInvalid`]: the counterparty would answer it
 	/// with a disconnect.
+	///
+	/// Blocknil patch (bLIP-36 6/6): while a splice of ours that asked for funds is pending
+	/// (negotiated, and not locked by both sides), every other contribution is refused with
+	/// [`NegotiationFailed`]: a replacement of a purchase must carry its request, which is
+	/// not built yet. The reason is [`CannotInitiateRbf`]; a fee-only contribution handed in
+	/// while the peer is disconnected still gets [`PeerDisconnected`], and a channel that is
+	/// shutting down [`ChannelClosing`]. Build a new contribution once the purchase has
+	/// locked.
 	///
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
