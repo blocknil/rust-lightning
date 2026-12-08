@@ -255,17 +255,23 @@ pub enum NegotiationFailureReason {
 	/// Blocknil patch (bLIP-36 6/6): also the reason for any contribution handed in while a
 	/// splice of ours that carries a request for funds
 	/// ([`FundingContribution::with_funding_request`]) is negotiated and not locked: that
-	/// splice is not replaced. Build a new contribution once it has locked.
+	/// splice is not replaced. Build a new contribution once it has locked. Two refusals keep
+	/// their own reason then: [`PeerDisconnected`] for a contribution built with
+	/// [`FundingTemplate::fee_only`] or [`FundingTemplate::nothing`] that is handed in while
+	/// the peer is disconnected, and [`ChannelClosing`] on a channel that is shutting down.
 	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`PeerDisconnected`]: Self::PeerDisconnected
+	/// [`ChannelClosing`]: Self::ChannelClosing
 	CannotInitiateRbf,
 	/// Blocknil patch (bLIP-36 6/6): the contribution carried a request for the counterparty
 	/// to add funds ([`FundingContribution::with_funding_request`]), and the counterparty's
 	/// `splice_ack` did not meet it: it carried no `will_fund`, a `will_fund` for another rate
-	/// or another funding output, an invalid signature, or an amount below the least or above
-	/// the most the request named, or outside the rate's range. Also the reason when the
-	/// counterparty answers with `will_fund` and nothing was requested.
+	/// or another funding output, an invalid signature, or an amount below the least the
+	/// request named or outside the rate's range. Also the reason when the counterparty
+	/// answers with `will_fund` and nothing was requested.
 	///
 	/// The negotiation was aborted before anything was added to the transaction, and the
 	/// channel is usable. The counterparty refused nothing: it answered wrongly, so the same
