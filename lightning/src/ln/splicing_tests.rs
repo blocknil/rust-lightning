@@ -30291,3 +30291,1022 @@ fn blip36_seller_shows_nothing_sold_in_a_replacement_of_its_purchase() {
 	assert_eq!(blip36_splice_stage(provider, replacement.txid), BeingSigned);
 	assert_eq!(blip36_splice_stage(provider, purchase_txid), Negotiated);
 }
+
+// bLIP-36: an invalid first `commitment_signed` in a round that buys funds. Such a
+// `commitment_signed` ends the round with `tx_abort`, a warning and a disconnect, and keeps
+// the channel (see `invalid_splice_initial_commitment_signed`). The limit of that fix holds
+// for a purchase as for any splice: a side that had already processed the other's valid
+// `commitment_signed` has the new funding in its monitor, and closes the channel on the
+// `tx_abort`. These tests pin both outcomes for a purchase, for each side that can get the
+// invalid message, in both orders of `tx_signatures`, for a buyer that pays its share of the
+// fee and for one that adds nothing.
+
+/// Which first `commitment_signed` of the purchase round does not verify, and what each side
+/// had done when it was processed.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blip36InvalidCommitmentSigned {
+	/// The wallet's, at a provider that has signed its coin and sent its own, valid one, which
+	/// the wallet has processed: the usual order. The provider aborts; the wallet, which has
+	/// the new funding in its monitor, closes the channel on the `tx_abort`.
+	AtSeller,
+	/// The wallet's, at a provider that has not signed its coin yet: the wallet signed first
+	/// and the provider set the message aside. The provider aborts when it signs and sends no
+	/// `commitment_signed` of its own, so the wallet has committed nothing and the channel
+	/// is kept.
+	AtSellerBeforeItSigned,
+	/// The provider's, at a wallet that has not signed yet and set the message aside: the
+	/// usual order. The wallet aborts when it signs and sends no `commitment_signed` of its
+	/// own, so the provider has committed nothing and the channel is kept.
+	AtBuyerBeforeItSigned,
+	/// The provider's, at a wallet that signed before it arrived, and whose own, valid one
+	/// the provider has processed. The wallet aborts; the provider, which has the new funding
+	/// in its monitor, closes the channel on the `tx_abort`.
+	AtBuyer,
+	/// Both, each at a side that has signed: what a disagreement on the new commitment
+	/// transaction gives when both sign before either message arrives. (In the usual
+	/// order it gives `AtBuyerBeforeItSigned`.) Both abort, neither has committed
+	/// anything, and the channel is kept.
+	AtBoth,
+}
+
+/// What follows the abort.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blip36AfterAbort {
+	/// Each `tx_abort` reaches the peer, and so does the peer's answer, before the disconnect.
+	Delivered,
+	/// Each `tx_abort` reaches the peer; the node that aborted then restarts from what it
+	/// had written right after the abort, before any answer of the peer's reached it.
+	DeliveredThenRestart,
+	/// The disconnect comes before any `tx_abort` reaches the peer, and the node that
+	/// aborted restarts from what it had written right after the abort.
+	LostThenRestart,
+}
+
+/// What a node's monitors say it can claim on chain, in sats.
+#[cfg(test)]
+fn blip36_claimable_sats<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>) -> u64 {
+	let balances = node.chain_monitor.chain_monitor.get_claimable_balances(&[]);
+	balances.iter().map(|balance| balance.claimable_amount_satoshis()).sum()
+}
+
+/// The node has dropped the purchase round for `funding_txid`: nothing is being signed and
+/// nothing was sold, there is no pending splice and no candidate, the channel is on
+/// `prev_funding_txid` with its 100,000 sats and `balance_msat` on the node's side, it is not
+/// quiescent, and the node has broadcast nothing.
+#[cfg(test)]
+fn blip36_assert_purchase_round_gone<'a, 'b, 'c, 'd>(
+	node: &'a Node<'b, 'c, 'd>, peer: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	funding_txid: Txid, prev_funding_txid: Txid, balance_msat: u64,
+) {
+	assert_eq!(blip36_being_signed(node), None);
+	let channels = node.node.list_channels();
+	assert_eq!(channels.len(), 1);
+	assert_eq!(channels[0].pending_splice_signing, None);
+	assert_eq!(channels[0].splice_details, None);
+	assert_eq!(channels[0].channel_value_satoshis, 100_000);
+	assert_eq!(blip36_splice_stage(node, funding_txid), Blip36SpliceStage::Nowhere);
+	assert_eq!(blip36_splice_stage(node, prev_funding_txid), Blip36SpliceStage::Funding);
+	assert_eq!(blip36_quiescence(node, peer, &channel_id), ChannelQuiescence::NotQuiescent);
+	assert_eq!(blip36_balance_msat(node, peer, channel_id), balance_msat);
+	assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+}
+
+/// The provider has exactly two events for the round it had added its coin to:
+/// `DiscardFunding` for that coin and its change, and `SpliceNegotiationFailed` with `reason`
+/// and its contribution. So there is no `SpliceFundingRequestCancelled`: the request was
+/// answered.
+#[cfg(test)]
+fn blip36_expect_sellers_round_failed<'a, 'b, 'c>(
+	provider: &Node<'a, 'b, 'c>, channel_id: &ChannelId, contribution: &FundingContribution,
+	reason: NegotiationFailureReason,
+) {
+	let (coins, _) = contribution.clone().into_tx_parts();
+	assert_eq!(coins.len(), 1);
+	let (inputs, outputs) = contribution.clone().into_contributed_inputs_and_outputs();
+	assert_eq!(inputs, vec![coins[0].utxo.outpoint]);
+	assert_eq!(outputs.len(), 1);
+	let discarded = expect_failed_rbf_events(provider, channel_id, contribution, reason);
+	assert_eq!(discarded, (inputs, outputs));
+}
+
+/// The node closed the channel when the `tx_abort` for a round it had committed to its
+/// monitor reached it: it has no channel left, one monitor update, and exactly two events.
+/// The first is `ChannelClosed` for that reason. The second depends on whether the node had
+/// released its `tx_signatures` (`released` then names the round's transaction):
+///
+/// - not released: `SpliceNegotiationFailed` for its `contribution`, because the channel is
+///   closing. No `DiscardFunding` comes with it, also for a contribution with a coin:
+///   funding that was committed is not reported as free to spend.
+/// - released: `SpliceNegotiated` for the new funding. With the node's signatures out, the
+///   splice transaction is its peer's to complete, so the node is not told that the round
+///   failed.
+#[cfg(test)]
+fn blip36_expect_closed_on_tx_abort<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: &ChannelId, contribution: &FundingContribution,
+	released: Option<Txid>,
+) {
+	let err = "Received tx_abort while awaiting tx_signatures exchange".to_owned();
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2, "{events:?}");
+	match &events[0] {
+		Event::ChannelClosed { channel_id: closed, reason, .. } => {
+			assert_eq!(closed, channel_id);
+			assert_eq!(*reason, ClosureReason::ProcessingError { err });
+		},
+		event => panic!("Unexpected event {event:?}"),
+	}
+	match (&events[1], released) {
+		(
+			Event::SpliceNegotiationFailed { channel_id: failed, reason, contribution: c, .. },
+			None,
+		) => {
+			assert_eq!(failed, channel_id);
+			assert_eq!(*reason, NegotiationFailureReason::ChannelClosing);
+			assert_eq!(c.as_ref().map(|c| c.contribution()), Some(contribution));
+		},
+		(
+			Event::SpliceNegotiated { channel_id: negotiated, new_funding_txo, .. },
+			Some(funding_txid),
+		) => {
+			assert_eq!(negotiated, channel_id);
+			assert_eq!(new_funding_txo.txid, funding_txid);
+		},
+		(event, _) => panic!("Unexpected event {event:?}"),
+	}
+	check_added_monitors(node, 1);
+	assert!(node.node.list_channels().is_empty());
+}
+
+/// The node's pending messages are exactly the `error` that closes the channel on a
+/// `tx_abort`, which is returned, and the update that disables the channel.
+#[cfg(test)]
+fn blip36_error_on_tx_abort<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: &ChannelId,
+) -> msgs::ErrorMessage {
+	let mut msg_events = node.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	assert!(
+		matches!(msg_events[1], MessageSendEvent::BroadcastChannelUpdate { .. }),
+		"{msg_events:?}"
+	);
+	match msg_events.remove(0) {
+		MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::SendErrorMessage { msg },
+			..
+		} => {
+			assert_eq!(msg.channel_id, *channel_id);
+			assert_eq!(msg.data, "Received tx_abort while awaiting tx_signatures exchange");
+			msg
+		},
+		msg_event => panic!("Unexpected event {msg_event:?}"),
+	}
+}
+
+/// The node closed the channel for `reason`, with no round of its own left to report: it has
+/// no channel left, one monitor update, and `ChannelClosed` as its only event. A round it
+/// had aborted itself is not reported again.
+#[cfg(test)]
+fn blip36_expect_closed_for<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: &ChannelId, reason: ClosureReason,
+) {
+	let events = node.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	match &events[0] {
+		Event::ChannelClosed { channel_id: closed, reason: closed_for, .. } => {
+			assert_eq!(closed, channel_id);
+			assert_eq!(*closed_for, reason);
+		},
+		event => panic!("Unexpected event {event:?}"),
+	}
+	check_added_monitors(node, 1);
+	assert!(node.node.list_channels().is_empty());
+}
+
+/// A reconnection made by hand.
+#[cfg(test)]
+struct Blip36Reconnection {
+	/// The transaction each side's `channel_reestablish` named as still being signed.
+	provider_next_funding: Option<Txid>,
+	wallet_next_funding: Option<Txid>,
+	/// What each side sent after the two `channel_reestablish`, in order, leaving out
+	/// `channel_ready`, `announcement_signatures` and channel updates. An `error` for a
+	/// message that names a channel the node no longer has is listed apart from one that
+	/// closes a channel.
+	provider_sent: Vec<&'static str>,
+	wallet_sent: Vec<&'static str>,
+}
+
+/// The two nodes reconnect, by hand: each side's `channel_reestablish` reaches the other, and
+/// what they send then is delivered until both are silent. `reconnect_nodes` shows no
+/// `channel_reestablish`, and has no place for a channel that one side has closed.
+#[cfg(test)]
+fn blip36_reconnect_by_hand<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>,
+) -> Blip36Reconnection {
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	connect_nodes(provider, wallet);
+	let provider_reestablish = get_chan_reestablish_msgs!(provider, wallet);
+	let wallet_reestablish = get_chan_reestablish_msgs!(wallet, provider);
+	let next_funding = |msgs: &Vec<msgs::ChannelReestablish>| {
+		assert!(msgs.len() <= 1);
+		msgs.first().and_then(|msg| msg.next_funding.as_ref().map(|next| next.txid))
+	};
+	let provider_next_funding = next_funding(&provider_reestablish);
+	let wallet_next_funding = next_funding(&wallet_reestablish);
+	for msg in provider_reestablish.iter() {
+		wallet.node.handle_channel_reestablish(provider_id, msg);
+	}
+	for msg in wallet_reestablish.iter() {
+		provider.node.handle_channel_reestablish(wallet_id, msg);
+	}
+	let mut sent = [Vec::new(), Vec::new()];
+	loop {
+		let mut relayed = false;
+		for (idx, (node, peer)) in [(provider, wallet), (wallet, provider)].into_iter().enumerate()
+		{
+			let node_id = node.node.get_our_node_id();
+			for msg_event in node.node.get_and_clear_pending_msg_events() {
+				relayed = true;
+				match msg_event {
+					MessageSendEvent::SendChannelReady { msg, .. } => {
+						peer.node.handle_channel_ready(node_id, &msg);
+					},
+					MessageSendEvent::SendAnnouncementSignatures { msg, .. } => {
+						peer.node.handle_announcement_signatures(node_id, &msg);
+					},
+					MessageSendEvent::BroadcastChannelAnnouncement { .. }
+					| MessageSendEvent::BroadcastChannelUpdate { .. }
+					| MessageSendEvent::SendChannelUpdate { .. } => {},
+					MessageSendEvent::SendTxAbort { msg, .. } => {
+						sent[idx].push("tx_abort");
+						peer.node.handle_tx_abort(node_id, &msg);
+					},
+					MessageSendEvent::SendChannelReestablish { msg, .. } => {
+						sent[idx].push("channel_reestablish");
+						peer.node.handle_channel_reestablish(node_id, &msg);
+					},
+					MessageSendEvent::HandleError {
+						action: msgs::ErrorAction::SendErrorMessage { msg },
+						..
+					} => {
+						// An `error` that closes nothing, for a message that names a
+						// channel the node no longer has, is told apart.
+						let no_channel = "Got a message for a channel from the wrong node!";
+						let unknown = msg.data.starts_with(no_channel);
+						sent[idx].push(if unknown { "error (no such channel)" } else { "error" });
+						peer.node.handle_error(node_id, &msg);
+					},
+					msg_event => panic!("Unexpected event {msg_event:?}"),
+				}
+			}
+		}
+		if !relayed {
+			break;
+		}
+	}
+	let [provider_sent, wallet_sent] = sent;
+	Blip36Reconnection { provider_next_funding, wallet_next_funding, provider_sent, wallet_sent }
+}
+
+#[test]
+fn blip36_purchase_with_an_invalid_commitment_signed_at_the_seller_closes_at_the_buyer() {
+	// The provider finds the wallet's first `commitment_signed` of a purchase invalid, in the
+	// usual order: it has signed its coin and sent its own, which the wallet processed when
+	// it signed. The provider sends `tx_abort`, warns and disconnects; its round, its sale
+	// and its coin are free at once, with one `SpliceNegotiationFailed`; the channel stays
+	// open there. The wallet had the new funding in its monitor, so it closes the channel
+	// when the `tx_abort` reaches it, at once or at the reconnection. The provider never
+	// released its `tx_signatures`, so the splice transaction cannot confirm, and the
+	// commitment transaction on the old funding pays each side what it had.
+	//
+	// A wallet that is the first to send `tx_signatures` had sent them with its
+	// `commitment_signed`. The provider ignores them. That wallet is told at the close that
+	// its splice was negotiated (`SpliceNegotiated`), not that it failed: its signatures
+	// are out. A wallet that is second is told that its contribution failed.
+	do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
+		Blip36InvalidCommitmentSigned::AtSeller,
+	);
+}
+
+#[test]
+fn blip36_purchase_with_an_invalid_commitment_signed_at_the_seller_before_it_signed_is_aborted() {
+	// As above, with the wallet's `commitment_signed` at the provider before the provider
+	// has signed its coin. The provider aborts when it signs, and sends no
+	// `commitment_signed`: the wallet has committed nothing, drops its round at the
+	// `tx_abort`, and the channel is kept on both sides. A new purchase then locks.
+	do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
+		Blip36InvalidCommitmentSigned::AtSellerBeforeItSigned,
+	);
+}
+
+#[test]
+fn blip36_purchase_with_an_invalid_commitment_signed_at_the_buyer_before_it_signed_is_aborted() {
+	// The wallet finds the provider's first `commitment_signed` of its purchase invalid, in
+	// the usual order: the message was set aside until the wallet signed. The wallet sends
+	// `tx_abort`, warns and disconnects, and sends no `commitment_signed`; its round is over
+	// with one `SpliceNegotiationFailed`, and it takes a new contribution again. The
+	// provider has committed nothing: at the `tx_abort` its round, its sale and its coin are
+	// free, and the channel is kept. A new purchase then locks.
+	do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
+		Blip36InvalidCommitmentSigned::AtBuyerBeforeItSigned,
+	);
+}
+
+#[test]
+fn blip36_purchase_with_an_invalid_commitment_signed_at_the_buyer_closes_at_the_seller() {
+	// As above, with a wallet that signed before the provider's `commitment_signed` reached
+	// it, and whose own the provider has processed. The wallet aborts and keeps the channel;
+	// the provider had the new funding in its monitor, so it closes the channel when the
+	// `tx_abort` reaches it. The wallet never released its `tx_signatures`, so the splice
+	// transaction cannot confirm, and the commitment transaction on the old funding pays
+	// each side what it had.
+	//
+	// A provider that is the first to send `tx_signatures` had sent them when it had the
+	// wallet's `commitment_signed`. The wallet ignores them. That provider is told at the
+	// close that its splice was negotiated (`SpliceNegotiated`), not that it failed, and
+	// in neither order is its coin reported as free (`DiscardFunding`).
+	do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
+		Blip36InvalidCommitmentSigned::AtBuyer,
+	);
+}
+
+#[test]
+fn blip36_purchase_with_an_invalid_commitment_signed_on_both_sides_is_aborted() {
+	// Each side finds the other's first `commitment_signed` of the purchase invalid, as
+	// when the two build the new commitment transaction differently. Both abort, neither
+	// has committed anything, neither answers the other's `tx_abort`, and the channel is
+	// kept. A new purchase then locks.
+	do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
+		Blip36InvalidCommitmentSigned::AtBoth,
+	);
+}
+
+/// Each buyer, each order of `tx_signatures`, and each sequel of the abort.
+#[cfg(test)]
+fn do_blip36_purchase_with_an_invalid_commitment_signed_each_way(
+	case: Blip36InvalidCommitmentSigned,
+) {
+	for buyer in [Blip36Buyer::FeeOnly, Blip36Buyer::Zero] {
+		for signs_first in [Blip36SignsFirst::Provider, Blip36SignsFirst::Wallet] {
+			for after in [
+				Blip36AfterAbort::Delivered,
+				Blip36AfterAbort::DeliveredThenRestart,
+				Blip36AfterAbort::LostThenRestart,
+			] {
+				do_blip36_purchase_with_an_invalid_commitment_signed(
+					case,
+					buyer,
+					signs_first,
+					after,
+				);
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+fn do_blip36_purchase_with_an_invalid_commitment_signed(
+	case: Blip36InvalidCommitmentSigned, buyer: Blip36Buyer, signs_first: Blip36SignsFirst,
+	after: Blip36AfterAbort,
+) {
+	use Blip36InvalidCommitmentSigned::*;
+	// Shown if the run fails.
+	println!("{case:?}, {buyer:?}, {signs_first:?} sends tx_signatures first, {after:?}");
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	// As `blip36_buyer_network`, with the nodes kept for a restart.
+	let (reserve, wallet_msat) = match buyer {
+		Blip36Buyer::Zero => (Blip36Reserve::Zero, 0),
+		Blip36Buyer::FeeOnly => (Blip36Reserve::OnePercent, 40_000_000),
+	};
+	let configs = [Some(blip36_provider_config(reserve)), Some(blip36_wallet_config(reserve))];
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &configs);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	blip36_set_will_fund_rates(&nodes[0], &nodes[1]);
+	let channel_id = blip36_open_channel_with_reserve(&nodes, reserve, wallet_msat);
+	// The provider sends its `tx_signatures` first when it adds 50,000 sats from a 60,000
+	// sat coin, and the wallet when the provider adds 500,000 sats from a 600,000 sat coin:
+	// more than the 100,000 sat funding output the wallet is counted for.
+	let wallet_is_first = signs_first == Blip36SignsFirst::Wallet;
+	let adds = if wallet_is_first {
+		provide_utxo_reserves(&nodes, 1, Amount::from_sat(600_000));
+		Amount::from_sat(500_000)
+	} else {
+		Amount::from_sat(50_000)
+	};
+	let prev_funding = nodes[1].node.list_channels()[0].funding_txo.unwrap();
+	let prev_funding_txid = prev_funding.txid;
+	let wallet_balance = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
+	let provider_balance = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
+	assert_eq!(wallet_balance, wallet_msat);
+	assert_eq!(provider_balance, 100_000_000 - wallet_msat);
+	// What each side would claim on chain if the channel closed now.
+	let provider_claimable = blip36_claimable_sats(&nodes[0]);
+	let wallet_claimable = blip36_claimable_sats(&nodes[1]);
+	assert_eq!(wallet_claimable, wallet_msat / 1_000);
+
+	let provider_aborts = matches!(case, AtSeller | AtSellerBeforeItSigned | AtBoth);
+	let wallet_aborts = matches!(case, AtBuyerBeforeItSigned | AtBuyer | AtBoth);
+	let closes = matches!(case, AtSeller | AtBuyer);
+	let invalid = invalid_initial_commitment_signed_reason();
+
+	// The purchase, up to the transaction both are asked to sign.
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	let provider_contribution = handshake.provider_contribution.clone().unwrap();
+	let wallet_contribution = handshake.wallet_contribution.clone();
+	let (provider_coins, _) = provider_contribution.clone().into_tx_parts();
+	assert_eq!(provider_coins.len(), 1);
+	let coin_value = if wallet_is_first { 600_000 } else { 60_000 };
+	assert_eq!(provider_coins[0].utxo.output.value, Amount::from_sat(coin_value));
+	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
+	let wallet_fee = wallet_contribution.estimated_fee().to_sat();
+	assert_eq!(wallet_fee == 0, buyer == Blip36Buyer::Zero);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		wallet_contribution.clone(),
+		Some(provider_contribution.clone()),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	// The round is being signed on both sides, and it is a sale at the provider.
+	let purchase = Some((blip36_request_funds(), provider_added));
+	let provider_signing = blip36_being_signed(provider).unwrap();
+	let funding_txid = provider_signing.txid;
+	assert_eq!(provider_signing.sold, purchase);
+	let wallet_signing = blip36_being_signed(wallet).unwrap();
+	assert_eq!(wallet_signing.txid, funding_txid);
+	assert_eq!(wallet_signing.bought, purchase);
+	// The provider's contribution as it is in the round: the one it accepted with, its
+	// change adjusted to the fee it pays as the acceptor of the wallet's splice.
+	let provider_contribution = {
+		let details = provider.node.list_channels()[0].splice_details.clone().unwrap();
+		assert_eq!(details.candidates.len(), 1);
+		details.candidates[0].contribution.clone().unwrap()
+	};
+	assert_eq!(
+		provider_contribution.inputs(),
+		handshake.provider_contribution.as_ref().unwrap().inputs()
+	);
+	assert_eq!(provider_contribution.net_value().to_sat() as u64, provider_added);
+
+	// What a node sends when it signs or when it has the other's `commitment_signed`: its
+	// own `commitment_signed`, and its `tx_signatures` if it may send them already.
+	let commitment_signed_of = |node: &Node, peer_id: PublicKey| {
+		let mut msg_events = node.node.get_and_clear_pending_msg_events();
+		assert!(!msg_events.is_empty());
+		let commitment_signed = match msg_events.remove(0) {
+			MessageSendEvent::UpdateHTLCs { node_id, mut updates, .. } => {
+				assert_eq!(node_id, peer_id);
+				assert_eq!(updates.commitment_signed.len(), 1);
+				updates.commitment_signed.remove(0)
+			},
+			msg_event => panic!("Unexpected event {msg_event:?}"),
+		};
+		let tx_signatures = match msg_events.pop() {
+			None => None,
+			Some(MessageSendEvent::SendTxSignatures { msg, .. }) => Some(msg),
+			Some(msg_event) => panic!("Unexpected event {msg_event:?}"),
+		};
+		assert!(msg_events.is_empty(), "{msg_events:?}");
+		(commitment_signed, tx_signatures)
+	};
+	// A node that has no `commitment_signed` of its peer's processed sends its own alone
+	// when it signs, and stores nothing.
+	let signs_with_nothing_set_aside = |node: &Node, peer_id: PublicKey| {
+		blip36_sign_funding_transaction(node);
+		check_added_monitors(node, 0);
+		let (commitment_signed, tx_signatures) = commitment_signed_of(node, peer_id);
+		assert_eq!(tx_signatures, None);
+		assert!(node.node.get_and_clear_pending_events().is_empty());
+		commitment_signed
+	};
+	// A node sets aside a `commitment_signed` that reaches it before it has signed.
+	let sets_aside = |node: &Node, peer_id: PublicKey, msg: &msgs::CommitmentSigned| {
+		node.node.handle_commitment_signed(peer_id, msg);
+		check_added_monitors(node, 0);
+		assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+	};
+	// A node that has signed finds the `commitment_signed` that reaches it invalid: it
+	// aborts, and the round that ended is to be persisted.
+	let aborts_at_commitment_signed =
+		|node: &Node, peer_id: PublicKey, msg: &msgs::CommitmentSigned| {
+			let _ = node.node.get_and_clear_needs_persistence();
+			node.node.handle_commitment_signed(peer_id, msg);
+			assert!(node.node.get_and_clear_needs_persistence());
+			expect_invalid_initial_commitment_signed_abort(node, channel_id)
+		};
+	// A node finds the `commitment_signed` it had set aside invalid when it signs: it
+	// aborts, sends no `commitment_signed` of its own, and the round that ended is to be
+	// persisted.
+	let aborts_at_signing = |node: &Node| {
+		let _ = node.node.get_and_clear_needs_persistence();
+		blip36_sign_funding_transaction(node);
+		assert!(node.node.get_and_clear_needs_persistence());
+		expect_invalid_initial_commitment_signed_abort(node, channel_id)
+	};
+
+	// The `tx_signatures` a side released for the round, if it did.
+	let mut provider_tx_signatures = None;
+	let mut wallet_tx_signatures = None;
+	let (provider_tx_abort, wallet_tx_abort) = match case {
+		AtSeller => {
+			// The provider signs, and its `commitment_signed` waits at the wallet. The
+			// wallet signs: it processes that message, stores the new funding, and sends
+			// its own `commitment_signed`, with its `tx_signatures` if it is first.
+			blip36_sign_funding_transaction(provider);
+			let (provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
+			assert_eq!(none, None);
+			sets_aside(wallet, provider_id, &provider_commit_sig);
+			blip36_sign_funding_transaction(wallet);
+			check_added_monitors(wallet, 1);
+			let (mut wallet_commit_sig, tx_signatures) = commitment_signed_of(wallet, provider_id);
+			assert_eq!(tx_signatures.is_some(), wallet_is_first);
+			wallet_tx_signatures = tx_signatures;
+			let funding_txo = expect_splice_commitments_signed_event(wallet, &provider_id);
+			assert_eq!(funding_txo.txid, funding_txid);
+			// The provider finds the wallet's invalid.
+			corrupt_commitment_signed_signature(&mut wallet_commit_sig);
+			let tx_abort = aborts_at_commitment_signed(provider, wallet_id, &wallet_commit_sig);
+			(Some(tx_abort), None)
+		},
+		AtSellerBeforeItSigned => {
+			// The wallet signs with nothing of the provider's. The provider sets the
+			// wallet's `commitment_signed` aside, and finds it invalid when it signs.
+			let mut wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
+			corrupt_commitment_signed_signature(&mut wallet_commit_sig);
+			sets_aside(provider, wallet_id, &wallet_commit_sig);
+			(Some(aborts_at_signing(provider)), None)
+		},
+		AtBuyerBeforeItSigned => {
+			// The provider signs. The wallet sets its `commitment_signed` aside, and finds
+			// it invalid when it signs.
+			blip36_sign_funding_transaction(provider);
+			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
+			assert_eq!(none, None);
+			corrupt_commitment_signed_signature(&mut provider_commit_sig);
+			sets_aside(wallet, provider_id, &provider_commit_sig);
+			(None, Some(aborts_at_signing(wallet)))
+		},
+		AtBuyer => {
+			// Both sign before either has the other's `commitment_signed`. The provider
+			// processes the wallet's: it stores the new funding, and sends its
+			// `tx_signatures` if it is first.
+			blip36_sign_funding_transaction(provider);
+			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
+			assert_eq!(none, None);
+			let wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
+			provider.node.handle_commitment_signed(wallet_id, &wallet_commit_sig);
+			check_added_monitors(provider, 1);
+			let funding_txo = expect_splice_commitments_signed_event(provider, &wallet_id);
+			assert_eq!(funding_txo.txid, funding_txid);
+			let mut msg_events = provider.node.get_and_clear_pending_msg_events();
+			assert_eq!(msg_events.len(), if wallet_is_first { 0 } else { 1 }, "{msg_events:?}");
+			provider_tx_signatures = msg_events.pop().map(|msg_event| match msg_event {
+				MessageSendEvent::SendTxSignatures { msg, .. } => msg,
+				msg_event => panic!("Unexpected event {msg_event:?}"),
+			});
+			// The wallet finds the provider's invalid.
+			corrupt_commitment_signed_signature(&mut provider_commit_sig);
+			let tx_abort = aborts_at_commitment_signed(wallet, provider_id, &provider_commit_sig);
+			(None, Some(tx_abort))
+		},
+		AtBoth => {
+			// Both sign before either has the other's `commitment_signed`, and each finds
+			// the other's invalid.
+			blip36_sign_funding_transaction(provider);
+			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
+			assert_eq!(none, None);
+			let mut wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
+			corrupt_commitment_signed_signature(&mut provider_commit_sig);
+			corrupt_commitment_signed_signature(&mut wallet_commit_sig);
+			let provider_tx_abort =
+				aborts_at_commitment_signed(provider, wallet_id, &wallet_commit_sig);
+			let wallet_tx_abort =
+				aborts_at_commitment_signed(wallet, provider_id, &provider_commit_sig);
+			(Some(provider_tx_abort), Some(wallet_tx_abort))
+		},
+	};
+	assert_eq!(provider_tx_abort.is_some(), provider_aborts);
+	assert_eq!(wallet_tx_abort.is_some(), wallet_aborts);
+
+	// Each side that aborted: its round is over at once and reported once. The provider's
+	// sale is gone and its coin is free, and nothing says the request was cancelled. The
+	// wallet's contribution is reported as failed: it had reserved no coin, so nothing is
+	// discarded. Nothing was stored for the round, nothing was broadcast, and the channel
+	// is as it was before the purchase.
+	if provider_aborts {
+		let reason = invalid.clone();
+		blip36_expect_sellers_round_failed(provider, &channel_id, &provider_contribution, reason);
+		blip36_assert_purchase_round_gone(
+			provider,
+			wallet,
+			channel_id,
+			funding_txid,
+			prev_funding_txid,
+			provider_balance,
+		);
+		assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+	}
+	if wallet_aborts {
+		let reason = invalid.clone();
+		blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+		blip36_assert_purchase_round_gone(
+			wallet,
+			provider,
+			channel_id,
+			funding_txid,
+			prev_funding_txid,
+			wallet_balance,
+		);
+		// The wallet's next splice would be a first one, not a replacement of the purchase.
+		let template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+		assert_eq!(template.min_rbf_feerate(), None);
+	}
+	// The other side, where it did not abort itself, is still signing the round.
+	if !provider_aborts {
+		let signing = blip36_being_signed(provider).unwrap();
+		assert_eq!((signing.we_signed, signing.they_signed), (true, case == AtBuyer));
+		assert_eq!(signing.sold, purchase);
+	}
+	if !wallet_aborts {
+		let signing = blip36_being_signed(wallet).unwrap();
+		assert_eq!((signing.we_signed, signing.they_signed), (true, case == AtSeller));
+		assert_eq!(signing.bought, purchase);
+	}
+	// The `tx_signatures` that were on their way are released by the side that had the
+	// other's valid `commitment_signed`, if it is the one to send first, and by no other.
+	// The side that aborted ignores them: it sends nothing, and broadcasts nothing. So
+	// one side's signatures at most ever left it, and the splice transaction, which needs
+	// both sides' signatures for the old funding output, cannot confirm.
+	assert_eq!(wallet_tx_signatures.is_some(), case == AtSeller && wallet_is_first);
+	assert_eq!(provider_tx_signatures.is_some(), case == AtBuyer && !wallet_is_first);
+	let wallet_released = wallet_tx_signatures.as_ref().map(|_| funding_txid);
+	let provider_released = provider_tx_signatures.as_ref().map(|_| funding_txid);
+	if let Some(tx_signatures) = wallet_tx_signatures.as_ref() {
+		provider.node.handle_tx_signatures(wallet_id, tx_signatures);
+	}
+	if let Some(tx_signatures) = provider_tx_signatures.as_ref() {
+		wallet.node.handle_tx_signatures(provider_id, tx_signatures);
+	}
+	for (node, aborted) in [(provider, provider_aborts), (wallet, wallet_aborts)] {
+		if aborted {
+			assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+			assert!(node.node.get_and_clear_pending_events().is_empty());
+			check_added_monitors(node, 0);
+		}
+		assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+	}
+
+	// The `tx_abort` reaches the other side, unless the disconnect comes first.
+	let provider_coin_failed = |reason: NegotiationFailureReason| {
+		blip36_expect_sellers_round_failed(provider, &channel_id, &provider_contribution, reason);
+	};
+	let aborted_by_peer =
+		|tx_abort: &msgs::TxAbort| NegotiationFailureReason::CounterpartyAborted {
+			msg: UntrustedString(tx_abort_data(tx_abort)),
+		};
+	// Why the side that aborted closes the channel in the end: its peer closed it on the
+	// `tx_abort` and said so, or, if that was lost in a restart, made it close with a
+	// `channel_reestablish` for a channel it no longer has.
+	let closed_by_peer = ClosureReason::CounterpartyForceClosed {
+		peer_msg: UntrustedString(
+			"Received tx_abort while awaiting tx_signatures exchange".to_owned(),
+		),
+	};
+	let closed_at_reestablish = ClosureReason::ProcessingError {
+		err: "Peer sent an invalid channel_reestablish to force close in a non-standard way"
+			.to_owned(),
+	};
+	let mut both_closed = false;
+	if after != Blip36AfterAbort::LostThenRestart {
+		match case {
+			AtSeller => {
+				// The wallet had committed the new funding: it closes the channel.
+				let tx_abort = provider_tx_abort.as_ref().unwrap();
+				wallet.node.handle_tx_abort(provider_id, tx_abort);
+				let error = blip36_error_on_tx_abort(wallet, &channel_id);
+				blip36_expect_closed_on_tx_abort(
+					wallet,
+					&channel_id,
+					&wallet_contribution,
+					wallet_released,
+				);
+				if after == Blip36AfterAbort::Delivered {
+					provider.node.handle_error(wallet_id, &error);
+					blip36_expect_closed_for(provider, &channel_id, closed_by_peer.clone());
+					both_closed = true;
+				}
+			},
+			AtBuyer => {
+				// The provider had committed the new funding: it closes the channel.
+				let tx_abort = wallet_tx_abort.as_ref().unwrap();
+				provider.node.handle_tx_abort(wallet_id, tx_abort);
+				let error = blip36_error_on_tx_abort(provider, &channel_id);
+				blip36_expect_closed_on_tx_abort(
+					provider,
+					&channel_id,
+					&provider_contribution,
+					provider_released,
+				);
+				if after == Blip36AfterAbort::Delivered {
+					wallet.node.handle_error(provider_id, &error);
+					blip36_expect_closed_for(wallet, &channel_id, closed_by_peer.clone());
+					both_closed = true;
+				}
+			},
+			AtSellerBeforeItSigned => {
+				// The wallet has committed nothing: it drops its round, reports it once,
+				// and answers.
+				let tx_abort = provider_tx_abort.as_ref().unwrap();
+				wallet.node.handle_tx_abort(provider_id, tx_abort);
+				let reason = aborted_by_peer(tx_abort);
+				blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+				let echo = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+				assert_eq!(tx_abort_data(&echo), "Acknowledged tx_abort");
+				check_added_monitors(wallet, 0);
+				blip36_assert_purchase_round_gone(
+					wallet,
+					provider,
+					channel_id,
+					funding_txid,
+					prev_funding_txid,
+					wallet_balance,
+				);
+				if after == Blip36AfterAbort::Delivered {
+					handle_tx_abort_for_dropped_splice(provider, wallet_id, &echo);
+				}
+			},
+			AtBuyerBeforeItSigned => {
+				// The provider has committed nothing: it drops its round and its sale,
+				// its coin is free, and it answers.
+				let tx_abort = wallet_tx_abort.as_ref().unwrap();
+				provider.node.handle_tx_abort(wallet_id, tx_abort);
+				provider_coin_failed(aborted_by_peer(tx_abort));
+				let echo = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
+				assert_eq!(tx_abort_data(&echo), "Acknowledged tx_abort");
+				check_added_monitors(provider, 0);
+				blip36_assert_purchase_round_gone(
+					provider,
+					wallet,
+					channel_id,
+					funding_txid,
+					prev_funding_txid,
+					provider_balance,
+				);
+				if after == Blip36AfterAbort::Delivered {
+					handle_tx_abort_for_dropped_splice(wallet, provider_id, &echo);
+				}
+			},
+			AtBoth => {
+				// Each has sent a `tx_abort` of its own, and does not answer the other's.
+				let tx_abort = wallet_tx_abort.as_ref().unwrap();
+				handle_tx_abort_for_dropped_splice(provider, wallet_id, tx_abort);
+				let tx_abort = provider_tx_abort.as_ref().unwrap();
+				handle_tx_abort_for_dropped_splice(wallet, provider_id, tx_abort);
+			},
+		}
+	}
+
+	// The disconnect that follows the warning. With a restart, each node that aborted
+	// starts again from what it had written right after its abort. Restarted or not, it
+	// reports nothing more for the round, which is still gone.
+	let restart = after != Blip36AfterAbort::Delivered;
+	let provider_ser = nodes[0].node.encode();
+	let provider_monitor = get_monitor!(nodes[0], channel_id).encode();
+	let wallet_ser = nodes[1].node.encode();
+	let wallet_monitor = get_monitor!(nodes[1], channel_id).encode();
+	nodes[0].node.peer_disconnected(wallet_id);
+	nodes[1].node.peer_disconnected(provider_id);
+	if restart && provider_aborts {
+		reload_node!(
+			nodes[0],
+			&provider_ser,
+			&[&provider_monitor],
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload
+		);
+		nodes[0].node.set_will_fund_rates(Some(blip36_will_fund_rates(blip36_funding_rate())));
+	}
+	if restart && wallet_aborts {
+		reload_node!(
+			nodes[1],
+			&wallet_ser,
+			&[&wallet_monitor],
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload
+		);
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	// What a side that closed the channel has broadcast is looked at further down.
+	let mut broadcast = [Vec::new(), Vec::new()];
+	for (idx, node) in [provider, wallet].into_iter().enumerate() {
+		assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+		assert!(node.node.get_and_clear_pending_events().is_empty());
+		check_added_monitors(node, 0);
+		broadcast[idx].extend(node.tx_broadcaster.txn_broadcast());
+	}
+	if !closes {
+		assert_eq!(broadcast, [vec![], vec![]]);
+	}
+	if !both_closed {
+		if provider_aborts {
+			blip36_assert_purchase_round_gone(
+				provider,
+				wallet,
+				channel_id,
+				funding_txid,
+				prev_funding_txid,
+				provider_balance,
+			);
+		}
+		if wallet_aborts {
+			blip36_assert_purchase_round_gone(
+				wallet,
+				provider,
+				channel_id,
+				funding_txid,
+				prev_funding_txid,
+				wallet_balance,
+			);
+		}
+	}
+
+	// The reconnection.
+	let provider_coin_failed = |reason: NegotiationFailureReason| {
+		blip36_expect_sellers_round_failed(provider, &channel_id, &provider_contribution, reason);
+	};
+	let forgotten = NegotiationFailureReason::CounterpartyAborted {
+		msg: UntrustedString(
+			"Signing was not completed for this funding transaction; it may be forgotten."
+				.to_owned(),
+		),
+	};
+	let lost = after == Blip36AfterAbort::LostThenRestart;
+	if !both_closed {
+		let reconnection = blip36_reconnect_by_hand(provider, wallet);
+		let named = (reconnection.provider_next_funding, reconnection.wallet_next_funding);
+		let sent = (reconnection.provider_sent, reconnection.wallet_sent);
+		match (case, lost) {
+			(AtSeller, false) => {
+				// The wallet has closed the channel and the provider has not heard. The
+				// wallet answers the provider's `channel_reestablish` with one that makes
+				// the provider close, and an `error` for a channel it does not have.
+				assert_eq!(named, (None, None));
+				let no_channel = "error (no such channel)";
+				assert_eq!(sent, (vec!["error"], vec!["channel_reestablish", no_channel]));
+				blip36_expect_closed_for(provider, &channel_id, closed_at_reestablish);
+			},
+			(AtSeller, true) => {
+				// The wallet still names the round, which it has the provider's
+				// `commitment_signed` for. The provider, which dropped it, sends
+				// `tx_abort`, and the wallet closes the channel.
+				assert_eq!(named, (None, Some(funding_txid)));
+				// The provider's `channel_ready` and `announcement_signatures`, sent
+				// with its `tx_abort`, then find no channel at the wallet.
+				let no_channel = "error (no such channel)";
+				assert_eq!(sent, (vec!["tx_abort"], vec!["error", no_channel, no_channel]));
+				blip36_expect_closed_on_tx_abort(
+					wallet,
+					&channel_id,
+					&wallet_contribution,
+					wallet_released,
+				);
+				blip36_expect_closed_for(provider, &channel_id, closed_by_peer);
+			},
+			(AtBuyer, false) => {
+				// The same, the other way round.
+				assert_eq!(named, (None, None));
+				let no_channel = "error (no such channel)";
+				assert_eq!(sent, (vec!["channel_reestablish", no_channel], vec!["error"]));
+				blip36_expect_closed_for(wallet, &channel_id, closed_at_reestablish);
+			},
+			(AtBuyer, true) => {
+				assert_eq!(named, (Some(funding_txid), None));
+				let no_channel = "error (no such channel)";
+				assert_eq!(sent, (vec!["error", no_channel, no_channel], vec!["tx_abort"]));
+				// The same, the other way round.
+				blip36_expect_closed_on_tx_abort(
+					provider,
+					&channel_id,
+					&provider_contribution,
+					provider_released,
+				);
+				blip36_expect_closed_for(wallet, &channel_id, closed_by_peer);
+			},
+			(AtSellerBeforeItSigned, true) => {
+				// The wallet still names the round, and asks for the provider's
+				// `commitment_signed`. The provider, which dropped it, sends `tx_abort`;
+				// the wallet has committed nothing, drops its round and answers.
+				assert_eq!(named, (None, Some(funding_txid)));
+				assert_eq!(sent, (vec!["tx_abort"], vec!["tx_abort"]));
+				let reason = forgotten.clone();
+				blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+			},
+			(AtBuyerBeforeItSigned, true) => {
+				// The same, the other way round: the provider's round, sale and coin are
+				// free at the wallet's `tx_abort`.
+				assert_eq!(named, (Some(funding_txid), None));
+				assert_eq!(sent, (vec!["tx_abort"], vec!["tx_abort"]));
+				provider_coin_failed(forgotten.clone());
+			},
+			(AtSellerBeforeItSigned, false) | (AtBuyerBeforeItSigned, false) | (AtBoth, _) => {
+				// Neither side names the round, and nothing is sent for it.
+				assert_eq!(named, (None, None));
+				assert_eq!(sent, (vec![], vec![]));
+			},
+		}
+	}
+
+	if closes {
+		// Both sides have closed the channel. The splice transaction was never complete:
+		// the side that aborted released no `tx_signatures`, and it ignored those of its
+		// peer. All a side holds is its commitment transaction on the old funding. On the
+		// anchor channels of these tests it waits there for its fee to be bumped, and is
+		// broadcast at once only by a wallet with no balance, which has no anchor to bump
+		// it with. Nothing else was broadcast.
+		let mut commit_txn = Vec::new();
+		for (idx, node) in [provider, wallet].into_iter().enumerate() {
+			assert!(node.node.list_channels().is_empty());
+			let mut commit_tx = get_local_commitment_txn!(node, channel_id);
+			assert_eq!(commit_tx.len(), 1);
+			let commit_tx = commit_tx.remove(0);
+			assert_eq!(commit_tx.input.len(), 1);
+			assert_eq!(commit_tx.input[0].previous_output, prev_funding.into_bitcoin_outpoint());
+			broadcast[idx].extend(node.tx_broadcaster.txn_broadcast());
+			let broadcast_txids =
+				broadcast[idx].iter().map(|tx| tx.compute_txid()).collect::<Vec<_>>();
+			let wallet_with_no_balance = idx == 1 && wallet_msat == 0;
+			let expected =
+				if wallet_with_no_balance { vec![commit_tx.compute_txid()] } else { vec![] };
+			assert_eq!(broadcast_txids, expected);
+			commit_txn.push(commit_tx);
+		}
+		// The commitment transaction that confirms, the wallet's if it was broadcast and
+		// else that of the side that closed first, pays the wallet its balance, and
+		// leaves each side with what it could have claimed on chain before the purchase:
+		// its balance, less the commitment's fee and anchors for the provider, which
+		// opened the channel. The purchase moved nothing.
+		let closer = if case == AtSeller { 1 } else { 0 };
+		let confirmed = if wallet_msat == 0 { &commit_txn[1] } else { &commit_txn[closer] };
+		let pays_wallet =
+			confirmed.output.iter().filter(|output| output.value.to_sat() == wallet_msat / 1_000);
+		assert_eq!(pays_wallet.count(), if wallet_msat == 0 { 0 } else { 1 });
+		mine_transaction(provider, confirmed);
+		mine_transaction(wallet, confirmed);
+		assert_eq!(blip36_claimable_sats(provider), provider_claimable);
+		assert_eq!(blip36_claimable_sats(wallet), wallet_claimable);
+		for node in [provider, wallet] {
+			assert!(node.node.get_and_clear_pending_events().is_empty());
+			check_added_monitors(node, 0);
+		}
+		return;
+	}
+
+	// The channel is kept: on its old funding, with no round, no sale and each side's
+	// balance as before the purchase; nothing more is reported, stored or broadcast.
+	for (node, peer, balance) in
+		[(provider, wallet, provider_balance), (wallet, provider, wallet_balance)]
+	{
+		assert!(node.node.get_and_clear_pending_events().is_empty());
+		check_added_monitors(node, 0);
+		blip36_assert_purchase_round_gone(
+			node,
+			peer,
+			channel_id,
+			funding_txid,
+			prev_funding_txid,
+			balance,
+		);
+	}
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+	assert_eq!(blip36_claimable_sats(provider), provider_claimable);
+	assert_eq!(blip36_claimable_sats(wallet), wallet_claimable);
+
+	// A new purchase on the same channel: the wallet's new contribution is taken (the
+	// refusal of any contribution while a purchase is not locked ended with the round),
+	// the provider sells again, and the purchase locks with no block mined. The wallet's
+	// balance is down by its share of the fee and the provider's up by what it added, to
+	// the sat, and payments flow (`blip36_assert_purchase_locks`).
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	assert_eq!(handshake.splice_ack.funding_contribution_satoshis as u64, provider_added);
+	let added = blip36_assert_purchase_locks(provider, wallet, channel_id, &handshake, signs_first);
+	assert_eq!(added, provider_added);
+	assert_eq!(
+		wallet.node.list_channels()[0].channel_value_satoshis,
+		100_000 - wallet_fee + provider_added
+	);
+}
