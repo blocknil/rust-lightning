@@ -971,14 +971,11 @@ pub(super) struct FundingRequest {
 	pub(super) request: RequestFunds,
 	/// The least the counterparty must add for us to go on with the splice.
 	pub(super) min_funding_sats: u64,
-	/// The most the counterparty may add for us to go on with the splice.
-	pub(super) max_funding_sats: u64,
 }
 
 impl_writeable_tlv_based!(FundingRequest, {
 	(1, request, required),
 	(3, min_funding_sats, required),
-	(5, max_funding_sats, required),
 });
 
 /// Removes from `inputs` and `outputs` any that overlap with `existing_inputs`/`existing_outputs`.
@@ -1547,15 +1544,9 @@ impl FundingContribution {
 	/// `min_funding_sats` is the least the counterparty must add: liquidity ads lets a seller
 	/// fund less than was requested, and we abort the splice if it funds less than this.
 	///
-	/// `max_funding_sats` is the most the counterparty may add, and we abort the splice if it
-	/// adds more. Liquidity ads lets a seller add more than was requested too, and the fee is
-	/// computed on the smaller of the amount requested and the amount added, so more costs
-	/// no more. But what is added raises the channel's value, and with it the reserve we must
-	/// hold: this bounds what "more" may do to our reserve. It is at least
-	/// `request.requested_sats`; a seller may add a few sats more than it was asked for, as
-	/// its fee estimate rounds, so leave it that room.
-	///
-	/// Neither bound is sent to the counterparty.
+	/// There is no bound on the other side: liquidity ads lets a seller add more than was
+	/// requested, up to the most its rate is offered for, and the fee is computed on the
+	/// smaller of the amount requested and the amount added, so more costs no more.
 	///
 	/// Only a contribution built with [`FundingTemplate::fee_only`] or
 	/// [`FundingTemplate::nothing`] can carry a request: a seller refuses a buyer that adds
@@ -1576,12 +1567,11 @@ impl FundingContribution {
 	///   empty, names a hash twice, or is longer than
 	///   [`MAX_FUNDING_REQUEST_PAYMENT_HASHES`];
 	/// - `request.requested_sats` is zero or outside the range of `request.funding_rate`;
-	/// - `min_funding_sats` is zero or above `request.requested_sats`;
-	/// - `max_funding_sats` is below `request.requested_sats`.
+	/// - `min_funding_sats` is zero or above `request.requested_sats`.
 	///
 	/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
 	pub fn with_funding_request(
-		mut self, request: RequestFunds, min_funding_sats: u64, max_funding_sats: u64,
+		mut self, request: RequestFunds, min_funding_sats: u64,
 	) -> Result<Self, FundingContributionError> {
 		if !self.is_fee_only() {
 			return Err(FundingContributionError::InvalidFundingRequest);
@@ -1611,11 +1601,7 @@ impl FundingContribution {
 		if min_funding_sats == 0 || min_funding_sats > request.requested_sats {
 			return Err(FundingContributionError::InvalidFundingRequest);
 		}
-		// Blocknil patch (bLIP-36 6/6): the ceiling is no lower than what we ask for.
-		if max_funding_sats < request.requested_sats {
-			return Err(FundingContributionError::InvalidFundingRequest);
-		}
-		self.funding_request = Some(FundingRequest { request, min_funding_sats, max_funding_sats });
+		self.funding_request = Some(FundingRequest { request, min_funding_sats });
 		Ok(self)
 	}
 
@@ -1629,12 +1615,6 @@ impl FundingContribution {
 	/// contribution carries, if it carries one. See [`Self::with_funding_request`].
 	pub fn min_funding_sats(&self) -> Option<u64> {
 		self.funding_request.as_ref().map(|funding_request| funding_request.min_funding_sats)
-	}
-
-	/// Blocknil patch (bLIP-36 6/6): the most the counterparty may add for the request this
-	/// contribution carries, if it carries one. See [`Self::with_funding_request`].
-	pub fn max_funding_sats(&self) -> Option<u64> {
-		self.funding_request.as_ref().map(|funding_request| funding_request.max_funding_sats)
 	}
 
 	/// Blocknil patch (bLIP-36 5/6): whether this contribution adds nothing at all, not even a

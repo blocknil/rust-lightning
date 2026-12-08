@@ -15634,10 +15634,7 @@ where
 		// the funding output those build.
 		let funding_request =
 			pending_splice.negotiation_contribution.as_ref().and_then(|contribution| {
-				let request = contribution.funding_request()?;
-				let min_funding_sats = contribution.min_funding_sats()?;
-				let max_funding_sats = contribution.max_funding_sats()?;
-				Some((request, min_funding_sats, max_funding_sats))
+				contribution.funding_request().zip(contribution.min_funding_sats())
 			});
 		let not_met =
 			|reason: String| ChannelError::Abort(AbortReason::FundingRequestNotMet(reason));
@@ -15649,12 +15646,18 @@ where
 			(Some(_), None) => {
 				return Err(not_met("funds were requested and no will_fund was sent".to_owned()));
 			},
-			(Some((request, min_funding_sats, max_funding_sats)), Some(will_fund)) => {
+			(Some((request, min_funding_sats)), Some(will_fund)) => {
 				// The amount the counterparty adds: above zero and one the rate is offered for,
-				// at least the least we asked for, and at most the most we take. The fee is
-				// computed on the smaller of the amount requested and the amount added, so
-				// neither a smaller amount nor a larger one costs more; the ceiling is for our
-				// reserve, which grows with the channel's value.
+				// and at least the least we asked for. The fee is computed on the smaller of
+				// the amount requested and the amount added, so neither a smaller amount nor a
+				// larger one costs more.
+				//
+				// There is no upper bound of our own. The review of these checks asked for
+				// one; it is not built, because liquidity ads lets the seller add more: it
+				// "MAY set `funding_satoshis` less or more than `requested_sats`" (bolts#1153,
+				// 02-peer-protocol.md), and names only an amount "smaller than requested" as a
+				// reason for the buyer to fail. The rate's own maximum, checked here, is the
+				// bound the spec gives. Accepted by Esra, 2026-12-08 (stage F design, 10 V).
 				Self::check_sold_funding(
 					self.context.channel_id,
 					their_funding_contribution,
@@ -15667,12 +15670,6 @@ where
 					return Err(not_met(format!(
 						"the counterparty adds {} sats, less than the {} sats needed",
 						their_funding_sats, min_funding_sats,
-					)));
-				}
-				if their_funding_sats > max_funding_sats {
-					return Err(not_met(format!(
-						"the counterparty adds {} sats, more than the {} sats allowed",
-						their_funding_sats, max_funding_sats,
 					)));
 				}
 				Some((request, will_fund))
