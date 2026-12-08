@@ -252,6 +252,11 @@ pub enum NegotiationFailureReason {
 	/// once that splice has locked or failed), or still queued when the counterparty started a
 	/// splice or a replacement of one itself.
 	///
+	/// Blocknil patch (bLIP-36 6/6): also the reason for any contribution handed in while a
+	/// splice of ours that carries a request for funds
+	/// ([`FundingContribution::with_funding_request`]) is negotiated and not locked: that
+	/// splice is not replaced. Build a new contribution once it has locked.
+	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	CannotInitiateRbf,

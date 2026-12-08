@@ -14113,6 +14113,30 @@ where
 			));
 		}
 
+		// Blocknil patch (bLIP-36 6/6): while a splice of ours that buys funds is negotiated
+		// and not locked, no other contribution is taken. It could only replace that splice
+		// (or wait for it), and liquidity ads has the sender of `tx_init_rbf` carry
+		// `request_funding` when the transaction it replaces had one: "MUST fail the
+		// negotiation" is the recipient's side of that rule. Replacing a purchase with its
+		// request is stage G; until then the purchase is left to lock. The refusal releases
+		// what the contribution reserved, like the others here.
+		let purchase_pending = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.latest_contribution())
+			.is_some_and(|latest| latest.funding_request().is_some());
+		if purchase_pending {
+			log_info!(
+				logger,
+				"Channel {} refusing a funding contribution while a purchase of funds is not locked",
+				self.context.channel_id(),
+			);
+			return Err(QuiescentError::FailSplice(
+				SpliceFundingFailed::from_contribution(contribution),
+				NegotiationFailureReason::CannotInitiateRbf,
+			));
+		}
+
 		// A contribution that only pays our share of the fee is a decision to pay for one splice,
 		// started now. Anything that would keep it for later would spend that fee later, on
 		// something its caller did not decide, so it is refused instead:
