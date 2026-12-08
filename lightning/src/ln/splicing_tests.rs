@@ -195,6 +195,24 @@ fn assert_min_funding_error<'a, 'b, 'c>(
 	);
 }
 
+/// The node, which started a splice round and aborted it when the counterparty's answer failed
+/// its checks, has reported its contribution as failed, with the reason it aborted for.
+#[cfg(test)]
+fn expect_initiator_abort_reported<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, abort_reason: &str) {
+	let events = node.node.get_and_clear_pending_events();
+	match events.last() {
+		Some(Event::SpliceNegotiationFailed {
+			reason: NegotiationFailureReason::NegotiationError { msg },
+			..
+		}) => assert!(msg.contains(abort_reason), "{msg}"),
+		other => panic!("Expected SpliceNegotiationFailed, got {other:?}"),
+	}
+	assert!(
+		events[..events.len() - 1].iter().all(|e| matches!(e, Event::DiscardFunding { .. })),
+		"{events:?}"
+	);
+}
+
 #[cfg(test)]
 fn tx_abort_data(msg: &msgs::TxAbort) -> String {
 	String::from_utf8(msg.data.clone()).expect("tx_abort data should be valid UTF-8")
@@ -1820,6 +1838,8 @@ fn test_min_funding_satoshis_rejects_splice_ack_with_negative_counterparty_contr
 	assert!(splice_ack.funding_contribution_satoshis < 0);
 	nodes[0].node.handle_splice_ack(node_id_1, &splice_ack);
 	assert_min_funding_error(&nodes[0], node_id_1, min_funding_satoshis);
+	// Blocknil patch (Fix F7): the initiator's round ends with its `tx_abort`.
+	expect_initiator_abort_reported(&nodes[0], "min_funding_satoshis");
 }
 
 #[test]
@@ -1919,6 +1939,8 @@ fn test_min_funding_satoshis_rejects_tx_ack_rbf_with_negative_counterparty_contr
 	assert!(tx_ack_rbf.funding_output_contribution.unwrap() < 0);
 	nodes[0].node.handle_tx_ack_rbf(node_id_1, &tx_ack_rbf);
 	assert_min_funding_error(&nodes[0], node_id_1, min_funding_satoshis);
+	// Blocknil patch (Fix F7): the initiator's round ends with its `tx_abort`.
+	expect_initiator_abort_reported(&nodes[0], "min_funding_satoshis");
 }
 
 #[test]
@@ -23030,9 +23052,10 @@ fn blip36_fee_only_refused_by_provider_under_new_reserve() {
 fn blip36_fee_only_aborted_by_wallet_at_splice_ack_under_new_reserve() {
 	// F1 test 8. The same check at the wallet, when `splice_ack` tells it what the provider
 	// adds: a `splice_ack` rewritten to add 110,000 sats makes the wallet send `tx_abort`. The
-	// wallet reports its contribution failed when the provider's echo arrives (as aborted by
-	// the counterparty), and answers that echo once more; the provider, with no round left,
-	// ignores that. The channel is usable.
+	// wallet's round ends there (Fix F7; before it, the wallet waited for the provider's echo,
+	// reported it as the provider's abort and answered it once more): its contribution is
+	// reported as failed with the wallet's own reason, and the echo ends the exchange. The
+	// channel is usable.
 	//
 	// On a zero-reserve channel the same `splice_ack` is accepted.
 	do_blip36_fee_only_under_new_reserve(Blip36Reserve::OnePercent, true);
@@ -23128,23 +23151,25 @@ fn do_blip36_fee_only_under_new_reserve(reserve: Blip36Reserve, at_splice_ack: b
 				abort_reason.contains("Our post-splice channel balance 0.00001848 BTC is smaller than their selected v2 reserve 0.00002098 BTC"),
 				"{abort_reason}"
 			);
-			assert!(wallet.node.get_and_clear_pending_events().is_empty());
+			// Its round ends there (Fix F7), reported with its own reason.
+			let reason = NegotiationFailureReason::NegotiationError {
+				msg: format!("Abort: {abort_reason}"),
+			};
+			blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+			assert_eq!(
+				blip36_quiescence(wallet, provider, &channel_id),
+				ChannelQuiescence::NotQuiescent
+			);
 
 			// The provider, which added nothing, drops the round and echoes.
 			provider.node.handle_tx_abort(wallet_id, &tx_abort);
 			assert!(provider.node.get_and_clear_pending_events().is_empty());
 			let tx_abort_echo = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
 
-			// The wallet's round ends with the echo, which it takes for the provider's abort.
+			// The echo is the end: the wallet answers nothing and raises nothing.
 			wallet.node.handle_tx_abort(provider_id, &tx_abort_echo);
-			let reason = NegotiationFailureReason::CounterpartyAborted {
-				msg: UntrustedString(tx_abort_data(&tx_abort_echo)),
-			};
-			blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
-			let tx_abort_again = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
-			provider.node.handle_tx_abort(wallet_id, &tx_abort_again);
-			assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
-			assert!(provider.node.get_and_clear_pending_events().is_empty());
+			assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+			assert!(wallet.node.get_and_clear_pending_events().is_empty());
 		},
 		(Blip36Reserve::Zero, _) => {
 			// Accepted: the provider answers `splice_ack`, and the wallet goes on to build the
@@ -27084,4 +27109,223 @@ fn blip36_nothing_with_request_refused_while_a_splice_is_pending() {
 	blip36_expect_splice_locked(provider, wallet, &signed.splice_tx, prev_funding_txid);
 	blip36_assert_starts_nothing(wallet);
 	blip36_assert_payments_flow(provider, wallet);
+}
+
+// bLIP-36 stage F, step F7: an initiator that aborts at `splice_ack`.
+
+/// What follows the `tx_abort` an initiator sent at `splice_ack` or `tx_ack_rbf`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blip36AfterAbortAtAck {
+	/// The acceptor's echo arrives.
+	Echo,
+	/// The initiator hands in a new contribution before the echo arrives.
+	SecondAttempt,
+	/// The connection drops before the echo arrives.
+	Disconnect,
+}
+
+#[test]
+fn blip36_initiator_that_aborts_at_splice_ack_resets_its_round() {
+	// Fix F7, for any splice (no purchase here). An initiator whose checks of `splice_ack`
+	// fail sends `tx_abort`, and its round ends there: the failure is reported at once with
+	// its own reason, the channel leaves quiescence, and a new splice can be started.
+	//
+	// Before the fix (shown by this test as first written, against the code as it was): the
+	// initiator sent `tx_abort` and raised nothing; it stayed quiescent with the round in
+	// place; `splice_channel` refused a second attempt ("cannot be spliced as one is
+	// currently being negotiated"); the echo ended the round as `CounterpartyAborted` with
+	// the text "Acknowledged tx_abort" and a second `tx_abort` went out; with no echo the
+	// channel stayed quiescent until the disconnect, which reported `PeerDisconnected`.
+	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::Echo);
+	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::SecondAttempt);
+	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::Disconnect);
+}
+
+#[test]
+fn blip36_initiator_that_aborts_at_tx_ack_rbf_resets_its_round() {
+	// Fix F7. The same for the initiator of a replacement whose checks of `tx_ack_rbf` fail:
+	// the replacement's round ends with its `tx_abort`, and the splice it was to replace is
+	// still pending.
+	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::Echo);
+	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::SecondAttempt);
+	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::Disconnect);
+}
+
+#[cfg(test)]
+fn do_blip36_initiator_aborts_at_ack(rbf: bool, after: Blip36AfterAbortAtAck) {
+	// Node 0 starts a splice-in (or the replacement of one), and the answer it gets is
+	// rewritten to take out more than node 1 has, which fails node 0's checks.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (initiator, acceptor) = (&nodes[0], &nodes[1]);
+	let initiator_id = initiator.node.get_our_node_id();
+	let acceptor_id = acceptor.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+	let balance_before = blip36_balance_msat(initiator, acceptor, channel_id);
+
+	let first_splice_tx = rbf.then(|| {
+		let first =
+			do_initiate_splice_in(initiator, acceptor, channel_id, Amount::from_sat(20_000));
+		splice_channel(initiator, acceptor, channel_id, first).0
+	});
+	let contribution = if rbf {
+		let template = initiator.node.splice_channel(&channel_id, &acceptor_id).unwrap();
+		let rbf_feerate = template.min_rbf_feerate().unwrap();
+		do_initiate_rbf_splice_in(initiator, acceptor, channel_id, rbf_feerate)
+	} else {
+		do_initiate_splice_in(initiator, acceptor, channel_id, Amount::from_sat(50_000))
+	};
+	let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, acceptor_id);
+	acceptor.node.handle_stfu(initiator_id, &stfu);
+	let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, initiator_id);
+	initiator.node.handle_stfu(acceptor_id, &stfu);
+	if rbf {
+		let tx_init_rbf = get_event_msg!(initiator, MessageSendEvent::SendTxInitRbf, acceptor_id);
+		acceptor.node.handle_tx_init_rbf(initiator_id, &tx_init_rbf);
+		let mut tx_ack_rbf = get_event_msg!(acceptor, MessageSendEvent::SendTxAckRbf, initiator_id);
+		tx_ack_rbf.funding_output_contribution = Some(-90_000);
+		initiator.node.handle_tx_ack_rbf(acceptor_id, &tx_ack_rbf);
+	} else {
+		let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, acceptor_id);
+		acceptor.node.handle_splice_init(initiator_id, &splice_init);
+		let mut splice_ack =
+			get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, initiator_id);
+		splice_ack.funding_contribution_satoshis = -90_000;
+		initiator.node.handle_splice_ack(acceptor_id, &splice_ack);
+	}
+
+	// The initiator aborts, and its round is over: one `tx_abort` with its reason, the
+	// failure reported with the same reason, no quiescence, no round.
+	let tx_abort = get_event_msg!(initiator, MessageSendEvent::SendTxAbort, acceptor_id);
+	let abort_reason = tx_abort_data(&tx_abort);
+	assert!(
+		abort_reason.starts_with("Invalid contribution: Their contribution candidate -90000sat"),
+		"{abort_reason}"
+	);
+	// A replacement's coin and change are the pending splice's too, so only a first round
+	// has funding to discard.
+	let events = initiator.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), if rbf { 1 } else { 2 }, "{events:?}");
+	if !rbf {
+		assert!(matches!(events[0], Event::DiscardFunding { .. }), "{events:?}");
+	}
+	match events.last().unwrap() {
+		Event::SpliceNegotiationFailed {
+			reason: NegotiationFailureReason::NegotiationError { msg },
+			contribution: failed,
+			..
+		} => {
+			assert_eq!(msg, &format!("Abort: {abort_reason}"));
+			let failed = failed.as_ref().map(|failed| failed.contribution());
+			assert_eq!(failed, Some(&contribution));
+		},
+		other => panic!("Expected SpliceNegotiationFailed, got {other:?}"),
+	}
+	assert_eq!(
+		blip36_quiescence(initiator, acceptor, &channel_id),
+		ChannelQuiescence::NotQuiescent
+	);
+	// A replacement's failure leaves the splice it was to replace pending.
+	assert_eq!(initiator.node.list_channels()[0].splice_details.is_some(), rbf);
+	check_added_monitors(initiator, 0);
+
+	// The acceptor drops its round and echoes.
+	let acceptor_echoes = || {
+		acceptor.node.handle_tx_abort(initiator_id, &tx_abort);
+		assert!(acceptor.node.get_and_clear_pending_events().is_empty());
+		get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, initiator_id)
+	};
+	// The echo is the end for the initiator: nothing is sent for it, nothing raised.
+	let initiator_takes_echo = |echo: &msgs::TxAbort| {
+		initiator.node.handle_tx_abort(acceptor_id, echo);
+		assert!(initiator.node.get_and_clear_pending_events().is_empty());
+	};
+	match after {
+		Blip36AfterAbortAtAck::Echo => {
+			let echo = acceptor_echoes();
+			initiator_takes_echo(&echo);
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+		},
+		Blip36AfterAbortAtAck::SecondAttempt => {
+			// A new contribution is taken at once, and its `stfu` follows our `tx_abort` on
+			// the wire. The echo, which arrives first, doesn't touch it.
+			let second = if rbf {
+				let template = initiator.node.splice_channel(&channel_id, &acceptor_id).unwrap();
+				let rbf_feerate = template.min_rbf_feerate().unwrap();
+				do_initiate_rbf_splice_in(initiator, acceptor, channel_id, rbf_feerate)
+			} else {
+				do_initiate_splice_in(initiator, acceptor, channel_id, Amount::from_sat(20_000))
+			};
+			let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, acceptor_id);
+			let echo = acceptor_echoes();
+			initiator_takes_echo(&echo);
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+			acceptor.node.handle_stfu(initiator_id, &stfu);
+			let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, initiator_id);
+			initiator.node.handle_stfu(acceptor_id, &stfu);
+			// The second attempt is under way; it is called off here.
+			let msg_events = initiator.node.get_and_clear_pending_msg_events();
+			assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+			match &msg_events[0] {
+				MessageSendEvent::SendSpliceInit { msg, .. } => {
+					assert!(!rbf);
+					acceptor.node.handle_splice_init(initiator_id, msg);
+					let _ = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, initiator_id);
+				},
+				MessageSendEvent::SendTxInitRbf { msg, .. } => {
+					assert!(rbf);
+					acceptor.node.handle_tx_init_rbf(initiator_id, msg);
+					let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxAckRbf, initiator_id);
+				},
+				other => panic!("Unexpected event {other:?}"),
+			}
+			initiator.node.cancel_funding_contributed(&channel_id, &acceptor_id).unwrap();
+			let events = initiator.node.get_and_clear_pending_events();
+			assert_eq!(events.len(), if rbf { 1 } else { 2 }, "{events:?}");
+			match events.last().unwrap() {
+				Event::SpliceNegotiationFailed { contribution: failed, .. } => {
+					let failed = failed.as_ref().map(|failed| failed.contribution());
+					assert_eq!(failed, Some(&second));
+				},
+				other => panic!("Expected SpliceNegotiationFailed, got {other:?}"),
+			}
+			let tx_abort = get_event_msg!(initiator, MessageSendEvent::SendTxAbort, acceptor_id);
+			acceptor.node.handle_tx_abort(initiator_id, &tx_abort);
+			let echo = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, initiator_id);
+			initiator_takes_echo(&echo);
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+		},
+		Blip36AfterAbortAtAck::Disconnect => {
+			// The failure was reported when we aborted: the disconnect has nothing to add.
+			initiator.node.peer_disconnected(acceptor_id);
+			acceptor.node.peer_disconnected(initiator_id);
+			assert!(initiator.node.get_and_clear_pending_events().is_empty());
+			assert!(acceptor.node.get_and_clear_pending_events().is_empty());
+			let mut reconnect_args = ReconnectArgs::new(initiator, acceptor);
+			reconnect_args.send_channel_ready = (!rbf, !rbf);
+			reconnect_args.send_announcement_sigs = (true, true);
+			reconnect_nodes(reconnect_args);
+		},
+	}
+
+	for node in [initiator, acceptor] {
+		let peer = if node.node.get_our_node_id() == initiator_id { acceptor } else { initiator };
+		assert_eq!(blip36_quiescence(node, peer, &channel_id), ChannelQuiescence::NotQuiescent);
+		assert_eq!(node.node.list_channels()[0].splice_details.is_some(), rbf);
+		let msg_events = node.node.get_and_clear_pending_msg_events();
+		assert!(msg_events.is_empty(), "{msg_events:?}");
+	}
+	if let Some(first_splice_tx) = first_splice_tx {
+		// The splice that was to be replaced locks as if nothing had been tried.
+		mine_transaction(initiator, &first_splice_tx);
+		mine_transaction(acceptor, &first_splice_tx);
+		let locked = lock_splice_after_blocks(initiator, acceptor, ANTI_REORG_DELAY - 1);
+		assert!(locked.stfu.is_none());
+	} else {
+		assert_eq!(blip36_balance_msat(initiator, acceptor, channel_id), balance_before);
+	}
+	blip36_assert_payments_flow(initiator, acceptor);
 }

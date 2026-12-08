@@ -15371,6 +15371,26 @@ where
 		})
 	}
 
+	/// Blocknil patch (Fix F7): the error for a `splice_ack` or `tx_ack_rbf` that fails our
+	/// checks. When the error aborts the negotiation (we send `tx_abort`), the round we started
+	/// ends here: its state is reset, the quiescence ends, and our contribution is returned to
+	/// be reported as failed, as for an abort at any later step of the negotiation.
+	///
+	/// Before, the round was kept and the channel stayed quiescent until the counterparty's
+	/// echo of our `tx_abort`. That echo was then taken for an abort of the counterparty's:
+	/// the failure was reported as `CounterpartyAborted` with the echo's text in place of our
+	/// own reason, and a second `tx_abort` went out. And with no echo the channel stayed
+	/// quiescent, relaying nothing, until the disconnect.
+	fn initiator_ack_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
+		if !matches!(err, ChannelError::Abort(_)) {
+			return InteractiveTxMsgError::new(err, None);
+		}
+		debug_assert!(self.should_reset_pending_splice_state(true));
+		let (splice_funding_failed, splice_funding_negotiated) = self.reset_pending_splice_state();
+		debug_assert!(splice_funding_negotiated.is_none());
+		InteractiveTxMsgError::new(err, splice_funding_failed)
+	}
+
 	fn validate_tx_ack_rbf(
 		&self, msg: &msgs::TxAckRbf, min_funding_satoshis: u64,
 	) -> Result<FundingScope, ChannelError> {
@@ -15411,8 +15431,10 @@ where
 	pub(crate) fn tx_ack_rbf<ES: EntropySource, L: Logger>(
 		&mut self, msg: &msgs::TxAckRbf, entropy_source: &ES, holder_node_id: &PublicKey,
 		min_funding_satoshis: u64, logger: &L,
-	) -> Result<Option<InteractiveTxMessageSend>, ChannelError> {
-		let rbf_funding = self.validate_tx_ack_rbf(msg, min_funding_satoshis)?;
+	) -> Result<Option<InteractiveTxMessageSend>, InteractiveTxMsgError> {
+		let rbf_funding = self
+			.validate_tx_ack_rbf(msg, min_funding_satoshis)
+			.map_err(|e| self.initiator_ack_err(e))?;
 
 		log_info!(
 			logger,
@@ -15444,8 +15466,10 @@ where
 	pub(crate) fn splice_ack<ES: EntropySource, L: Logger>(
 		&mut self, msg: &msgs::SpliceAck, entropy_source: &ES, holder_node_id: &PublicKey,
 		min_funding_satoshis: u64, logger: &L,
-	) -> Result<Option<InteractiveTxMessageSend>, ChannelError> {
-		let splice_funding = self.validate_splice_ack(msg, min_funding_satoshis)?;
+	) -> Result<Option<InteractiveTxMessageSend>, InteractiveTxMsgError> {
+		let splice_funding = self
+			.validate_splice_ack(msg, min_funding_satoshis)
+			.map_err(|e| self.initiator_ack_err(e))?;
 
 		log_info!(
 			logger,
