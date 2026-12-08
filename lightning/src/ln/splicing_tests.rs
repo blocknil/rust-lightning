@@ -23437,8 +23437,8 @@ fn blip36_request_funds() -> crate::ln::liquidity_ads::RequestFunds {
 	}
 }
 
-/// The wallet starts a fee-only splice, the two nodes become quiescent, and the wallet's
-/// `splice_init` is returned with [`blip36_request_funds`] added to it, not yet delivered. If
+/// The wallet starts a fee-only splice that asks for [`blip36_request_funds`], the two nodes
+/// become quiescent, and the wallet's `splice_init` is returned, not yet delivered. If
 /// `provider_adds` is set, the provider has queued a splice-in of that amount of its own. Returns
 /// the wallet's contribution, the provider's if it queued one, and the message.
 #[cfg(test)]
@@ -23446,11 +23446,18 @@ fn blip36_splice_init_with_request<'a, 'b, 'c, 'd>(
 	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
 	provider_adds: Option<Amount>,
 ) -> (FundingContribution, Option<FundingContribution>, msgs::SpliceInit) {
-	let wallet_contribution = blip36_queue_fee_only(wallet, provider, channel_id, None);
-	let (provider_contribution, mut splice_init) =
+	let request = blip36_request_funds();
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_contribution = blip36_build_fee_only(wallet, provider, channel_id)
+		.with_funding_request(request.clone(), request.requested_sats)
+		.unwrap();
+	wallet
+		.node
+		.funding_contributed(&channel_id, &provider_id, wallet_contribution.clone(), None)
+		.unwrap();
+	let (provider_contribution, splice_init) =
 		blip36_quiesce_to_splice_init(provider, wallet, channel_id, provider_adds);
-	assert!(splice_init.request_funding.is_none());
-	splice_init.request_funding = Some(blip36_request_funds());
+	assert_eq!(splice_init.request_funding, Some(request));
 	(wallet_contribution, provider_contribution, splice_init)
 }
 
@@ -25883,7 +25890,8 @@ fn blip36_splice_funding_request_cancelled_event_round_trips() {
 // bLIP-36 stage F, step F5: a buyer that pays with type 128 (`from_future_htlc`) may add
 // nothing; the seller covers it; the fee is checked on the whole transaction.
 
-/// The wallet hands in a contribution of nothing at all, for a splice at `feerate`.
+/// The wallet hands in a contribution of nothing at all that asks for
+/// [`blip36_request_funds`], for a splice at `feerate`.
 #[cfg(test)]
 fn blip36_queue_nothing<'a, 'b, 'c, 'd>(
 	wallet: &'a Node<'b, 'c, 'd>, provider: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
@@ -25891,14 +25899,19 @@ fn blip36_queue_nothing<'a, 'b, 'c, 'd>(
 ) -> FundingContribution {
 	let provider_id = provider.node.get_our_node_id();
 	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
-	let contribution = funding_template.nothing(feerate).unwrap();
+	let request = blip36_request_funds();
+	let contribution = funding_template
+		.nothing(feerate)
+		.unwrap()
+		.with_funding_request(request.clone(), request.requested_sats)
+		.unwrap();
 	wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None).unwrap();
 	contribution
 }
 
 /// The wallet starts a splice at the floor feerate that it adds nothing to, and the two nodes
 /// become quiescent. Returns the wallet's contribution and its `splice_init`, which states a
-/// contribution of zero and has no request, not yet delivered.
+/// contribution of zero and asks for [`blip36_request_funds`], not yet delivered.
 #[cfg(test)]
 fn blip36_zero_buyer_splice_init<'a, 'b, 'c, 'd>(
 	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
@@ -25916,7 +25929,7 @@ fn blip36_zero_buyer_splice_init_at<'a, 'b, 'c, 'd>(
 	let (_, splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
 	assert_eq!(splice_init.funding_contribution_satoshis, 0);
 	assert_eq!(splice_init.funding_feerate_per_kw as u64, feerate.to_sat_per_kwu());
-	assert!(splice_init.request_funding.is_none());
+	assert_eq!(splice_init.request_funding, Some(blip36_request_funds()));
 	(wallet_contribution, splice_init)
 }
 
@@ -26622,5 +26635,453 @@ fn blip36_tx_abort_then_disconnect_raises_one_cancelled_event() {
 	assert!(events.is_empty(), "{events:?}");
 
 	blip36_reconnect(provider, wallet, true);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+// bLIP-36 stage F, step F6: the buyer puts the request in `splice_init`.
+
+/// A request like [`blip36_request_funds`] that names `count` payment hashes, all different.
+#[cfg(test)]
+fn blip36_request_funds_with_hashes(count: usize) -> crate::ln::liquidity_ads::RequestFunds {
+	let payment_hashes =
+		(0..count).map(|i| crate::types::payment::PaymentHash([i as u8 + 1; 32])).collect();
+	let mut request = blip36_request_funds();
+	request.payment_details =
+		crate::ln::liquidity_ads::PaymentDetails::FromFutureHtlc { payment_hashes };
+	request
+}
+
+#[test]
+fn blip36_with_funding_request_refusals_and_bounds() {
+	// F6. A request is added to a fee-only contribution or to one of nothing, and to no
+	// other; it pays with type 128 and names 1 to 16 different payment hashes; its amount is
+	// within the rate's range; the least amount accepted is 1 to the amount requested. One
+	// unit either side of each bound.
+	use crate::ln::funding::MAX_FUNDING_REQUEST_PAYMENT_HASHES;
+	use crate::ln::liquidity_ads::PaymentDetails;
+	use crate::types::payment::PaymentHash;
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+	let feerate = blip36_floor_feerate();
+	let funding_template = || wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	let fee_only = || funding_template().fee_only(feerate, FeeRate::MAX).unwrap();
+	let nothing = || funding_template().nothing(feerate).unwrap();
+	let refused = |result: Result<FundingContribution, FundingContributionError>, what: &str| {
+		assert!(
+			matches!(result, Err(FundingContributionError::InvalidFundingRequest)),
+			"{what}: {result:?}"
+		);
+	};
+	let request = blip36_request_funds();
+	assert_eq!(request.requested_sats, 50_000);
+
+	// The two contributions that can carry one, and what they then say.
+	assert_eq!(fee_only().funding_request(), None);
+	assert_eq!(fee_only().min_funding_sats(), None);
+	for contribution in [fee_only(), nothing()] {
+		let without = contribution.clone();
+		let with = contribution.with_funding_request(request.clone(), 40_000).unwrap();
+		assert_eq!(with.funding_request(), Some(&request));
+		assert_eq!(with.min_funding_sats(), Some(40_000));
+		// Nothing else changed, and the two are not the same contribution.
+		assert_eq!(with.net_value(), without.net_value());
+		assert_eq!(with.estimated_fee(), without.estimated_fee());
+		assert!(with.is_fee_only());
+		assert_ne!(with, without);
+	}
+
+	// A contribution with an input, or with an output, of our own.
+	let coins = WalletSync::new(Arc::clone(&wallet.wallet_source), wallet.logger);
+	let splice_in = funding_template()
+		.splice_in_sync(Amount::from_sat(20_000), feerate, FeeRate::MAX, &coins)
+		.unwrap();
+	refused(splice_in.with_funding_request(request.clone(), 50_000), "an input");
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: wallet.wallet_source.get_change_script().unwrap(),
+	}];
+	let splice_out = funding_template().splice_out(outputs, feerate, FeeRate::MAX).unwrap();
+	refused(splice_out.with_funding_request(request.clone(), 50_000), "an output");
+
+	// The payment type: 128 only.
+	let payment_hashes = vec![PaymentHash([7; 32])];
+	for payment_details in [
+		PaymentDetails::FromChannelBalance,
+		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes },
+	] {
+		let mut other_type = request.clone();
+		other_type.payment_details = payment_details;
+		refused(nothing().with_funding_request(other_type.clone(), 50_000), "payment type");
+		refused(fee_only().with_funding_request(other_type, 50_000), "payment type");
+	}
+
+	// The payment hashes: none, 1, 16, 17, and one named twice.
+	assert_eq!(MAX_FUNDING_REQUEST_PAYMENT_HASHES, 16);
+	refused(
+		nothing().with_funding_request(blip36_request_funds_with_hashes(0), 50_000),
+		"no payment hash",
+	);
+	assert!(nothing().with_funding_request(blip36_request_funds_with_hashes(1), 50_000).is_ok());
+	assert!(nothing().with_funding_request(blip36_request_funds_with_hashes(16), 50_000).is_ok());
+	refused(
+		nothing().with_funding_request(blip36_request_funds_with_hashes(17), 50_000),
+		"17 payment hashes",
+	);
+	let mut twice = blip36_request_funds_with_hashes(3);
+	if let PaymentDetails::FromFutureHtlc { payment_hashes } = &mut twice.payment_details {
+		payment_hashes[2] = payment_hashes[0];
+	}
+	refused(nothing().with_funding_request(twice, 50_000), "a payment hash twice");
+
+	// The amount requested: zero, and either side of the rate's range (10,000 to 2,000,000).
+	let with_amount = |requested_sats: u64| {
+		let mut request = blip36_request_funds();
+		request.requested_sats = requested_sats;
+		nothing().with_funding_request(request, 1)
+	};
+	refused(with_amount(0), "zero requested");
+	refused(with_amount(9_999), "under the rate's minimum");
+	assert!(with_amount(10_000).is_ok());
+	assert!(with_amount(2_000_000).is_ok());
+	refused(with_amount(2_000_001), "over the rate's maximum");
+	// A rate whose range starts at zero doesn't make a request for zero one to send.
+	let mut from_zero = blip36_request_funds();
+	from_zero.funding_rate.min_funding_amount_sat = 0;
+	from_zero.requested_sats = 0;
+	refused(nothing().with_funding_request(from_zero, 1), "zero requested, a rate from zero");
+
+	// The least amount accepted: zero, 1, the amount requested, and one more.
+	refused(nothing().with_funding_request(request.clone(), 0), "a minimum of zero");
+	assert!(nothing().with_funding_request(request.clone(), 1).is_ok());
+	assert!(nothing().with_funding_request(request.clone(), 50_000).is_ok());
+	refused(nothing().with_funding_request(request.clone(), 50_001), "a minimum over the amount");
+}
+
+#[test]
+fn blip36_funding_request_is_in_splice_init() {
+	// F6. The request goes out in `splice_init` as liquidity ads' `request_funding`, at 1339,
+	// byte for byte: for a fee-only buyer and for one that adds nothing, with 1 payment hash
+	// and with 16. A contribution with no request sends none. With 16 hashes the message is
+	// far from the 65,535 bytes a message may have.
+	do_blip36_funding_request_is_in_splice_init(false, 1);
+	do_blip36_funding_request_is_in_splice_init(false, 16);
+	do_blip36_funding_request_is_in_splice_init(true, 1);
+	do_blip36_funding_request_is_in_splice_init(true, 16);
+}
+
+#[cfg(test)]
+fn do_blip36_funding_request_is_in_splice_init(adds_nothing: bool, hashes: usize) {
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let feerate = blip36_floor_feerate();
+	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	let contribution = if adds_nothing {
+		funding_template.nothing(feerate).unwrap()
+	} else {
+		funding_template.fee_only(feerate, FeeRate::MAX).unwrap()
+	};
+	let request = blip36_request_funds_with_hashes(hashes);
+	let contribution = contribution.with_funding_request(request.clone(), 30_000).unwrap();
+	wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None).unwrap();
+	let (_, splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+
+	assert_eq!(splice_init.request_funding, Some(request.clone()));
+	let expected_contribution = if adds_nothing { 0 } else { -(BLIP36_FEE_ONLY_SATS as i64) };
+	assert_eq!(splice_init.funding_contribution_satoshis, expected_contribution);
+	// On the wire: the last TLV of the message is 1339 (`fd053b`), its length, and the
+	// request as liquidity ads encodes it: the amount, the 20-byte rate, the payment type
+	// (128), the length of the list and the hashes.
+	let request_bytes = request.encode();
+	assert_eq!(request_bytes.len(), 8 + 20 + 1 + if hashes == 1 { 1 } else { 3 } + 32 * hashes);
+	let mut tlv = vec![0xfd, 0x05, 0x3b];
+	if request_bytes.len() < 0xfd {
+		tlv.push(request_bytes.len() as u8);
+	} else {
+		tlv.push(0xfd);
+		tlv.extend_from_slice(&(request_bytes.len() as u16).to_be_bytes());
+	}
+	tlv.extend_from_slice(&request_bytes);
+	let encoded = splice_init.encode();
+	assert!(encoded.ends_with(&tlv), "{encoded:02x?}");
+	assert!(encoded.len() < 1_000, "{}", encoded.len());
+	// And it reads back as sent.
+	let read: msgs::SpliceInit =
+		crate::util::ser::LengthReadable::read_from_fixed_length_buffer(&mut &encoded[..]).unwrap();
+	assert_eq!(read, splice_init);
+
+	// The provider hears exactly this request. The least amount accepted is the wallet's
+	// own: it is not sent.
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	let request_id = match &events[0] {
+		Event::SpliceFundingRequested {
+			request: heard,
+			their_funding_contribution_satoshis,
+			request_id,
+			..
+		} => {
+			assert_eq!(heard, &request);
+			assert_eq!(*their_funding_contribution_satoshis, expected_contribution);
+			*request_id
+		},
+		other => panic!("Expected SpliceFundingRequested, got {other:?}"),
+	};
+
+	// Called off here: the flow to the lock is tested elsewhere.
+	blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+	let tx_abort = blip36_wallet_gives_up(provider, wallet, channel_id, &contribution);
+	blip36_tx_abort_ends_funding_request(provider, wallet, channel_id, &tx_abort);
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+}
+
+#[test]
+fn blip36_contribution_with_no_request_sends_none() {
+	// F6. A fee-only contribution with no request sends `splice_init` without the field.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let contribution = blip36_queue_fee_only(wallet, provider, channel_id, None);
+	let (_, splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	assert_eq!(splice_init.request_funding, None);
+	assert!(!splice_init.encode().windows(3).any(|bytes| bytes == [0xfd, 0x05, 0x3b]));
+	// The provider, a seller, answers it as a splice with no purchase.
+	provider.node.handle_splice_init(wallet.node.get_our_node_id(), &splice_init);
+	let splice_ack =
+		get_event_msg!(provider, MessageSendEvent::SendSpliceAck, wallet.node.get_our_node_id());
+	assert!(splice_ack.provide_funding.is_none());
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	wallet.node.cancel_funding_contributed(&channel_id, &provider_id).unwrap();
+	let reason = NegotiationFailureReason::LocallyCanceled;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &contribution, reason);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	blip36_provider_echoes_tx_abort(provider, wallet, &tx_abort, false);
+}
+
+#[test]
+fn blip36_contribution_with_funding_request_round_trips() {
+	// F6. The request is written with the contribution under an odd number (21), so a build
+	// without it reads the contribution as one with no request, and reads back as written. A
+	// contribution with no request is written as before.
+	use crate::util::ser::Readable;
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let channel_id = blip36_open_channel(&nodes);
+	let without = blip36_build_fee_only(wallet, provider, channel_id);
+	let request = blip36_request_funds_with_hashes(16);
+	let with = without.clone().with_funding_request(request.clone(), 12_345).unwrap();
+
+	let encoded = with.encode();
+	let read: FundingContribution = Readable::read(&mut &encoded[..]).unwrap();
+	assert_eq!(read, with);
+	assert_eq!(read.funding_request(), Some(&request));
+	assert_eq!(read.min_funding_sats(), Some(12_345));
+
+	let encoded_without = without.encode();
+	let read: FundingContribution = Readable::read(&mut &encoded_without[..]).unwrap();
+	assert_eq!(read, without);
+	assert_eq!(read.funding_request(), None);
+	// The request is the only difference, and the last field written: after the length, the
+	// fields written before, then number 21.
+	let fields_without = &encoded_without[1..];
+	assert_eq!(encoded_without[0] as usize, fields_without.len());
+	let fields_at = encoded.len() - fields_without.len();
+	let at = (0..fields_at).find(|at| encoded[*at..].starts_with(fields_without)).unwrap();
+	assert!(at <= 3, "{at}");
+	assert_eq!(encoded[at + fields_without.len()], 21);
+}
+
+#[test]
+fn blip36_nothing_refused_without_a_funding_request() {
+	// F6. A contribution of nothing is a type-128 buyer's. Handed in with no request it is
+	// refused with `ContributionInvalid`: the provider would answer it with a disconnect.
+	// Nothing is queued and no event is raised. With a request it is taken.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	let contribution = funding_template.nothing(blip36_floor_feerate()).unwrap();
+	let result =
+		wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None);
+	assert_eq!(
+		result,
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::ContributionInvalid,
+		})
+	);
+	blip36_assert_starts_nothing(wallet);
+	assert!(wallet.node.list_channels()[0].splice_details.is_none());
+
+	let request = blip36_request_funds();
+	let contribution = contribution.with_funding_request(request, 50_000).unwrap();
+	wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None).unwrap();
+	let _stfu = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	wallet.node.peer_disconnected(provider_id);
+	provider.node.peer_disconnected(wallet.node.get_our_node_id());
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &contribution, reason);
+}
+
+/// Builds, and doesn't hand in, a contribution of nothing that asks for
+/// [`blip36_request_funds`].
+#[cfg(test)]
+fn blip36_build_nothing_with_request<'a, 'b, 'c, 'd>(
+	wallet: &'a Node<'b, 'c, 'd>, provider: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+) -> FundingContribution {
+	let provider_id = provider.node.get_our_node_id();
+	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	let request = blip36_request_funds();
+	funding_template
+		.nothing(blip36_floor_feerate())
+		.unwrap()
+		.with_funding_request(request.clone(), request.requested_sats)
+		.unwrap()
+}
+
+#[test]
+fn blip36_nothing_with_request_refused_while_peer_is_disconnected() {
+	// F6, F1's rule 1 for a contribution of nothing with a request: handed in while the
+	// provider is disconnected it is refused, not queued for a later connection.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	wallet.node.peer_disconnected(provider_id);
+	provider.node.peer_disconnected(wallet_id);
+
+	let contribution = blip36_build_nothing_with_request(wallet, provider, channel_id);
+	let result = wallet.node.funding_contributed(&channel_id, &provider_id, contribution, None);
+	assert_eq!(
+		result,
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::PeerDisconnected,
+		})
+	);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	blip36_reconnect(provider, wallet, true);
+	blip36_assert_starts_nothing(wallet);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_nothing_with_request_queued_fails_at_disconnect() {
+	// F6, F1's rule 2: queued with its `stfu` out when the connection drops, it fails with an
+	// event and nothing starts after the reconnect.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let contribution = blip36_queue_nothing(wallet, provider, channel_id, blip36_floor_feerate());
+	let _stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+
+	wallet.node.peer_disconnected(provider_id);
+	provider.node.peer_disconnected(wallet_id);
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &contribution, reason);
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	blip36_reconnect(provider, wallet, true);
+	blip36_assert_starts_nothing(wallet);
+	connect_blocks(provider, 10);
+	connect_blocks(wallet, 10);
+	blip36_assert_starts_nothing(wallet);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_nothing_with_request_fails_when_the_provider_starts_first() {
+	// F6, F1's rule 3: the provider's `stfu` for a splice of its own crosses the wallet's and
+	// wins the tie. The wallet's contribution is not merged into the provider's splice as an
+	// acceptor's part and not left queued: it fails with an event. The wallet's `splice_ack`
+	// adds nothing and asks for nothing.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+
+	let _provider_contribution =
+		do_initiate_splice_in(provider, wallet, channel_id, Amount::from_sat(50_000));
+	let wallet_contribution =
+		blip36_queue_nothing(wallet, provider, channel_id, blip36_floor_feerate());
+	let stfu_provider = get_event_msg!(provider, MessageSendEvent::SendStfu, wallet_id);
+	let stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	wallet.node.handle_stfu(provider_id, &stfu_provider);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	provider.node.handle_stfu(wallet_id, &stfu_wallet);
+	let splice_init = get_event_msg!(provider, MessageSendEvent::SendSpliceInit, wallet_id);
+	assert!(splice_init.request_funding.is_none());
+
+	wallet.node.handle_splice_init(provider_id, &splice_init);
+	let reason = NegotiationFailureReason::CannotInitiateRbf;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+	let splice_ack = get_event_msg!(wallet, MessageSendEvent::SendSpliceAck, provider_id);
+	assert_eq!(splice_ack.funding_contribution_satoshis, 0);
+	assert!(splice_ack.provide_funding.is_none());
+
+	// The provider's splice is called off here.
+	provider.node.handle_splice_ack(wallet_id, &splice_ack);
+	let _tx_add_input = get_event_msg!(provider, MessageSendEvent::SendTxAddInput, wallet_id);
+	provider.node.cancel_funding_contributed(&channel_id, &wallet_id).unwrap();
+	blip36_expect_round_with_coin_failed(provider, NegotiationFailureReason::LocallyCanceled);
+	let tx_abort = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
+	wallet.node.handle_tx_abort(provider_id, &tx_abort);
+	let tx_abort_echo = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	provider.node.handle_tx_abort(wallet_id, &tx_abort_echo);
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	blip36_assert_starts_nothing(wallet);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_nothing_with_request_refused_while_a_splice_is_pending() {
+	// F6, F1's rule 4: handed in while a splice of the wallet's is negotiated and not locked,
+	// it is refused with `CannotInitiateRbf`, raises no event and queues nothing.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let reserve = Blip36Reserve::OnePercent;
+	let configs = [Some(blip36_provider_config(reserve)), Some(blip36_wallet_config(reserve))];
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &configs);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	blip36_set_will_fund_rates(provider, wallet);
+	let channel_id = blip36_open_channel(&nodes);
+	let prev_funding_txid = blip36_funding_txid(wallet);
+
+	let handshake = blip36_wallet_starts_splice(
+		provider,
+		wallet,
+		channel_id,
+		Blip36WalletSplice::FeeOnly,
+		None,
+	);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	assert!(signed.provider_splice_locked.is_none());
+	provider.node.handle_splice_locked(wallet_id, &signed.wallet_splice_locked.clone().unwrap());
+	assert!(wallet.node.list_channels()[0].splice_details.is_some());
+
+	let second = blip36_build_nothing_with_request(wallet, provider, channel_id);
+	let result = wallet.node.funding_contributed(&channel_id, &provider_id, second, None);
+	assert_eq!(
+		result,
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::CannotInitiateRbf,
+		})
+	);
+	blip36_assert_starts_nothing(wallet);
+
+	mine_transaction(provider, &signed.splice_tx);
+	mine_transaction(wallet, &signed.splice_tx);
+	connect_blocks(provider, 5);
+	connect_blocks(wallet, 5);
+	assert_eq!(blip36_relay_splice_locked(provider, wallet), (1, 0));
+	blip36_expect_splice_locked(provider, wallet, &signed.splice_tx, prev_funding_txid);
+	blip36_assert_starts_nothing(wallet);
 	blip36_assert_payments_flow(provider, wallet);
 }

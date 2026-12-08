@@ -21,6 +21,7 @@ use crate::ln::chan_utils::{
 	FUNDING_TRANSACTION_WITNESS_WEIGHT,
 };
 use crate::ln::interactivetxs::{get_output_weight, TX_COMMON_FIELDS_WEIGHT};
+use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds};
 use crate::ln::msgs;
 use crate::ln::types::ChannelId;
 use crate::ln::LN_MAX_MSG_LEN;
@@ -155,6 +156,9 @@ pub enum FundingContributionError {
 	ManuallySelectedInputsInsufficient,
 	/// This template cannot build an RBF contribution.
 	NotRbfScenario,
+	/// Blocknil patch (bLIP-36 5/6): the request to the counterparty to add funds can't be
+	/// made, or not with this contribution. See [`FundingContribution::with_funding_request`].
+	InvalidFundingRequest,
 }
 
 impl core::fmt::Display for FundingContributionError {
@@ -186,6 +190,9 @@ impl core::fmt::Display for FundingContributionError {
 			},
 			FundingContributionError::NotRbfScenario => {
 				write!(f, "This template cannot build an RBF contribution")
+			},
+			FundingContributionError::InvalidFundingRequest => {
+				write!(f, "Invalid funding request (the contribution adds inputs or outputs, or the request's payment type, payment hashes or amounts are not accepted)")
 			},
 		}
 	}
@@ -481,7 +488,10 @@ impl FundingTemplate {
 	/// the sender to contribute nothing". The seller then pays for the whole transaction. A
 	/// counterparty that is not selling to us on those terms refuses a splice we contribute
 	/// nothing to, with a warning and a disconnect, so use it only for such a purchase; a buyer
-	/// that can pay its share uses [`FundingTemplate::fee_only`].
+	/// that can pay its share uses [`FundingTemplate::fee_only`]. Blocknil patch (bLIP-36 5/6):
+	/// the request for that purchase is added with
+	/// [`FundingContribution::with_funding_request`], and a contribution of nothing that has
+	/// none is refused when it is handed in.
 	///
 	/// `feerate` is the feerate we propose for the splice transaction. It is also the
 	/// contribution's maximum: this contribution is never part of a splice someone else starts.
@@ -516,6 +526,7 @@ impl FundingTemplate {
 			is_splice: true,
 			input_mode: None,
 			pending_components: None,
+			funding_request: None,
 			originating_funding_outpoint: shared_input.outpoint,
 		})
 	}
@@ -863,6 +874,10 @@ pub struct FundingContribution {
 	/// Contributions persisted before this field existed decode as bound to the zero outpoint,
 	/// which no attempt spends, and so are rejected as stale at submission.
 	originating_funding_outpoint: OutPoint,
+
+	/// Blocknil patch (bLIP-36 5/6): the funds this contribution asks the counterparty to add
+	/// to the splice, for a fee. Set with [`Self::with_funding_request`].
+	funding_request: Option<FundingRequest>,
 }
 
 // `pending_components` describes which reservations the contribution owns rather than the
@@ -884,8 +899,10 @@ impl PartialEq for FundingContribution {
 			input_mode,
 			pending_components: _,
 			originating_funding_outpoint: _,
+			funding_request,
 		} = self;
-		*estimated_fee == other.estimated_fee
+		*funding_request == other.funding_request
+			&& *estimated_fee == other.estimated_fee
 			&& *inputs == other.inputs
 			&& *outputs == other.outputs
 			&& *change_output == other.change_output
@@ -911,7 +928,9 @@ impl core::hash::Hash for FundingContribution {
 			input_mode,
 			pending_components: _,
 			originating_funding_outpoint: _,
+			funding_request,
 		} = self;
+		funding_request.hash(state);
 		estimated_fee.hash(state);
 		inputs.hash(state);
 		outputs.hash(state);
@@ -934,6 +953,29 @@ impl_writeable_tlv_based!(FundingContribution, {
 	(15, input_mode, option),
 	(17, pending_components, option),
 	(19, originating_funding_outpoint, (default_value, OutPoint::default())),
+	// Blocknil patch (bLIP-36 5/6): odd, so a build without it reads the contribution as one
+	// with no request.
+	(21, funding_request, option),
+});
+
+/// Blocknil patch (bLIP-36 5/6): the most payment hashes a funding request may name. bLIP-36
+/// gives no limit; this one keeps a `splice_init` with a request far below the 65,535 bytes a
+/// message may have.
+pub const MAX_FUNDING_REQUEST_PAYMENT_HASHES: usize = 16;
+
+/// Blocknil patch (bLIP-36 5/6): a request to the counterparty to add funds to the splice we
+/// start, for a fee, with the least amount we take for an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FundingRequest {
+	/// What goes out in `splice_init` (liquidity ads' `request_funding`).
+	pub(super) request: RequestFunds,
+	/// The least the counterparty must add for us to go on with the splice.
+	pub(super) min_funding_sats: u64,
+}
+
+impl_writeable_tlv_based!(FundingRequest, {
+	(1, request, required),
+	(3, min_funding_sats, required),
 });
 
 /// Removes from `inputs` and `outputs` any that overlap with `existing_inputs`/`existing_outputs`.
@@ -1494,6 +1536,89 @@ impl FundingContribution {
 		self.net_value_at_feerate(target_feerate, spliceable_balance, true)
 	}
 
+	/// Blocknil patch (bLIP-36 5/6): asks the counterparty to add funds to the splice this
+	/// contribution starts, for a fee: `request` goes out in `splice_init` as liquidity ads'
+	/// `request_funding`, which bLIP-36 uses on a splice. The counterparty must be one that
+	/// sells (it sent its rates in `init`), and `request.funding_rate` one of its rates.
+	///
+	/// `min_funding_sats` is the least the counterparty must add: liquidity ads lets a seller
+	/// fund less than was requested, and we abort the splice if it funds less than this.
+	///
+	/// Only a contribution built with [`FundingTemplate::fee_only`] or
+	/// [`FundingTemplate::nothing`] can carry a request: a seller refuses a buyer that adds
+	/// inputs or outputs of its own. And only a request paid with `from_future_htlc`
+	/// ([`PaymentDetails::FromFutureHtlc`], type 128): the other payment types pay the fee
+	/// inside the funding transaction, which is not built yet. A contribution made with
+	/// [`FundingTemplate::nothing`] must carry one, or
+	/// [`ChannelManager::funding_contributed`] refuses it.
+	///
+	/// A contribution with a request is for one splice, started now, as described for
+	/// [`FundingTemplate::fee_only`].
+	///
+	/// # Errors
+	///
+	/// Returns [`FundingContributionError::InvalidFundingRequest`] if:
+	/// - this contribution has an input, an output or a change output, or is not for a splice;
+	/// - `request` is not paid with `from_future_htlc`, or its list of payment hashes is
+	///   empty, names a hash twice, or is longer than
+	///   [`MAX_FUNDING_REQUEST_PAYMENT_HASHES`];
+	/// - `request.requested_sats` is zero or outside the range of `request.funding_rate`;
+	/// - `min_funding_sats` is zero or above `request.requested_sats`.
+	///
+	/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
+	pub fn with_funding_request(
+		mut self, request: RequestFunds, min_funding_sats: u64,
+	) -> Result<Self, FundingContributionError> {
+		if !self.is_fee_only() {
+			return Err(FundingContributionError::InvalidFundingRequest);
+		}
+		match &request.payment_details {
+			PaymentDetails::FromFutureHtlc { payment_hashes } => {
+				if payment_hashes.is_empty()
+					|| payment_hashes.len() > MAX_FUNDING_REQUEST_PAYMENT_HASHES
+				{
+					return Err(FundingContributionError::InvalidFundingRequest);
+				}
+				for (idx, payment_hash) in payment_hashes.iter().enumerate() {
+					if payment_hashes[..idx].contains(payment_hash) {
+						return Err(FundingContributionError::InvalidFundingRequest);
+					}
+				}
+			},
+			_ => return Err(FundingContributionError::InvalidFundingRequest),
+		}
+		let rate = &request.funding_rate;
+		if request.requested_sats < rate.min_funding_amount_sat as u64
+			|| request.requested_sats > rate.max_funding_amount_sat as u64
+		{
+			return Err(FundingContributionError::InvalidFundingRequest);
+		}
+		// This also refuses a request for zero, at a rate whose range starts there.
+		if min_funding_sats == 0 || min_funding_sats > request.requested_sats {
+			return Err(FundingContributionError::InvalidFundingRequest);
+		}
+		self.funding_request = Some(FundingRequest { request, min_funding_sats });
+		Ok(self)
+	}
+
+	/// Blocknil patch (bLIP-36 5/6): the request this contribution carries, if any, as it goes
+	/// out in `splice_init`. See [`Self::with_funding_request`].
+	pub fn funding_request(&self) -> Option<&RequestFunds> {
+		self.funding_request.as_ref().map(|funding_request| &funding_request.request)
+	}
+
+	/// Blocknil patch (bLIP-36 5/6): the least the counterparty must add for the request this
+	/// contribution carries, if it carries one. See [`Self::with_funding_request`].
+	pub fn min_funding_sats(&self) -> Option<u64> {
+		self.funding_request.as_ref().map(|funding_request| funding_request.min_funding_sats)
+	}
+
+	/// Blocknil patch (bLIP-36 5/6): whether this contribution adds nothing at all, not even a
+	/// share of the fee (see [`FundingTemplate::nothing`]).
+	pub(super) fn adds_nothing(&self) -> bool {
+		self.is_fee_only() && self.estimated_fee == Amount::ZERO
+	}
+
 	/// Whether this contribution adds no input and no output of ours, and so only pays our share
 	/// of the fee from our channel balance (see [`FundingTemplate::fee_only`]), or pays nothing
 	/// at all (see [`FundingTemplate::nothing`]).
@@ -1699,6 +1824,7 @@ impl<State> FundingBuilderInner<State> {
 				// Without a prior contribution to inherit from, nothing here is committed to
 				// another splice attempt.
 				pending_components: None,
+				funding_request: None,
 				originating_funding_outpoint: self
 					.shared_input
 					.as_ref()
@@ -2184,6 +2310,7 @@ impl<W: CoinSelectionSource + MaybeSend> AsyncFundingBuilder<W> {
 			pending_components: inner.prior_contribution.as_ref().and_then(|prior_contribution| {
 				PendingFundingComponents::from_explicit_outputs(prior_contribution).into_option()
 			}),
+			funding_request: None,
 			originating_funding_outpoint: inner
 				.shared_input
 				.as_ref()
@@ -2301,6 +2428,7 @@ impl<W: CoinSelectionSourceSync> SyncFundingBuilder<W> {
 			pending_components: inner.prior_contribution.as_ref().and_then(|prior_contribution| {
 				PendingFundingComponents::from_explicit_outputs(prior_contribution).into_option()
 			}),
+			funding_request: None,
 			originating_funding_outpoint: inner
 				.shared_input
 				.as_ref()
@@ -2556,6 +2684,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -2909,6 +3038,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -2968,6 +3098,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3021,6 +3152,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3051,6 +3183,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3089,6 +3222,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3129,6 +3263,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3314,6 +3449,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3354,6 +3490,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3397,6 +3534,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3435,6 +3573,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3463,6 +3602,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3495,6 +3635,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3527,6 +3668,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3563,6 +3705,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3602,6 +3745,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3638,6 +3782,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3669,6 +3814,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3703,6 +3849,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3740,6 +3887,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3785,6 +3933,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3820,6 +3969,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3861,6 +4011,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3900,6 +4051,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3930,6 +4082,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3957,6 +4110,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -3986,6 +4140,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4019,6 +4174,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4051,6 +4207,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4091,6 +4248,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4127,6 +4285,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4160,6 +4319,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4188,6 +4348,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4220,6 +4381,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4294,6 +4456,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4339,6 +4502,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4385,6 +4549,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 		let prior_value_added = prior.value_added();
@@ -4430,6 +4595,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 		let prior_value_added = prior.value_added();
@@ -4482,6 +4648,7 @@ mod tests {
 			is_splice: true,
 			input_mode: None,
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4532,6 +4699,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 
@@ -4609,6 +4777,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: spent_outpoint(),
 		}
 	}
@@ -4808,6 +4977,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			funding_request: None,
 			originating_funding_outpoint: OutPoint::default(),
 		};
 

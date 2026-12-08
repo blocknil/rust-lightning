@@ -7254,7 +7254,16 @@ impl<
 	/// [`PeerDisconnected`] if the peer disconnects, and with [`CannotInitiateRbf`] if the
 	/// counterparty starts a splice or a replacement of one.
 	///
+	/// Blocknil patch (bLIP-36 5/6): a contribution that asks the counterparty to add funds
+	/// ([`FundingContribution::with_funding_request`]) is built from a fee-only one or from
+	/// [`FundingTemplate::nothing`], and so follows the same rules. One built with
+	/// [`FundingTemplate::nothing`] that carries no such request is refused with
+	/// [`NegotiationFailed`] and [`ContributionInvalid`]: the counterparty would answer it
+	/// with a disconnect.
+	///
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`FundingContribution::with_funding_request`]: crate::ln::funding::FundingContribution::with_funding_request
 	/// [`PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected
 	///
 	/// When an error is returned, the contribution has been rejected without emitting an
