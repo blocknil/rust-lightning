@@ -22978,15 +22978,38 @@ fn blip36_funding_rate() -> crate::ln::liquidity_ads::FundingRate {
 fn blip36_set_will_fund_rates<'a, 'b, 'c, 'd>(
 	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>,
 ) {
-	use crate::ln::liquidity_ads::{PaymentType, PaymentTypes, WillFundRates};
 	assert!(provider.node.list_channels().is_empty());
+	blip36_set_will_fund_rates_to(provider, wallet, blip36_will_fund_rates(blip36_funding_rate()));
+}
+
+/// One rate, paid from a payment to come (type 128) and in no other way.
+#[cfg(test)]
+fn blip36_will_fund_rates(
+	rate: crate::ln::liquidity_ads::FundingRate,
+) -> crate::ln::liquidity_ads::WillFundRates {
+	use crate::ln::liquidity_ads::{PaymentType, PaymentTypes, WillFundRates};
+	WillFundRates {
+		funding_rates: vec![rate],
+		payment_types: PaymentTypes::new(&[PaymentType::FromFutureHtlc]),
+	}
+}
+
+/// Makes the provider a seller at `rates`. The two nodes are disconnected for it, as rates are
+/// set before any peer connects, and connected again. With a channel open, no commitment
+/// update may have been made on it yet.
+#[cfg(test)]
+fn blip36_set_will_fund_rates_to<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>,
+	rates: crate::ln::liquidity_ads::WillFundRates,
+) {
 	provider.node.peer_disconnected(wallet.node.get_our_node_id());
 	wallet.node.peer_disconnected(provider.node.get_our_node_id());
-	provider.node.set_will_fund_rates(Some(WillFundRates {
-		funding_rates: vec![blip36_funding_rate()],
-		payment_types: PaymentTypes::new(&[PaymentType::FromFutureHtlc]),
-	}));
-	connect_nodes(provider, wallet);
+	provider.node.set_will_fund_rates(Some(rates));
+	if provider.node.list_channels().is_empty() {
+		connect_nodes(provider, wallet);
+	} else {
+		blip36_reconnect(provider, wallet, true);
+	}
 }
 
 /// A request for 50,000 sats at the provider's rate, paid from a payment to come (type 128).
@@ -23540,5 +23563,932 @@ fn blip36_shutdown_while_funding_request_pending_disconnects() {
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 	blip36_reconnect(provider, wallet, true);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+// bLIP-36 stage F, step F3: the seller accepts a funding request. The buyer can neither put a
+// request in its `splice_init` nor check `will_fund` yet (F6, F7), so these tests add the request
+// to the message on its way to the provider, and make the buyer's checks of `will_fund`
+// themselves.
+
+/// A splice-in of `value` for the provider, built from a template taken now, at `feerate`.
+#[cfg(test)]
+fn blip36_provider_contribution<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	value: Amount, feerate: FeeRate,
+) -> FundingContribution {
+	let wallet_id = wallet.node.get_our_node_id();
+	let funding_template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+	let coins = WalletSync::new(Arc::clone(&provider.wallet_source), provider.logger);
+	funding_template.splice_in_sync(value, feerate, FeeRate::MAX, &coins).unwrap()
+}
+
+/// The wallet asks for funds with `request` on a fee-only splice, and the provider records it.
+/// Returns the wallet's contribution, its `splice_init` and the request's id.
+#[cfg(test)]
+fn blip36_funding_requested<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	request: crate::ln::liquidity_ads::RequestFunds,
+) -> (FundingContribution, msgs::SpliceInit, [u8; 32]) {
+	let (wallet_contribution, _, mut splice_init) =
+		blip36_splice_init_with_request(provider, wallet, channel_id, None);
+	splice_init.request_funding = Some(request);
+	provider.node.handle_splice_init(wallet.node.get_our_node_id(), &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	(wallet_contribution, splice_init, request_id)
+}
+
+/// The provider's accept of `request_id` with `contribution` is refused for `reason`, and
+/// changes nothing: no message goes out, the request that was pending (`pending_request_id`)
+/// still is, and the channel's quiescence is as it was. The only event is `DiscardFunding` for
+/// the refused contribution's coins, if it has any.
+#[cfg(test)]
+fn blip36_assert_accept_refused<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	request_id: [u8; 32], contribution: FundingContribution, reason: &str,
+	pending_request_id: Option<[u8; 32]>,
+) {
+	let wallet_id = wallet.node.get_our_node_id();
+	let quiescence = blip36_quiescence(provider, wallet, &channel_id);
+	let details = provider.node.list_channels()[0].splice_details.clone();
+	let has_coins = !contribution.inputs().is_empty();
+	let result = provider.node.accept_splice_funding_request(
+		&channel_id,
+		&wallet_id,
+		&request_id,
+		contribution,
+	);
+	assert_eq!(result, Err(APIError::APIMisuseError { err: reason.to_owned() }));
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert!(msg_events.is_empty(), "{msg_events:?}");
+	let events = provider.node.get_and_clear_pending_events();
+	if has_coins {
+		assert_eq!(events.len(), 1, "{events:?}");
+		assert!(matches!(events[0], Event::DiscardFunding { .. }), "{events:?}");
+	} else {
+		assert!(events.is_empty(), "{events:?}");
+	}
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), pending_request_id);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), quiescence);
+	assert_eq!(provider.node.list_channels()[0].splice_details, details);
+}
+
+/// The provider's accept of `request_id` with `contribution` goes through: `splice_ack` goes
+/// out with `will_fund`, no event is raised, and no request is pending any more.
+#[cfg(test)]
+fn blip36_accept_funding_request<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	request_id: [u8; 32], contribution: FundingContribution,
+) -> msgs::SpliceAck {
+	let wallet_id = wallet.node.get_our_node_id();
+	provider
+		.node
+		.accept_splice_funding_request(&channel_id, &wallet_id, &request_id, contribution)
+		.unwrap();
+	let splice_ack = get_event_msg!(provider, MessageSendEvent::SendSpliceAck, wallet_id);
+	assert!(splice_ack.provide_funding.is_some());
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
+	splice_ack
+}
+
+/// A network of a provider that sells at `rate` and a wallet, with the bLIP-36 channel open
+/// between them, for the F3 refusal tests.
+#[cfg(test)]
+macro_rules! blip36_seller_network {
+	($nodes: ident, $provider: ident, $wallet: ident, $channel_id: ident, $rate: expr) => {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let $nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let ($provider, $wallet) = (&$nodes[0], &$nodes[1]);
+		blip36_set_will_fund_rates_to($provider, $wallet, blip36_will_fund_rates($rate));
+		let $channel_id = blip36_open_channel(&$nodes);
+	};
+}
+
+#[test]
+fn blip36_accept_funding_request_locks_with_no_block_mined() {
+	// F3, the good case, at production's depths, on a 1%-reserve channel and a zero-reserve
+	// one. The wallet asks for funds on a fee-only splice; the provider accepts with a coin of
+	// its own. `splice_ack` carries `will_fund`, which passes the buyer's checks; the provider's
+	// coin is in the transaction; the splice locks on both sides with no block mined; the
+	// wallet has paid its share of the on-chain fee and nothing else; payments flow.
+	do_blip36_accept_funding_request_locks(Blip36Reserve::OnePercent);
+	do_blip36_accept_funding_request_locks(Blip36Reserve::Zero);
+}
+
+#[cfg(test)]
+fn do_blip36_accept_funding_request_locks(reserve: Blip36Reserve) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let provider_config = blip36_provider_config(reserve);
+	let wallet_config = blip36_wallet_config(reserve);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(provider_config), Some(wallet_config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	blip36_set_will_fund_rates(provider, wallet);
+	let channel_id = blip36_open_channel_with_reserve(&nodes, reserve, 40_000_000);
+
+	let prev_funding_txid = blip36_funding_txid(wallet);
+	let wallet_balance_before = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_balance_before = blip36_balance_msat(provider, wallet, channel_id);
+
+	let request = blip36_request_funds();
+	let (wallet_contribution, splice_init, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request.clone());
+	let wallet_fee = wallet_contribution.estimated_fee();
+	assert_eq!(wallet_fee, Amount::from_sat(BLIP36_FEE_ONLY_SATS));
+
+	// A template can be made while quiescent with a request pending, and a contribution
+	// built from it as for a splice of the provider's own.
+	let provider_adds = Amount::from_sat(request.requested_sats);
+	let feerate = blip36_floor_feerate();
+	let provider_contribution =
+		blip36_provider_contribution(provider, wallet, channel_id, provider_adds, feerate);
+	let splice_ack = blip36_accept_funding_request(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		provider_contribution.clone(),
+	);
+	// The splice is under way on the provider's side, with its contribution in it.
+	assert!(provider.node.list_channels()[0].splice_details.is_some());
+
+	let handshake = Blip36Handshake {
+		wallet_contribution,
+		provider_contribution: Some(provider_contribution.clone()),
+		splice_init,
+		splice_ack,
+	};
+
+	// The buyer's checks of the answer (liquidity ads; F7 makes them in the wallet): the
+	// seller funds more than zero; `will_fund` has the rate requested and the script of the new
+	// funding output, and its signature over the two is the seller's node's.
+	let provider_added = handshake.splice_ack.funding_contribution_satoshis;
+	assert!(provider_added >= provider_adds.to_sat() as i64, "{provider_added}");
+	let provider_added = provider_added as u64;
+	let will_fund = handshake.splice_ack.provide_funding.clone().unwrap();
+	let secp_ctx = Secp256k1::new();
+	let new_funding_script = handshake.new_funding_script();
+	assert_eq!(will_fund.funding_rate, request.funding_rate);
+	assert_eq!(will_fund.funding_script, new_funding_script);
+	assert!(will_fund.verify(&secp_ctx, &provider_id, &request.funding_rate, &new_funding_script));
+	// Not anyone's signature, and not over another rate or script.
+	assert!(!will_fund.verify(&secp_ctx, &wallet_id, &request.funding_rate, &new_funding_script));
+	let mut other_rate = request.funding_rate;
+	other_rate.funding_fee_basis += 1;
+	assert!(!will_fund.verify(&secp_ctx, &provider_id, &other_rate, &new_funding_script));
+	// The fee the buyer will owe for it, from the answer's amounts: 668 weight units at the
+	// floor feerate, and 1% of the 50,000 sats requested.
+	let fee = crate::ln::liquidity_ads::fees(
+		&will_fund.funding_rate,
+		handshake.splice_init.funding_feerate_per_kw,
+		request.requested_sats,
+		provider_added,
+		false,
+	)
+	.unwrap();
+	assert_eq!(fee.mining_sat(), 668 * 253 / 1_000);
+	assert_eq!(fee.service_sat(), 500);
+
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+
+	// The transaction: the shared input and the provider's coin in; the new funding and the
+	// provider's change out.
+	let splice_tx = &signed.splice_tx;
+	let (provider_inputs, _) = provider_contribution.into_tx_parts();
+	assert_eq!(provider_inputs.len(), 1);
+	let provider_coin = &provider_inputs[0].utxo;
+	assert_eq!(splice_tx.input.len(), 2);
+	assert!(splice_tx.input.iter().any(|input| input.previous_output == provider_coin.outpoint));
+	assert!(splice_tx.input.iter().any(|input| input.previous_output.txid == prev_funding_txid));
+	assert_eq!(splice_tx.output.len(), 2);
+	let new_channel_value = 100_000 - wallet_fee.to_sat() + provider_added;
+	assert!(splice_tx.output.iter().any(|output| {
+		output.script_pubkey == new_funding_script && output.value.to_sat() == new_channel_value
+	}));
+	// It pays for itself at no less than the feerate the wallet chose.
+	let total_out = splice_tx.output.iter().map(|output| output.value).sum::<Amount>();
+	let total_fee = Amount::from_sat(100_000) + provider_coin.output.value - total_out;
+	let fee_at_floor = blip36_floor_feerate().fee_wu(splice_tx.weight()).unwrap();
+	assert!(total_fee >= fee_at_floor, "{total_fee} < {fee_at_floor}");
+
+	// Both lock when the signatures are exchanged: the provider added the only coin, and the
+	// wallet needs no confirmation.
+	let provider_splice_locked = signed.provider_splice_locked.clone().unwrap();
+	assert_eq!(provider_splice_locked.splice_txid, splice_tx.compute_txid());
+	wallet.node.handle_splice_locked(provider_id, &provider_splice_locked);
+	let wallet_splice_locked = signed.wallet_splice_locked.clone().unwrap();
+	assert_eq!(wallet_splice_locked.splice_txid, splice_tx.compute_txid());
+	provider.node.handle_splice_locked(wallet_id, &wallet_splice_locked);
+	assert_eq!(blip36_relay_splice_locked(provider, wallet), (0, 0));
+	blip36_expect_splice_locked(provider, wallet, splice_tx, prev_funding_txid);
+
+	// The wallet paid its share of the on-chain fee and nothing else (the purchase's fee
+	// comes from the payment relayed later); the provider's balance grew by what it added.
+	let wallet_balance_after = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_balance_after = blip36_balance_msat(provider, wallet, channel_id);
+	assert_eq!(wallet_balance_after, wallet_balance_before - wallet_fee.to_sat() * 1_000);
+	assert_eq!(provider_balance_after, provider_balance_before + provider_added * 1_000);
+	for node in [provider, wallet] {
+		assert_eq!(node.node.list_channels()[0].channel_value_satoshis, new_channel_value);
+	}
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_accept_refused_with_no_funding_request_pending() {
+	// F3 refusal 1. No request was made: on a channel that is not quiescent, and on one that
+	// is quiescent for a splice with no request.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	let id = [5; 32];
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		id,
+		contribution.clone(),
+		&reason,
+		None,
+	);
+
+	let _wallet_contribution = blip36_queue_fee_only(wallet, provider, channel_id, None);
+	let _ = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
+	blip36_assert_accept_refused(provider, wallet, channel_id, id, contribution, &reason, None);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_request_that_is_gone() {
+	// F3 refusal 1, the case the request's id is for. The wallet makes request A; the
+	// connection drops, and A is gone; the wallet reconnects and makes request B, at another
+	// feerate. A handler still working on A accepts with A's id: refused, and B is still
+	// pending. With B's id the same contribution is accepted.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let (wallet_contribution, _, request_a) =
+		blip36_funding_requested(provider, wallet, channel_id, request.clone());
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+	blip36_reconnect(provider, wallet, true);
+
+	// With no request pending, A's id is refused as no request.
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_a,
+		contribution.clone(),
+		&reason,
+		None,
+	);
+
+	let (_, _, mut splice_init_b) =
+		blip36_splice_init_with_request(provider, wallet, channel_id, None);
+	// B is not A: it asks at twice the feerate.
+	splice_init_b.funding_feerate_per_kw *= 2;
+	provider.node.handle_splice_init(wallet_id, &splice_init_b);
+	let request_b = blip36_expect_funding_requested(provider, wallet, &splice_init_b);
+	assert_ne!(request_b, request_a);
+
+	let reason =
+		format!("Channel {channel_id} has another funding request pending than the one accepted");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_a,
+		contribution.clone(),
+		&reason,
+		Some(request_b),
+	);
+	blip36_accept_funding_request(provider, wallet, channel_id, request_b, contribution);
+}
+
+#[test]
+fn blip36_accept_refused_after_reload() {
+	// F3 refusal 1. The provider restarts with a request pending and its event not handled.
+	// The event is raised again; the request is not stored, so accepting it is refused, before
+	// the reconnect and after.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let persister;
+	let chain_monitor;
+	let provider_reload;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	blip36_set_will_fund_rates(&nodes[0], &nodes[1]);
+	let channel_id = blip36_open_channel(&nodes);
+
+	let (wallet_contribution, _, splice_init) =
+		blip36_splice_init_with_request(&nodes[0], &nodes[1], channel_id, None);
+	nodes[0].node.handle_splice_init(wallet_id, &splice_init);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution =
+		blip36_provider_contribution(&nodes[0], &nodes[1], channel_id, value, feerate);
+
+	let provider_ser = nodes[0].node.encode();
+	let monitor = get_monitor!(nodes[0], channel_id).encode();
+	nodes[1].node.peer_disconnected(provider_id);
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(&nodes[1], &channel_id, &wallet_contribution, reason);
+	reload_node!(nodes[0], &provider_ser, &[&monitor], persister, chain_monitor, provider_reload);
+	nodes[0].node.set_will_fund_rates(Some(blip36_will_fund_rates(blip36_funding_rate())));
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	let request_id = blip36_assert_funding_requested(provider, wallet, &splice_init, &events[0]);
+
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution.clone(),
+		&reason,
+		None,
+	);
+	blip36_reconnect(provider, wallet, true);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		None,
+	);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_rate_not_offered() {
+	// F3 refusal 2 (liquidity ads: MUST reject a rate it doesn't offer). The request's rate
+	// differs from the provider's in one field. The same contribution is accepted for a
+	// request at the provider's rate: see the good case.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let mut request = blip36_request_funds();
+	request.funding_rate.funding_fee_basis -= 1;
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!("Channel {channel_id} funding request names a rate we don't offer");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_payment_type_not_offered() {
+	// F3 refusal 3 (liquidity ads: MUST reject a payment type it doesn't support). The
+	// provider offers type 128 only; the request pays from the channel balance (type 0).
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let mut request = blip36_request_funds();
+	request.payment_details = crate::ln::liquidity_ads::PaymentDetails::FromChannelBalance;
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason =
+		format!("Channel {channel_id} funding request names a payment type (0) we don't offer");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_payment_type_not_known() {
+	// F3 refusal 3. A payment type we don't know, here 129, is refused whatever the bitfield
+	// we advertise says: here it has every bit of its two bytes set, 129's included.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let all_types: crate::ln::liquidity_ads::PaymentTypes = crate::util::ser::Readable::read(
+		&mut &[
+			0u8, 17, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+			0xff, 0xff, 0xff, 0xff,
+		][..],
+	)
+	.unwrap();
+	let rates = crate::ln::liquidity_ads::WillFundRates {
+		funding_rates: vec![blip36_funding_rate()],
+		payment_types: all_types,
+	};
+	blip36_set_will_fund_rates_to(provider, wallet, rates);
+	let channel_id = blip36_open_channel(&nodes);
+
+	let mut request = blip36_request_funds();
+	request.payment_details =
+		crate::ln::liquidity_ads::PaymentDetails::Unknown { payment_type: 129, data: vec![7; 32] };
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason =
+		format!("Channel {channel_id} funding request names a payment type (129) we don't offer");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_contribution_that_sells_nothing() {
+	// F3 refusal 4 (liquidity ads: a seller paid for its funds MUST fund more than zero). The
+	// provider's contribution only pays a fee: its value is negative.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request = blip36_request_funds();
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let contribution = blip36_build_fee_only(provider, wallet, channel_id);
+	let value = contribution.net_value().to_sat();
+	assert!(value < 0);
+	let reason =
+		format!("Channel {channel_id} contribution sells no funds: its value is {value} sats");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+/// A rate offered for 30,000 to 40,000 sats.
+#[cfg(test)]
+fn blip36_narrow_funding_rate() -> crate::ln::liquidity_ads::FundingRate {
+	let mut rate = blip36_funding_rate();
+	rate.min_funding_amount_sat = 30_000;
+	rate.max_funding_amount_sat = 40_000;
+	rate
+}
+
+#[test]
+fn blip36_accept_refused_for_a_contribution_outside_the_rates_range() {
+	// F3 refusal 4. The rate is offered for 30,000 to 40,000 sats: a contribution of about
+	// 20,000 is refused, then one of about 50,000, each leaving the request pending; then one
+	// of about 35,000 is accepted for the same request.
+	do_blip36_accept_refused_outside_the_rates_range(20_000);
+	do_blip36_accept_refused_outside_the_rates_range(50_000);
+}
+
+#[cfg(test)]
+fn do_blip36_accept_refused_outside_the_rates_range(value_sat: u64) {
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_narrow_funding_rate());
+	let mut request = blip36_request_funds();
+	request.funding_rate = blip36_narrow_funding_rate();
+	request.requested_sats = 35_000;
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(value_sat);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let net_value = contribution.net_value().to_sat();
+	assert!(net_value > 0 && (net_value as u64).abs_diff(value_sat) < 1_000, "{net_value}");
+	let reason = format!(
+		"Channel {channel_id} contribution of {net_value} sats is outside the rate's range of 30000 to 40000 sats"
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+
+	let value = Amount::from_sat(35_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_buyer_that_adds_value() {
+	// F3 refusal 5. The buyer splices 20,000 sats of its own in with its request. A buyer who
+	// adds value adds a coin, and a splice with a coin that isn't the provider's waits for the
+	// provider's inbound depth while the payment the funds are for times out. (bLIP-36 has
+	// the seller answer such a request; not met until stage G.)
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let wallet_id = wallet.node.get_our_node_id();
+	let _wallet_contribution =
+		do_initiate_splice_in(wallet, provider, channel_id, Amount::from_sat(20_000));
+	let (_, mut splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	assert!(splice_init.funding_contribution_satoshis > 0);
+	splice_init.request_funding = Some(blip36_request_funds());
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+
+	// The refusals come in their order: a contribution that sells nothing is refused for
+	// that (refusal 4, on the contribution as handed in) before the buyer's part is looked at.
+	let sells_nothing = blip36_build_fee_only(provider, wallet, channel_id);
+	let reason = format!(
+		"Channel {channel_id} contribution sells no funds: its value is {} sats",
+		sells_nothing.net_value().to_sat(),
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		sells_nothing,
+		&reason,
+		Some(request_id),
+	);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!(
+		"Channel {channel_id} funding request comes with a contribution of the buyer's own ({} sats)",
+		splice_init.funding_contribution_satoshis,
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_feerate_under_the_contributions() {
+	// F3 refusal 6. The provider builds its contribution at twice the floor feerate: that is
+	// the lowest feerate it takes. The buyer's splice is at the floor: refused. The same
+	// request is then accepted with a contribution built at the floor.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request = blip36_request_funds();
+	let (_, splice_init, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+	assert_eq!(splice_init.funding_feerate_per_kw, FEERATE_FLOOR_SATS_PER_KW);
+
+	let floor = blip36_floor_feerate();
+	let twice_the_floor = FeeRate::from_sat_per_kwu(2 * FEERATE_FLOOR_SATS_PER_KW as u64);
+	let value = Amount::from_sat(50_000);
+	let contribution =
+		blip36_provider_contribution(provider, wallet, channel_id, value, twice_the_floor);
+	let reason = format!(
+		"Channel {channel_id} funding request's feerate ({floor}) is below the contribution's ({twice_the_floor})"
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, floor);
+	blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_value_outside_the_range_at_the_buyers_feerate() {
+	// F3 refusal 4, on the value `splice_ack` would carry. The provider hands in one whole
+	// coin with no change, so the contribution's value is the coin less its fee, and as the
+	// acceptor it pays a smaller fee than the contribution set aside. The rate's maximum is
+	// exactly the contribution's value as handed in: within the range as built, above it at
+	// what the buyer would be told. Refused.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+	let coins = provide_utxo_reserves(&nodes, 1, Amount::from_sat(70_000));
+
+	let build = || {
+		let funding_template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+		let coin = ConfirmedUtxo::new_p2wpkh(coins.clone(), 0).unwrap();
+		funding_template.splice_in_inputs(vec![coin], blip36_floor_feerate(), FeeRate::MAX).unwrap()
+	};
+	let value_as_built = build().net_value().to_sat();
+	assert!(value_as_built > 69_000 && value_as_built < 70_000, "{value_as_built}");
+
+	let mut rate = blip36_funding_rate();
+	rate.max_funding_amount_sat = value_as_built as u32;
+	blip36_set_will_fund_rates_to(provider, wallet, blip36_will_fund_rates(rate));
+	let mut request = blip36_request_funds();
+	request.funding_rate = rate;
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let contribution = build();
+	assert_eq!(contribution.net_value().to_sat(), value_as_built);
+	// More by the initiator's share of the fee (the common fields, the shared input and the
+	// shared output), which an acceptor doesn't pay: 151 sats here.
+	let value_at_buyers_feerate = value_as_built + 151;
+	let reason = format!(
+		"Channel {channel_id} contribution of {value_at_buyers_feerate} sats is outside the rate's range of 10000 to {value_as_built} sats"
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_with_a_contribution_of_our_own_queued() {
+	// F3 refusal 7. The provider has a contribution of its own queued (a splice it wants for
+	// another reason) when the request comes. Accepting would start a round with one
+	// contribution of the provider's and leave another queued behind it: refused. The queued
+	// one is still queued.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let wallet_id = wallet.node.get_our_node_id();
+	// Built before the provider queues its own: no template is given while one is queued.
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+
+	let provider_adds = Some(Amount::from_sat(20_000));
+	let (_, queued, splice_init) =
+		blip36_splice_init_with_request(provider, wallet, channel_id, provider_adds);
+	assert!(queued.is_some());
+	assert!(provider.node.splice_channel(&channel_id, &wallet_id).is_err());
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+
+	let reason =
+		format!("Channel {channel_id} has a contribution of ours waiting to be negotiated");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_contribution_built_for_another_funding() {
+	// F3 refusal 7. The contribution was built from the template of another channel with the
+	// same peer, so for another funding output than the one this splice spends: refused.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let (_, _, other_channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 40_000_000);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution =
+		blip36_provider_contribution(provider, wallet, other_channel_id, value, feerate);
+
+	let wallet_id = wallet.node.get_our_node_id();
+	let _wallet_contribution = blip36_queue_fee_only(wallet, provider, channel_id, None);
+	let (_, mut splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	splice_init.request_funding = Some(blip36_request_funds());
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	let request_id = match &events[0] {
+		Event::SpliceFundingRequested { request_id, .. } => *request_id,
+		other => panic!("Expected SpliceFundingRequested, got {other:?}"),
+	};
+
+	let reason = format!(
+		"Channel {channel_id} contribution was not built for the channel's current funding"
+	);
+	let result = provider.node.accept_splice_funding_request(
+		&channel_id,
+		&wallet_id,
+		&request_id,
+		contribution,
+	);
+	assert_eq!(result, Err(APIError::APIMisuseError { err: reason }));
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert!(matches!(events[0], Event::DiscardFunding { .. }), "{events:?}");
+	let pending = provider.node.pending_funding_request_id(&wallet_id, &channel_id);
+	assert_eq!(pending, Some(request_id));
+}
+
+#[test]
+fn blip36_accept_refused_when_the_buyer_would_be_under_its_new_reserve() {
+	// F3 refusal 7. On a 1%-reserve channel the wallet has 2,000 sats. With 110,000 sats of
+	// the provider's the channel's reserve would be above what the wallet has left after its
+	// fee: refused, as for any splice. With 50,000 the same request is accepted.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	blip36_set_will_fund_rates(provider, wallet);
+	let channel_id = blip36_open_channel_with_reserve(&nodes, Blip36Reserve::OnePercent, 2_000_000);
+	let request = blip36_request_funds();
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(110_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!(
+		"Channel {channel_id} cannot be spliced as requested: Their post-splice channel balance 0.00001848 BTC is smaller than our selected v2 reserve 0.00002098 BTC"
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+}
+
+#[test]
+fn blip36_buyers_own_input_aborts_a_purchase() {
+	// F3. A buyer that said it adds nothing and then sends a coin of its own (`tx_add_input`
+	// that is not the shared input): the provider aborts the round at that message, and gets
+	// its coin back. In a splice that is not a purchase the same message is taken.
+	do_blip36_buyers_own_input(true);
+	do_blip36_buyers_own_input(false);
+}
+
+#[cfg(test)]
+fn do_blip36_buyers_own_input(purchase: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	if purchase {
+		blip36_set_will_fund_rates(provider, wallet);
+	}
+	let channel_id = blip36_open_channel(&nodes);
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let splice_ack = if purchase {
+		let request = blip36_request_funds();
+		let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+		let contribution =
+			blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+		blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution)
+	} else {
+		// The same splice with no purchase: the provider's part is queued and merged.
+		let wallet_splice = Blip36WalletSplice::FeeOnly;
+		blip36_wallet_starts_splice(provider, wallet, channel_id, wallet_splice, Some(value))
+			.splice_ack
+	};
+
+	// The wallet's shared input, then the provider's coin.
+	wallet.node.handle_splice_ack(provider_id, &splice_ack);
+	let shared_input = get_event_msg!(wallet, MessageSendEvent::SendTxAddInput, provider_id);
+	assert!(shared_input.shared_input_txid.is_some());
+	provider.node.handle_tx_add_input(wallet_id, &shared_input);
+	let _provider_coin = get_event_msg!(provider, MessageSendEvent::SendTxAddInput, wallet_id);
+
+	// A coin of the buyer's own, where the wallet would send the shared output.
+	let prevtx = Transaction {
+		input: vec![],
+		output: vec![TxOut {
+			value: Amount::from_sat(30_000),
+			script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
+		}],
+		version: Version::TWO,
+		lock_time: bitcoin::absolute::LockTime::ZERO,
+	};
+	let own_input = msgs::TxAddInput {
+		channel_id,
+		serial_id: shared_input.serial_id + 2,
+		prevtx: Some(prevtx),
+		prevtx_out: 0,
+		sequence: 0xFFFF_FFFD,
+		shared_input_txid: None,
+	};
+	provider.node.handle_tx_add_input(wallet_id, &own_input);
+
+	if purchase {
+		let tx_abort = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
+		assert_eq!(
+			tx_abort_data(&tx_abort),
+			"An input other than the shared input is not accepted in this splice"
+		);
+		let reason = NegotiationFailureReason::NegotiationError {
+			msg: "Abort: An input other than the shared input is not accepted in this splice"
+				.to_string(),
+		};
+		blip36_expect_round_with_coin_failed(provider, reason);
+		let quiescence = blip36_quiescence(provider, wallet, &channel_id);
+		assert_eq!(quiescence, ChannelQuiescence::NotQuiescent);
+		assert!(provider.node.list_channels()[0].splice_details.is_none());
+	} else {
+		// Taken: the provider goes on with the transaction.
+		let msg_events = provider.node.get_and_clear_pending_msg_events();
+		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+		assert!(!matches!(msg_events[0], MessageSendEvent::SendTxAbort { .. }), "{msg_events:?}");
+		assert!(provider.node.get_and_clear_pending_events().is_empty());
+	}
+}
+
+#[test]
+fn blip36_accept_after_a_shutdown_was_refused_while_pending() {
+	// F3. The checks made when `splice_init` arrived are made again at the accept. A
+	// `shutdown` while the request is pending does not change what they see: a quiescent
+	// channel refuses it with a warning and a disconnect and is not closing, so until the
+	// connection is dropped the request can still be accepted. Once it is dropped, the request
+	// is gone and the accept is refused.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let shutdown = msgs::Shutdown {
+		channel_id,
+		scriptpubkey: wallet.wallet_source.get_change_script().unwrap(),
+	};
+	provider.node.handle_shutdown(wallet_id, &shutdown);
+	assert!(blip36_disconnects_peer(provider));
+	assert!(provider.node.list_channels()[0].is_usable);
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), Some(request_id));
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+
+	blip36_reconnect(provider, wallet, true);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		None,
+	);
 	blip36_assert_payments_flow(provider, wallet);
 }

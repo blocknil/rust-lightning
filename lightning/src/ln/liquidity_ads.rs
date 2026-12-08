@@ -268,6 +268,19 @@ impl PaymentDetails {
 			PaymentDetails::Unknown { payment_type, .. } => *payment_type,
 		}
 	}
+
+	/// The [`PaymentType`] this record is for, or `None` for a type we don't know, which a
+	/// seller rejects (liquidity ads: a payment type it doesn't support).
+	pub fn known_payment_type(&self) -> Option<PaymentType> {
+		match self {
+			PaymentDetails::FromChannelBalance => Some(PaymentType::FromChannelBalance),
+			PaymentDetails::FromFutureHtlc { .. } => Some(PaymentType::FromFutureHtlc),
+			PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => {
+				Some(PaymentType::FromChannelBalanceForFutureHtlc)
+			},
+			PaymentDetails::Unknown { .. } => None,
+		}
+	}
 }
 
 impl Writeable for PaymentDetails {

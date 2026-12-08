@@ -1882,7 +1882,8 @@ pub enum Event {
 	/// [`ChannelManager::set_will_fund_rates`]. Any other node ignores the request and handles
 	/// the splice as one without it.
 	///
-	/// Nothing has been answered: the channel is quiescent and waits. If no answer is given, LDK
+	/// Nothing has been answered: the channel is quiescent and waits for
+	/// [`ChannelManager::accept_splice_funding_request`]. If no answer is given, LDK
 	/// disconnects the counterparty once the quiescence has lasted two timer ticks (one to two
 	/// minutes), and the request is dropped, as it is at any disconnect. The fields are the
 	/// counterparty's, as received; nothing in `request` has been checked against our rates.
@@ -1902,6 +1903,7 @@ pub enum Event {
 	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
 	///
 	/// [`ChannelManager::set_will_fund_rates`]: crate::ln::channelmanager::ChannelManager::set_will_fund_rates
+	/// [`ChannelManager::accept_splice_funding_request`]: crate::ln::channelmanager::ChannelManager::accept_splice_funding_request
 	SpliceFundingRequested {
 		/// The `channel_id` of the channel the counterparty wants to splice.
 		channel_id: ChannelId,
