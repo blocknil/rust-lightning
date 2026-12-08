@@ -2129,7 +2129,17 @@ where
 						"Received tx_abort while awaiting tx_signatures exchange".to_owned(),
 					));
 				}
-				if funded_channel.should_reset_pending_splice_state(false) {
+				if funded_channel.pending_funding_request.is_some() {
+					// Blocknil patch (bLIP-36 3/6): the counterparty asked us to add funds to
+					// its splice and now gives the splice up, on its own or because we rejected
+					// the request (bLIP-36 has a rejection told with a message of its own, and
+					// the buyer then ends its `splice_init` with `tx_abort`). No round was
+					// started, but its `splice_init` is a negotiation we have not aborted, so
+					// its `tx_abort` is echoed as for a round, and the quiescence ends with the
+					// exchange. Ending the quiescence drops the request.
+					funded_channel.exit_quiescence();
+					(true, None)
+				} else if funded_channel.should_reset_pending_splice_state(false) {
 					let has_funding_negotiation = funded_channel
 						.pending_splice
 						.as_ref()
@@ -2475,6 +2485,7 @@ where
 					quiescent_action: None,
 					quiescent_for_our_proposal: false,
 					pending_funding_request: None,
+					funding_request_ended_unanswered: None,
 				};
 				let res = funded_channel.initial_commitment_signed_v2(msg, best_block, signer_provider, logger)
 					.map(|monitor| (Some(monitor), None))
@@ -7469,6 +7480,12 @@ pub(super) struct FundedChannel<SP: SignerProvider> {
 	/// ends, a disconnect included. Not persisted: quiescence never survives a reload, and a
 	/// request that isn't signed is lost like any unsigned negotiation.
 	pending_funding_request: Option<PendingFundingRequest>,
+
+	/// Blocknil patch (bLIP-36 3/6): the id of a funding request that ended with no answer of
+	/// ours (it was neither accepted nor rejected when the quiescence it lived in ended), kept
+	/// until the one who ended the quiescence takes it to tell the application: see
+	/// [`Self::take_funding_request_ended_unanswered`]. Not persisted, as the request isn't.
+	funding_request_ended_unanswered: Option<[u8; 32]>,
 }
 
 /// Blocknil patch (bLIP-36 1/6): a `splice_init` carrying liquidity ads' `request_funding` that
@@ -7487,6 +7504,13 @@ pub(super) struct PendingFundingRequest {
 	/// The message, kept whole: the answer carries on from it as `splice_init` handling does for
 	/// a splice with no request.
 	splice_init: msgs::SpliceInit,
+	/// Blocknil patch (bLIP-36 3/6): whether we answered the request with a rejection. A
+	/// rejected request is kept, since the rejection is told to the counterparty by other
+	/// means than this channel's messages and the quiescence goes on until the counterparty
+	/// ends it: kept, it still refuses a second `splice_init`, and it is how the counterparty's
+	/// `tx_abort` is known to be the end of a request and is echoed. It can no longer be
+	/// accepted.
+	rejected: bool,
 }
 
 impl PendingFundingRequest {
@@ -14518,8 +14542,11 @@ where
 				self.context.channel_id,
 			);
 			let request_id = entropy_source.get_secure_random_bytes();
-			self.pending_funding_request =
-				Some(PendingFundingRequest { request_id, splice_init: msg.clone() });
+			self.pending_funding_request = Some(PendingFundingRequest {
+				request_id,
+				splice_init: msg.clone(),
+				rejected: false,
+			});
 			return Ok(SpliceInitResponse::FundingRequested { request_id });
 		}
 
@@ -14670,17 +14697,7 @@ where
 		// 1. The request this answer is for is the one waiting. It isn't if there is none (it
 		// was never made, or was dropped at a disconnect or a restart, as for an event replayed
 		// after one), or if the one waiting is a later request on the same channel.
-		let pending_request_id =
-			self.pending_funding_request.as_ref().map(|request| &request.request_id);
-		if pending_request_id != Some(request_id) {
-			let reason = if pending_request_id.is_none() {
-				format!("Channel {} has no funding request pending", self.context.channel_id())
-			} else {
-				format!(
-					"Channel {} has another funding request pending than the one accepted",
-					self.context.channel_id(),
-				)
-			};
+		if let Err(reason) = self.check_funding_request_to_answer(request_id, "accepted") {
 			return Err(FundingRequestRefusal { reason, contribution });
 		}
 
@@ -14701,6 +14718,53 @@ where
 			self.pending_funding_request = Some(pending_request);
 		}
 		result
+	}
+
+	/// Blocknil patch (bLIP-36 3/6): whether `request_id` names the funding request that waits
+	/// for our answer, for an answer that is `answer` ("accepted" or "rejected"). It doesn't if
+	/// no request is pending, if the one pending is another, or if it was already rejected: a
+	/// rejection is final, since the counterparty may have been told of it.
+	fn check_funding_request_to_answer(
+		&self, request_id: &[u8; 32], answer: &str,
+	) -> Result<(), String> {
+		let channel_id = self.context.channel_id();
+		match self.pending_funding_request.as_ref() {
+			None => Err(format!("Channel {} has no funding request pending", channel_id)),
+			Some(request) if request.request_id != *request_id => Err(format!(
+				"Channel {} has another funding request pending than the one {}",
+				channel_id, answer,
+			)),
+			Some(request) if request.rejected => Err(format!(
+				"Channel {} has a funding request that was already rejected",
+				channel_id
+			)),
+			Some(_) => Ok(()),
+		}
+	}
+
+	/// Blocknil patch (bLIP-36 3/6): answers the funding request named by `request_id` with a
+	/// rejection.
+	///
+	/// Nothing is sent and the quiescence goes on. bLIP-36: "we use an explicit message
+	/// instead of using `error` or `tx_abort`" to reject, a message that is not this channel's
+	/// to send, and the buyer answers it with `tx_abort` for its `splice_init`. So the request
+	/// is kept, marked as rejected, until that `tx_abort` comes (see [`Channel::tx_abort`]) or
+	/// the quiescence ends another way.
+	///
+	/// A refusal leaves the channel as it was.
+	pub(super) fn reject_funding_request(&mut self, request_id: &[u8; 32]) -> Result<(), String> {
+		self.check_funding_request_to_answer(request_id, "rejected")?;
+		let request = self.pending_funding_request.as_mut().expect("checked above");
+		request.rejected = true;
+		Ok(())
+	}
+
+	/// Blocknil patch (bLIP-36 3/6): the id of a funding request that ended since the last
+	/// call without having been accepted or rejected, if there is one. To be called by
+	/// whatever may have ended a quiescence the counterparty started, so that the application
+	/// is told that its answer is no longer wanted.
+	pub(super) fn take_funding_request_ended_unanswered(&mut self) -> Option<[u8; 32]> {
+		self.funding_request_ended_unanswered.take()
 	}
 
 	/// The checks of [`Self::accept_funding_request`] past the first, and the start of the
@@ -16377,7 +16441,15 @@ where
 		// the quiescence it was made in. Whatever ends that quiescence (a disconnect above all,
 		// which is how a request nobody answers ends) drops it, so it can't be answered later
 		// on a channel that has moved on.
-		self.pending_funding_request = None;
+		//
+		// Blocknil patch (bLIP-36 3/6): if it had no answer, its id is kept for the application
+		// to be told. One we rejected is over for the application already.
+		if let Some(request) = self.pending_funding_request.take() {
+			if !request.rejected {
+				debug_assert!(self.funding_request_ended_unanswered.is_none());
+				self.funding_request_ended_unanswered = Some(request.request_id);
+			}
+		}
 		was_quiescent
 	}
 
@@ -16400,7 +16472,8 @@ where
 		self.quiescent_action.as_ref()
 	}
 
-	/// Blocknil patch (bLIP-36 1/6): the id of the funding request waiting for our answer, if any.
+	/// Blocknil patch (bLIP-36 1/6): the id of the funding request the channel holds, if any:
+	/// one waiting for our answer or (bLIP-36 3/6) one we rejected.
 	#[cfg(test)]
 	pub(super) fn pending_funding_request_id(&self) -> Option<[u8; 32]> {
 		self.pending_funding_request.as_ref().map(|request| request.request_id)
@@ -16758,6 +16831,7 @@ impl<SP: SignerProvider> OutboundV1Channel<SP> {
 			quiescent_action: None,
 			quiescent_for_our_proposal: false,
 			pending_funding_request: None,
+			funding_request_ended_unanswered: None,
 		};
 
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
@@ -17097,6 +17171,7 @@ impl<SP: SignerProvider> InboundV1Channel<SP> {
 			quiescent_action: None,
 			quiescent_for_our_proposal: false,
 			pending_funding_request: None,
+			funding_request_ended_unanswered: None,
 		};
 		let need_channel_ready = channel.check_get_channel_ready(0, logger).is_some()
 			|| channel.context.signer_pending_channel_ready;
@@ -19002,6 +19077,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			quiescent_action: None,
 			quiescent_for_our_proposal: false,
 			pending_funding_request: None,
+			funding_request_ended_unanswered: None,
 		})
 	}
 }

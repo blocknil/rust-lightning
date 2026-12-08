@@ -23191,7 +23191,7 @@ fn blip36_splice_init_with_no_request_answered_by_a_seller() {
 
 #[test]
 fn blip36_funding_request_unanswered_disconnects_at_the_timeout() {
-	// F2. Nothing answers the request. The provider is quiescent, so it disconnects the wallet
+	// F2, and F4 for the event. Nothing answers the request. The provider is quiescent, so it disconnects the wallet
 	// at its `DISCONNECT_PEER_AWAITING_RESPONSE_TICKS`th timer tick: the request starts no
 	// timer of its own and stops none. After the reconnect neither side is quiescent and
 	// payments flow both ways.
@@ -23208,7 +23208,7 @@ fn blip36_funding_request_unanswered_disconnects_at_the_timeout() {
 	let (wallet_contribution, _, splice_init) =
 		blip36_splice_init_with_request(provider, wallet, channel_id, None);
 	provider.node.handle_splice_init(wallet_id, &splice_init);
-	blip36_expect_funding_requested(provider, wallet, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
 
 	for tick in 1..=DISCONNECT_PEER_AWAITING_RESPONSE_TICKS {
 		provider.node.timer_tick_occurred();
@@ -23222,8 +23222,9 @@ fn blip36_funding_request_unanswered_disconnects_at_the_timeout() {
 
 	provider.node.peer_disconnected(wallet_id);
 	wallet.node.peer_disconnected(provider_id);
-	// The provider had no round, so it has nothing to report; the wallet's round fails.
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	// The provider had no round to fail. Its application is told that the request ended with
+	// no answer (F4); the wallet's round fails.
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 
@@ -23258,7 +23259,8 @@ fn blip36_funding_request_dropped_at_disconnect() {
 	provider.node.peer_disconnected(wallet_id);
 	wallet.node.peer_disconnected(provider_id);
 	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	// F4: the application is told that the request ended with no answer.
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, first_request_id);
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 	blip36_reconnect(provider, wallet, true);
@@ -23333,14 +23335,15 @@ fn blip36_funding_request_leaves_providers_queued_contribution_queued() {
 	let queued_details = provider.node.list_channels()[0].splice_details.clone();
 	assert!(queued_details.is_some());
 	provider.node.handle_splice_init(wallet_id, &splice_init);
-	blip36_expect_funding_requested(provider, wallet, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
 	// The request changed none of it: no round was started with the queued contribution.
 	assert_eq!(provider.node.list_channels()[0].splice_details, queued_details);
 
 	provider.node.peer_disconnected(wallet_id);
 	wallet.node.peer_disconnected(provider_id);
-	// The provider's contribution has not failed: no event.
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	// The provider's contribution has not failed: the only event is the one that tells its
+	// application that the request ended with no answer (F4).
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 
@@ -23441,51 +23444,6 @@ fn blip36_funding_request_gone_after_reload() {
 }
 
 #[test]
-fn blip36_tx_abort_while_funding_request_pending_is_ignored() {
-	// F2, pinned as it is today. The wallet gives up while its request waits for the provider's
-	// answer and sends `tx_abort`. The provider has no round to abort: it sends no `tx_abort`
-	// back, raises no event, stays quiescent, and still holds the request. The two sides now
-	// disagree, and only the provider's timeout ends it.
-	let chanmon_cfgs = create_chanmon_cfgs(2);
-	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
-	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-	let (provider, wallet) = (&nodes[0], &nodes[1]);
-	let provider_id = provider.node.get_our_node_id();
-	let wallet_id = wallet.node.get_our_node_id();
-	blip36_set_will_fund_rates(provider, wallet);
-	let channel_id = blip36_open_channel(&nodes);
-
-	let (wallet_contribution, _, splice_init) =
-		blip36_splice_init_with_request(provider, wallet, channel_id, None);
-	provider.node.handle_splice_init(wallet_id, &splice_init);
-	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
-
-	wallet.node.cancel_funding_contributed(&channel_id, &provider_id).unwrap();
-	let reason = NegotiationFailureReason::LocallyCanceled;
-	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
-	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
-
-	provider.node.handle_tx_abort(wallet_id, &tx_abort);
-	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
-	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
-	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), Some(request_id));
-
-	for tick in 1..=DISCONNECT_PEER_AWAITING_RESPONSE_TICKS {
-		provider.node.timer_tick_occurred();
-		let disconnects = blip36_disconnects_peer(provider);
-		assert_eq!(disconnects, tick == DISCONNECT_PEER_AWAITING_RESPONSE_TICKS);
-	}
-	provider.node.peer_disconnected(wallet_id);
-	wallet.node.peer_disconnected(provider_id);
-	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
-	blip36_reconnect(provider, wallet, true);
-	blip36_assert_payments_flow(provider, wallet);
-}
-
-#[test]
 fn blip36_stfu_while_funding_request_pending_is_warned() {
 	// F2, pinned as it is today. An `stfu` while a request waits for its answer is answered as
 	// any `stfu` on a quiescent channel: a warning, no disconnect. The request stays.
@@ -23559,7 +23517,8 @@ fn blip36_shutdown_while_funding_request_pending_disconnects() {
 	provider.node.peer_disconnected(wallet_id);
 	wallet.node.peer_disconnected(provider_id);
 	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
-	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	// F4: the application is told that the request ended with no answer.
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 	blip36_reconnect(provider, wallet, true);
@@ -23845,6 +23804,7 @@ fn blip36_accept_refused_for_a_request_that_is_gone() {
 
 	provider.node.peer_disconnected(wallet_id);
 	wallet.node.peer_disconnected(provider_id);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_a);
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 	blip36_reconnect(provider, wallet, true);
@@ -24473,6 +24433,7 @@ fn blip36_accept_after_a_shutdown_was_refused_while_pending() {
 
 	provider.node.peer_disconnected(wallet_id);
 	wallet.node.peer_disconnected(provider_id);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
 	let reason = NegotiationFailureReason::PeerDisconnected;
 	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
 
@@ -24491,4 +24452,493 @@ fn blip36_accept_after_a_shutdown_was_refused_while_pending() {
 		None,
 	);
 	blip36_assert_payments_flow(provider, wallet);
+}
+
+// bLIP-36 stage F, step F4: the seller rejects a funding request, and the buyer ends its
+// `splice_init` with `tx_abort`. The rejection's own message (`cancel_on_the_fly_funding`) is
+// not LDK's to send, so in these tests the wallet is simply told to give up, as it is on
+// receiving that message: it sends `tx_abort`, as an unmodified initiator does.
+
+/// The provider has exactly one event: `SpliceFundingRequestCancelled` for `request_id`.
+#[cfg(test)]
+fn blip36_expect_funding_request_cancelled<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	request_id: [u8; 32],
+) {
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	let expected = Event::SpliceFundingRequestCancelled {
+		channel_id,
+		user_channel_id: provider.node.list_channels()[0].user_channel_id,
+		counterparty_node_id: wallet.node.get_our_node_id(),
+		request_id,
+	};
+	assert_eq!(events[0], expected);
+}
+
+/// The provider rejects `request_id`: nothing is sent, nothing is raised, the channel stays
+/// quiescent and still holds the request.
+#[cfg(test)]
+fn blip36_reject_funding_request<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	request_id: [u8; 32],
+) {
+	let wallet_id = wallet.node.get_our_node_id();
+	provider.node.reject_splice_funding_request(&channel_id, &wallet_id, &request_id).unwrap();
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert!(msg_events.is_empty(), "{msg_events:?}");
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::Quiescent);
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), Some(request_id));
+	check_added_monitors(provider, 0);
+}
+
+/// The provider's rejection of `request_id` is refused for `reason` and changes nothing: no
+/// message, no event, the request that was held (`pending_request_id`) still is, and the
+/// channel's quiescence is as it was.
+#[cfg(test)]
+fn blip36_assert_reject_refused<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	request_id: [u8; 32], reason: &str, pending_request_id: Option<[u8; 32]>,
+) {
+	let wallet_id = wallet.node.get_our_node_id();
+	let quiescence = blip36_quiescence(provider, wallet, &channel_id);
+	let result = provider.node.reject_splice_funding_request(&channel_id, &wallet_id, &request_id);
+	assert_eq!(result, Err(APIError::APIMisuseError { err: reason.to_owned() }));
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert!(msg_events.is_empty(), "{msg_events:?}");
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), pending_request_id);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), quiescence);
+}
+
+/// The wallet gives its splice up while it waits for `splice_ack`: its contribution fails, it
+/// leaves quiescence and its `tx_abort` is returned, not yet delivered.
+#[cfg(test)]
+fn blip36_wallet_gives_up<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	wallet_contribution: &FundingContribution,
+) -> msgs::TxAbort {
+	let provider_id = provider.node.get_our_node_id();
+	wallet.node.cancel_funding_contributed(&channel_id, &provider_id).unwrap();
+	let reason = NegotiationFailureReason::LocallyCanceled;
+	blip36_expect_fee_only_failed(wallet, &channel_id, wallet_contribution, reason);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+	tx_abort
+}
+
+/// The wallet's `tx_abort` reaches a provider that holds its funding request. The provider
+/// echoes it, leaves quiescence and holds no request any more; the echo reaches the wallet,
+/// which has nothing more to say. Nothing is stored or broadcast. The provider's events are
+/// left for the caller.
+#[cfg(test)]
+fn blip36_tx_abort_ends_funding_request<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	tx_abort: &msgs::TxAbort,
+) {
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	provider.node.handle_tx_abort(wallet_id, tx_abort);
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	let tx_abort_echo = match &msg_events[0] {
+		MessageSendEvent::SendTxAbort { node_id, msg } => {
+			assert_eq!(*node_id, wallet_id);
+			msg.clone()
+		},
+		other => panic!("Expected SendTxAbort, got {other:?}"),
+	};
+	assert_eq!(tx_abort_echo.channel_id, channel_id);
+	assert_eq!(tx_abort_data(&tx_abort_echo), "Acknowledged tx_abort");
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+	assert!(provider.node.list_channels()[0].splice_details.is_none());
+
+	wallet.node.handle_tx_abort(provider_id, &tx_abort_echo);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+	assert!(wallet.node.list_channels()[0].splice_details.is_none());
+	check_added_monitors(provider, 0);
+	check_added_monitors(wallet, 0);
+	assert!(provider.tx_broadcaster.txn_broadcast().is_empty());
+	assert!(wallet.tx_broadcaster.txn_broadcast().is_empty());
+}
+
+#[test]
+fn blip36_reject_then_buyers_tx_abort_is_echoed() {
+	// F4. The provider rejects the request. LDK sends nothing for that (bLIP-36's
+	// `cancel_on_the_fly_funding` is the application's to send) and the channel stays quiescent.
+	// The wallet, told of the rejection, ends its `splice_init` with `tx_abort`; the provider
+	// echoes it and both leave quiescence. No `SpliceFundingRequestCancelled`: the provider
+	// answered. Payments flow both ways, and a second request is heard and can be accepted.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let wallet_balance_before = blip36_balance_msat(wallet, provider, channel_id);
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+
+	blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+
+	let tx_abort = blip36_wallet_gives_up(provider, wallet, channel_id, &wallet_contribution);
+	blip36_tx_abort_ends_funding_request(provider, wallet, channel_id, &tx_abort);
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_balance_before);
+	blip36_assert_payments_flow(provider, wallet);
+
+	// The wallet asks again: a new request, with its own id, which the provider accepts.
+	let (_, _, splice_init) = blip36_splice_init_with_request(provider, wallet, channel_id, None);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let second_request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	assert_ne!(second_request_id, request_id);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	blip36_accept_funding_request(provider, wallet, channel_id, second_request_id, contribution);
+}
+
+#[test]
+fn blip36_tx_abort_while_funding_request_pending_is_echoed() {
+	// F4 (F2 pinned the opposite, as it was then). The wallet gives up while its request waits
+	// for the provider's answer and sends `tx_abort`. The provider echoes it, leaves quiescence
+	// and drops the request, and tells the application with `SpliceFundingRequestCancelled`
+	// that its answer is no longer wanted. An answer that comes all the same is refused.
+	// Payments flow both ways with no disconnect, and a second request is heard.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+
+	let tx_abort = blip36_wallet_gives_up(provider, wallet, channel_id, &wallet_contribution);
+	blip36_tx_abort_ends_funding_request(provider, wallet, channel_id, &tx_abort);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
+
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	blip36_assert_reject_refused(provider, wallet, channel_id, request_id, &reason, None);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		None,
+	);
+
+	// No timer is left running at the provider: it does not disconnect the wallet.
+	for _ in 0..DISCONNECT_PEER_AWAITING_RESPONSE_TICKS {
+		provider.node.timer_tick_occurred();
+		wallet.node.timer_tick_occurred();
+		assert!(!blip36_disconnects_peer(provider));
+		assert!(!blip36_disconnects_peer(wallet));
+	}
+	blip36_assert_payments_flow(provider, wallet);
+
+	let (_, _, splice_init) = blip36_splice_init_with_request(provider, wallet, channel_id, None);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let second_request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	assert_ne!(second_request_id, request_id);
+}
+
+#[test]
+fn blip36_rejected_request_with_no_tx_abort_disconnects_at_the_timeout() {
+	// F4. The provider rejects the request and the wallet never sends `tx_abort`. The provider
+	// stays quiescent, holding the rejected request, and disconnects the wallet at its
+	// `DISCONNECT_PEER_AWAITING_RESPONSE_TICKS`th timer tick, counted from the start of the
+	// quiescence: the rejection starts no timer and stops none. The disconnect ends the
+	// request with no `SpliceFundingRequestCancelled`, as the provider answered. After the
+	// reconnect payments flow and a new request is heard.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+
+	// The first tick passes before the rejection.
+	provider.node.timer_tick_occurred();
+	assert!(!blip36_disconnects_peer(provider));
+	blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+	for tick in 2..=DISCONNECT_PEER_AWAITING_RESPONSE_TICKS {
+		provider.node.timer_tick_occurred();
+		let disconnects = blip36_disconnects_peer(provider);
+		assert_eq!(disconnects, tick == DISCONNECT_PEER_AWAITING_RESPONSE_TICKS);
+	}
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+
+	blip36_reconnect(provider, wallet, true);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+	blip36_assert_payments_flow(provider, wallet);
+
+	let (_, _, splice_init) = blip36_splice_init_with_request(provider, wallet, channel_id, None);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let second_request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	assert_ne!(second_request_id, request_id);
+}
+
+#[test]
+fn blip36_reject_refused_with_no_funding_request_pending() {
+	// F4. A rejection with no request on the channel is refused; so is one for a channel or a
+	// peer we don't have. Nothing changes, and the channel is not quiescent.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	blip36_assert_reject_refused(provider, wallet, channel_id, [1; 32], &reason, None);
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
+
+	let no_channel = ChannelId([5; 32]);
+	let result = provider.node.reject_splice_funding_request(&no_channel, &wallet_id, &[1; 32]);
+	assert!(matches!(result, Err(APIError::ChannelUnavailable { .. })), "{result:?}");
+	let result = provider.node.reject_splice_funding_request(&channel_id, &provider_id, &[1; 32]);
+	assert!(matches!(result, Err(APIError::ChannelUnavailable { .. })), "{result:?}");
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_reject_refused_for_another_request_than_the_one_pending() {
+	// F4. A rejection names its request, as an accept does. One that names another request
+	// than the one waiting (an earlier one, dropped at a disconnect) is refused and leaves the
+	// one waiting as it is: it can still be accepted.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let (wallet_contribution, _, request_a) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_a);
+	let reason = NegotiationFailureReason::PeerDisconnected;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+	blip36_reconnect(provider, wallet, true);
+
+	let (_, _, splice_init) = blip36_splice_init_with_request(provider, wallet, channel_id, None);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_b = blip36_expect_funding_requested(provider, wallet, &splice_init);
+
+	let reason =
+		format!("Channel {channel_id} has another funding request pending than the one rejected");
+	blip36_assert_reject_refused(provider, wallet, channel_id, request_a, &reason, Some(request_b));
+
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	blip36_accept_funding_request(provider, wallet, channel_id, request_b, contribution);
+}
+
+#[test]
+fn blip36_reject_is_final() {
+	// F4. A rejected request can be neither accepted nor rejected again: the wallet may have
+	// been told. Both are refused and change nothing. The request is still held, so the
+	// wallet's `tx_abort` is still echoed.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request = blip36_request_funds();
+	let (wallet_contribution, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+	blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+
+	let reason = format!("Channel {channel_id} has a funding request that was already rejected");
+	blip36_assert_reject_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		&reason,
+		Some(request_id),
+	);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+
+	let tx_abort = blip36_wallet_gives_up(provider, wallet, channel_id, &wallet_contribution);
+	blip36_tx_abort_ends_funding_request(provider, wallet, channel_id, &tx_abort);
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_second_splice_init_after_reject_is_refused() {
+	// F4. A rejected request is held until the quiescence ends, so a second `splice_init` in
+	// the same quiescence is refused as one on top of a request that waits is: the wallet has
+	// to end the first with `tx_abort` before it asks again.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let (_, splice_init, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+	blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	match &msg_events[0] {
+		MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::DisconnectPeerWithWarning { msg },
+			..
+		} => {
+			let expected = format!("Channel {channel_id} already has a funding request pending");
+			assert_eq!(msg.data, expected);
+		},
+		other => panic!("Expected a warning and a disconnect, got {other:?}"),
+	}
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), Some(request_id));
+}
+
+/// A `tx_init_rbf` from the wallet reaches a provider that holds the wallet's funding request.
+/// The provider refuses it with `tx_abort`, which ends the quiescence and the request. The
+/// provider's events are left for the caller.
+#[cfg(test)]
+fn blip36_tx_init_rbf_ends_funding_request<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	splice_init: &msgs::SpliceInit,
+) {
+	let wallet_id = wallet.node.get_our_node_id();
+	let tx_init_rbf = msgs::TxInitRbf {
+		channel_id,
+		locktime: splice_init.locktime,
+		feerate_sat_per_1000_weight: splice_init.funding_feerate_per_kw,
+		funding_output_contribution: Some(splice_init.funding_contribution_satoshis),
+	};
+	provider.node.handle_tx_init_rbf(wallet_id, &tx_init_rbf);
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	assert!(matches!(msg_events[0], MessageSendEvent::SendTxAbort { .. }), "{msg_events:?}");
+	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+}
+
+#[test]
+fn blip36_tx_init_rbf_while_funding_request_pending_cancels_it() {
+	// F4. A `tx_init_rbf` on top of a request that waits for its answer has no splice to
+	// replace: the provider refuses it with `tx_abort`, which ends the quiescence and drops
+	// the request. The application is told with `SpliceFundingRequestCancelled`, and an answer
+	// that comes all the same is refused.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request = blip36_request_funds();
+	let (_, splice_init, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+
+	blip36_tx_init_rbf_ends_funding_request(provider, wallet, channel_id, &splice_init);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
+
+	let reason = format!("Channel {channel_id} has no funding request pending");
+	blip36_assert_reject_refused(provider, wallet, channel_id, request_id, &reason, None);
+}
+
+#[test]
+fn blip36_tx_init_rbf_after_reject_raises_no_event() {
+	// F4. As above for a request the provider rejected: it is dropped the same way, with no
+	// `SpliceFundingRequestCancelled`, as the provider answered.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request = blip36_request_funds();
+	let (_, splice_init, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request);
+	blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+
+	blip36_tx_init_rbf_ends_funding_request(provider, wallet, channel_id, &splice_init);
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn blip36_tx_abort_while_funding_request_pending_starts_providers_queued_splice() {
+	// F4. A provider with a contribution of its own queued holds a request, and the wallet
+	// gives the request up. The request touched nothing of the provider's contribution, so
+	// once the `tx_abort` exchange has ended the quiescence the provider starts its own splice
+	// with it: its `stfu` goes out with the echo.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	blip36_set_will_fund_rates(provider, wallet);
+	let channel_id = blip36_open_channel(&nodes);
+
+	let provider_adds = Amount::from_sat(20_000);
+	let (wallet_contribution, provider_contribution, splice_init) =
+		blip36_splice_init_with_request(provider, wallet, channel_id, Some(provider_adds));
+	let provider_contribution = provider_contribution.unwrap();
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+
+	let tx_abort = blip36_wallet_gives_up(provider, wallet, channel_id, &wallet_contribution);
+	provider.node.handle_tx_abort(wallet_id, &tx_abort);
+	blip36_expect_funding_request_cancelled(provider, wallet, channel_id, request_id);
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	let tx_abort_echo = match &msg_events[0] {
+		MessageSendEvent::SendTxAbort { msg, .. } => msg.clone(),
+		other => panic!("Expected SendTxAbort, got {other:?}"),
+	};
+	let stfu_provider = match &msg_events[1] {
+		MessageSendEvent::SendStfu { msg, .. } => msg.clone(),
+		other => panic!("Expected SendStfu, got {other:?}"),
+	};
+	assert!(stfu_provider.initiator);
+	assert_eq!(blip36_pending_request_id(provider, wallet, &channel_id), None);
+
+	wallet.node.handle_tx_abort(provider_id, &tx_abort_echo);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	wallet.node.handle_stfu(provider_id, &stfu_provider);
+	let stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	assert!(!stfu_wallet.initiator);
+	provider.node.handle_stfu(wallet_id, &stfu_wallet);
+	let splice_init = get_event_msg!(provider, MessageSendEvent::SendSpliceInit, wallet_id);
+	let provider_net_value = provider_contribution.net_value().to_sat();
+	assert_eq!(splice_init.funding_contribution_satoshis, provider_net_value);
+	assert!(splice_init.request_funding.is_none());
+}
+
+#[test]
+fn blip36_splice_funding_request_cancelled_event_round_trips() {
+	// F4. `SpliceFundingRequestCancelled` is written under an odd number of our own (205), so a
+	// build without it skips it, and reads back as written.
+	use crate::util::ser::MaybeReadable;
+	let secp_ctx = Secp256k1::new();
+	let counterparty_node_id =
+		PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
+	let event = Event::SpliceFundingRequestCancelled {
+		channel_id: ChannelId([3; 32]),
+		user_channel_id: u128::MAX - 5,
+		counterparty_node_id,
+		request_id: [9; 32],
+	};
+	let encoded = event.encode();
+	assert_eq!(encoded[0], 205);
+	let decoded = <Event as MaybeReadable>::read(&mut &encoded[..]).unwrap();
+	assert_eq!(decoded, Some(event));
 }
