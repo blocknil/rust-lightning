@@ -67,7 +67,9 @@ use crate::ln::interactivetxs::{
 	AbortReason, HandleTxCompleteValue, InteractiveTxConstructor, InteractiveTxConstructorArgs,
 	InteractiveTxMessageSend, InteractiveTxSigningSession, SharedOwnedInput, SharedOwnedOutput,
 };
-use crate::ln::liquidity_ads::{FundingRate, RequestFunds, WillFund, WillFundRates};
+use crate::ln::liquidity_ads::{
+	FundingRate, PaymentDetails, RequestFunds, WillFund, WillFundRates,
+};
 use crate::ln::msgs;
 use crate::ln::msgs::{ClosingSigned, ClosingSignedFeeRange, DecodeError, OnionErrorPacket};
 use crate::ln::onion_utils::{
@@ -14814,6 +14816,19 @@ where
 				request.payment_details.payment_type(),
 			);
 		}
+		// Of the types we know, only 128 (`from_future_htlc`), whose fee the caller takes from
+		// the payments it relays afterwards, is sold. Types 0 and 130 have the fee paid inside
+		// the funding transaction, from the buyer's balance, and nothing here moves it: signing
+		// `will_fund` for them would give the funds for nothing (and a buyer that follows the
+		// spec would count the fee in, so the first `commitment_signed` would not verify).
+		// Refused, though advertised, until stage G (G1-G7 take the fee inside the splice).
+		if !matches!(request.payment_details, PaymentDetails::FromFutureHtlc { .. }) {
+			refuse!(
+				"Channel {} funding request names a payment type ({}) that is not sold yet",
+				channel_id,
+				request.payment_details.payment_type(),
+			);
+		}
 
 		// 4. Liquidity ads: a seller that is paid for its funds MUST fund more than zero. And
 		// the amount is one the rate is offered for. The sign is checked before any amount is
@@ -14856,6 +14871,18 @@ where
 					feerate,
 					min_feerate,
 				),
+				// The buyer's feerate is so high that our fee would pass what the contribution
+				// holds beyond its value (its fee estimate and its change): its maximum
+				// feerate, if any, did not stop it.
+				Err(FeeRateAdjustmentError::FeeBufferInsufficient {
+					available, required, ..
+				}) => refuse!(
+					"Channel {} funding request's feerate ({}) would cost us {} in fees, more than the {} the contribution holds for them",
+					channel_id,
+					feerate,
+					required,
+					available,
+				),
 				Err(e) => refuse!(
 					"Channel {} funding request's feerate ({}) does not suit the contribution: {}",
 					channel_id,
@@ -14864,6 +14891,8 @@ where
 				),
 			};
 		// 4 again, for the value at the buyer's feerate: what we tell the buyer we fund.
+		// Both are kept: the first refuses before any feerate is looked at, with the value the
+		// caller chose, and this one holds what goes on the wire, which the feerate can change.
 		if let Err(reason) = Self::check_sold_funding(channel_id, our_funding_contribution, rate) {
 			refuse!("{}", reason);
 		}
@@ -15163,6 +15192,14 @@ where
 			msg.feerate_sat_per_1000_weight,
 			our_funding_inputs,
 			our_funding_outputs,
+			// Blocknil patch (bLIP-36 2/6): a replacement is never marked as a purchase, also
+			// when the splice it replaces was one. Liquidity ads has the recipient of
+			// `tx_init_rbf` fail it when it carries no `request_funding` and the previous
+			// transaction had one; that is not checked here, as the purchase is not kept with
+			// its candidate. Today a purchase's replacement is stopped only by the rule that a
+			// channel with a zero-conf splice setting never replaces a splice, which a seller's
+			// channels have. Stage G closes it: G2 keeps the purchase with the candidate, G5
+			// makes the check.
 			false,
 		);
 		let pending_splice = self.pending_splice.as_mut().expect("pending_splice should exist");
