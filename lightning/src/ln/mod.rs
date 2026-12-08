@@ -98,6 +98,8 @@ mod max_payment_path_len_tests;
 #[allow(unused_mut)]
 mod monitor_tests;
 #[cfg(test)]
+mod offered_htlc_tests;
+#[cfg(test)]
 #[allow(unused_mut)]
 mod offers_tests;
 #[cfg(test)]
