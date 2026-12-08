@@ -34072,6 +34072,11 @@ fn blip36_g4a_type_130_through_tx_complete() {
 		handshake.splice_ack.funding_contribution_satoshis,
 		handshake.new_funding_script(),
 	);
+	// No `tx_abort` from the wallet: had our part of the output been shifted by the fee as
+	// well, the wallet would count the provider's part as larger than what the provider put
+	// in, and abort here with "Total value of outputs exceeds total value of inputs".
+	let msg_events = wallet.node.get_and_clear_pending_msg_events();
+	assert!(msg_events.is_empty(), "{msg_events:?}");
 	blip36_sign_funding_transaction(provider);
 	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
