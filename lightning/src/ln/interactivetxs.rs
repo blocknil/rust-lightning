@@ -371,14 +371,20 @@ impl ConstructedTransaction {
 		if context.whole_transaction_fee_rule {
 			// Blocknil patch (bLIP-36 4/6): the counterparty was allowed to add nothing (a
 			// buyer of liquidity that pays from the payment to come), so it can't be held to
-			// paying for its own weight. A BOLT 2 rule is set aside for it: in interactive
-			// transaction construction, the receiver of `tx_complete` MUST fail the
-			// negotiation if "the peer's paid feerate does not meet or exceed the agreed
-			// feerate (based on the minimum fee)", the check in the other branch below.
-			// bLIP-36 asks for that: for this payment type the seller "SHOULD allow the sender
-			// to contribute nothing to the funding transaction if combined with bLIP 33"
-			// (its rule for `open_channel2`, which it applies to splices). We don't implement
-			// bLIP 33 and give the allowance without it (stage F design, F5).
+			// paying for its own weight. Two BOLT 2 rules of interactive transaction
+			// construction are set aside for it. One is who pays: "The initiator is
+			// responsible for paying the fees for the following fields, to be referred to as
+			// the common fields", and "The rest of the transaction bytes' fees are the
+			// responsibility of the peer who contributed that input or output"; here the
+			// counterparty is the initiator and contributed the shared input and output, and
+			// we pay for all of it. The other is the check: the receiver of `tx_complete`
+			// MUST fail the negotiation if "the peer's paid feerate does not meet or exceed
+			// the agreed feerate (based on the minimum fee)", the check in the other branch
+			// below. bLIP-36 asks for that: for this payment type the seller "SHOULD allow
+			// the sender to contribute nothing to the funding transaction if combined with
+			// bLIP 33" (its rule for `open_channel2`, which it applies to splices). We don't
+			// implement bLIP 33 and give the allowance without it. This divergence from
+			// BOLT 2 is approved by the owner (2026-12-08; stage F design, section 10, X).
 			//
 			// What is checked in place of that rule is the transaction: its fee is at least
 			// half of what the agreed feerate asks for its weight. That is eclair's rule for

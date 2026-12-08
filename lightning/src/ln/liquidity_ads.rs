@@ -528,6 +528,113 @@ pub fn fees(
 	Ok(Fees { mining_sat: mining, service_sat: service })
 }
 
+/// A purchase of funds in a splice, as one side records it once the buyer's `request_funds` and
+/// the seller's `will_fund` have been exchanged: what was asked for, what the seller adds, at
+/// which feerate, and the fee those come to.
+///
+/// Liquidity ads, "Computing liquidity fees" (`07-routing-gossip.md:1202-1204`): "When
+/// `request_funds` and `will_fund` have been exchanged, the buyer agrees to pay fees to the
+/// seller for the funding they provide". This record is that agreement. Each side builds it
+/// once, when it agrees: the seller when it accepts the request, the buyer when the seller's
+/// answer has passed its checks. Every later step reads it; none computes the fee again.
+///
+/// Its inputs are wire values only, the same on both sides: the request (sent in `splice_init`),
+/// the feerate of `splice_init` and the seller's contribution in `splice_ack`. So the two sides'
+/// records differ only in [`Self::is_buyer`]. Only [`Self::new`] builds one, and it computes
+/// [`Self::fees`] with [`fees`], so a record's fee always matches its inputs.
+///
+/// Blocknil patch (bLIP-36 stage G, step G1; infra `docs/notes/blip36-stage-g-design.md` §5).
+/// Kept with the round under negotiation and never written: nothing moves a balance on it yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiquidityPurchase {
+	is_buyer: bool,
+	request: RequestFunds,
+	seller_contribution_sats: u64,
+	funding_feerate_per_kw: u32,
+	fees: Fees,
+}
+
+impl LiquidityPurchase {
+	/// The record of a purchase of funds in a splice, `is_buyer` saying which side we are.
+	///
+	/// `seller_contribution_sats` is the seller's `funding_contribution_satoshis` in
+	/// `splice_ack`, and `funding_feerate_per_kw` the feerate of `splice_init`. The fee is
+	/// computed by [`fees`] for an existing channel, so it counts the smaller of the seller's
+	/// contribution and the amount requested.
+	///
+	/// Returns `Err` where [`fees`] does, and where the fee in msat would not fit an `i64`, so
+	/// that [`Self::fee_shift_msat`] can't fail. Neither happens for a contribution the rate's
+	/// range allows (at most `u32::MAX` sats, row 12 of the fixed table).
+	pub fn new(
+		is_buyer: bool, request: RequestFunds, seller_contribution_sats: u64,
+		funding_feerate_per_kw: u32,
+	) -> Result<Self, ()> {
+		let fees = fees(
+			&request.funding_rate,
+			funding_feerate_per_kw,
+			request.requested_sats,
+			seller_contribution_sats,
+			false,
+		)?;
+		let fits = fees.total_sat().checked_mul(1000).is_some_and(|msat| msat <= i64::MAX as u64);
+		if !fits {
+			return Err(());
+		}
+		Ok(Self { is_buyer, request, seller_contribution_sats, funding_feerate_per_kw, fees })
+	}
+
+	/// Whether we are the buyer: the side that asked for the funds and pays the fee.
+	pub fn is_buyer(&self) -> bool {
+		self.is_buyer
+	}
+
+	/// The buyer's request: the amount, the rate, how the fee is paid and, for types 128 and
+	/// 130, the payments' hashes.
+	pub fn request(&self) -> &RequestFunds {
+		&self.request
+	}
+
+	/// What the seller adds to the channel, as `splice_ack` says.
+	pub fn seller_contribution_sats(&self) -> u64 {
+		self.seller_contribution_sats
+	}
+
+	/// The feerate of the splice, as `splice_init` says.
+	pub fn funding_feerate_per_kw(&self) -> u32 {
+		self.funding_feerate_per_kw
+	}
+
+	/// The fee, as [`fees`] computed it from the other fields.
+	pub fn fees(&self) -> Fees {
+		self.fees
+	}
+
+	/// What the fee does to our balance in the splice's funding, in msat: the whole fee taken
+	/// from the buyer and given to the seller when it is paid from the buyer's channel balance
+	/// (types 0, `from_channel_balance`, and 130, `from_channel_balance_for_future_htlc`), and
+	/// nothing for every other type: with 128 the fee is taken from the payments relayed later,
+	/// outside the splice, and 129 and unknown types are never sold.
+	///
+	/// Liquidity ads, `from_channel_balance` (`07-routing-gossip.md:1254-1256`): the fee "is
+	/// taken from the buyer's transaction inputs and added to the seller's channel balance
+	/// during the funding flow"; bLIP-36 lines 78-81 for type 130 in a splice.
+	pub fn fee_shift_msat(&self) -> i64 {
+		match self.request.payment_details {
+			PaymentDetails::FromChannelBalance
+			| PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => {
+				// Fits: checked in `new`.
+				let fee_msat = (self.fees.total_sat() * 1000) as i64;
+				if self.is_buyer {
+					-fee_msat
+				} else {
+					fee_msat
+				}
+			},
+			PaymentDetails::FromFutureHtlc { .. } | PaymentDetails::Unknown { .. } => 0,
+		}
+	}
+}
+
 /// Whether a buyer can pay for funds from its channel balance: bLIP-36's seller should reject a
 /// purchase paid any other way, and its buyer must pay this way, when the buyer "has enough
 /// channel balance to pay the liquidity fees". bLIP-36 doesn't say how "enough" is computed; both
@@ -1221,5 +1328,75 @@ mod tests {
 			splice_reserve_sat(channel_sat + requested_sat + 500_000, 354, false),
 			Some(35_000)
 		);
+	}
+
+	// A request at the provider's rate of `fees_fixed_table` row 11, paid by `payment_details`.
+	fn purchase_request(payment_details: PaymentDetails) -> RequestFunds {
+		RequestFunds {
+			requested_sats: 100_000,
+			funding_rate: FundingRate {
+				min_funding_amount_sat: 50_000,
+				max_funding_amount_sat: 2_000_000,
+				funding_weight: 668,
+				funding_fee_basis: 50,
+				funding_fee_base_sat: 0,
+				channel_creation_fee_sat: 0,
+			},
+			payment_details,
+		}
+	}
+
+	#[test]
+	fn liquidity_purchase_fee_is_fees_on_the_wire_values() {
+		// Row 11 of the fixed table: 100,000 sats requested, 200,000 added, at 253 sat/kw. The
+		// fee counts the 100,000 requested, not the 200,000 added: 669 sats.
+		let request = purchase_request(PaymentDetails::FromFutureHtlc { payment_hashes: hashes() });
+		for is_buyer in [true, false] {
+			let purchase = LiquidityPurchase::new(is_buyer, request.clone(), 200_000, 253).unwrap();
+			assert_eq!(
+				purchase.fees(),
+				fees(&request.funding_rate, 253, 100_000, 200_000, false).unwrap()
+			);
+			assert_eq!((purchase.fees().mining_sat(), purchase.fees().service_sat()), (169, 500));
+			assert_eq!(purchase.fees().total_sat(), 669);
+			assert_eq!(purchase.is_buyer(), is_buyer);
+			assert_eq!(purchase.request(), &request);
+			assert_eq!(purchase.seller_contribution_sats(), 200_000);
+			assert_eq!(purchase.funding_feerate_per_kw(), 253);
+		}
+		// Less than requested: the amount added is counted.
+		let smaller = LiquidityPurchase::new(false, request.clone(), 60_000, 253).unwrap();
+		assert_eq!(smaller.fees().service_sat(), 300);
+		// What `fees` refuses, and a fee whose msat would not fit an i64 (row 13's).
+		assert_eq!(LiquidityPurchase::new(true, request.clone(), MAX_MONEY_SAT + 1, 253), Err(()));
+		let money = RequestFunds {
+			requested_sats: MAX_MONEY_SAT,
+			funding_rate: FundingRate { funding_fee_basis: u16::MAX, ..request.funding_rate },
+			..request.clone()
+		};
+		assert_eq!(LiquidityPurchase::new(true, money, MAX_MONEY_SAT, 0), Err(()));
+	}
+
+	const MAX_MONEY_SAT: u64 = 2_100_000_000_000_000;
+
+	#[test]
+	fn liquidity_purchase_fee_shift_by_type_and_side() {
+		// 669 sats, as above. Types 0 and 130 move it from the buyer to the seller in the
+		// funding; 128 takes it from the payments relayed later, and 129 (read as an unknown
+		// type) is never sold, so neither moves anything.
+		let cases = [
+			(PaymentDetails::FromChannelBalance, 669_000),
+			(PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: hashes() }, 669_000),
+			(PaymentDetails::FromFutureHtlc { payment_hashes: hashes() }, 0),
+			(PaymentDetails::Unknown { payment_type: 129, data: vec![] }, 0),
+		];
+		for (payment_details, seller_gets_msat) in cases {
+			let request = purchase_request(payment_details);
+			let buyer = LiquidityPurchase::new(true, request.clone(), 200_000, 253).unwrap();
+			let seller = LiquidityPurchase::new(false, request.clone(), 200_000, 253).unwrap();
+			let payment_type = request.payment_details.payment_type();
+			assert_eq!(buyer.fee_shift_msat(), -seller_gets_msat, "type {}", payment_type);
+			assert_eq!(seller.fee_shift_msat(), seller_gets_msat, "type {}", payment_type);
+		}
 	}
 }
