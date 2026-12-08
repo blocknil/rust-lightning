@@ -258,9 +258,9 @@ pub enum NegotiationFailureReason {
 	/// Blocknil patch (bLIP-36 6/6): the contribution carried a request for the counterparty
 	/// to add funds ([`FundingContribution::with_funding_request`]), and the counterparty's
 	/// `splice_ack` did not meet it: it carried no `will_fund`, a `will_fund` for another rate
-	/// or another funding output, an invalid signature, or an amount below the least the
-	/// request named or outside the rate's range. Also the reason when the counterparty
-	/// answers with `will_fund` and nothing was requested.
+	/// or another funding output, an invalid signature, or an amount below the least or above
+	/// the most the request named, or outside the rate's range. Also the reason when the
+	/// counterparty answers with `will_fund` and nothing was requested.
 	///
 	/// The negotiation was aborted before anything was added to the transaction, and the
 	/// channel is usable. The counterparty refused nothing: it answered wrongly, so the same

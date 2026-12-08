@@ -15181,6 +15181,25 @@ where
 		self.is_rbf_compatible()
 			.map_err(|msg| ChannelError::Abort(AbortReason::RbfUnavailable(msg)))?;
 
+		// Blocknil patch (bLIP-36 6/6): the splice to be replaced is one we bought funds in.
+		// Liquidity ads, the recipient of `tx_init_rbf`: "MUST fail the negotiation" when it
+		// carries no `request_funding` and the previous transaction had one. As the buyer we
+		// know the previous transaction had one from our own contribution to it, which
+		// carries the request. A `tx_init_rbf` cannot carry a request yet, so every
+		// replacement of a purchase is failed: it would drop the purchase's terms and take
+		// our contribution into a round that was never checked as a purchase.
+		if self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.latest_contribution())
+			.is_some_and(|contribution| contribution.funding_request().is_some())
+		{
+			return Err(ChannelError::Abort(AbortReason::RbfUnavailable(
+				"The splice to replace is a purchase of funds, and tx_init_rbf has no request_funding"
+					.into(),
+			)));
+		}
+
 		let (pending_splice, last_candidate) = self
 			.pending_splice
 			.as_ref()
@@ -15354,9 +15373,11 @@ where
 			// Blocknil patch (bLIP-36 2/6): a replacement is never marked as a purchase, also
 			// when the splice it replaces was one. Liquidity ads has the recipient of
 			// `tx_init_rbf` fail it when it carries no `request_funding` and the previous
-			// transaction had one; that is not checked here, as the purchase is not kept with
-			// its candidate. Today a purchase's replacement is stopped only by the rule that a
-			// channel with a zero-conf splice setting never replaces a splice, which a seller's
+			// transaction had one. The buyer of the previous transaction makes that check
+			// when it validates `tx_init_rbf`: its own contribution carries the request. The
+			// seller of it does not, as the purchase is not kept with its candidate: a
+			// buyer's replacement of a purchase is stopped only by the rule that a channel
+			// with a zero-conf splice setting never replaces a splice, which a seller's
 			// channels have. Stage G closes it: G2 keeps the purchase with the candidate, G5
 			// makes the check.
 			false,
@@ -15534,16 +15555,6 @@ where
 		let mut new_keys = self.funding.get_holder_pubkeys().clone();
 		new_keys.funding_pubkey = *new_holder_funding_key;
 
-		let new_funding = self
-			.validate_splice_contributions(
-				our_funding_contribution,
-				their_funding_contribution,
-				msg.funding_pubkey,
-				new_keys,
-				min_funding_satoshis,
-			)
-			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
-
 		// Blocknil patch (bLIP-36 6/6): the counterparty's answer to our request for funds is
 		// checked here, before any input or output is added to the transaction. Liquidity ads,
 		// the receiver of `accept_channel2`, applied to `splice_ack` as bLIP-36 has it: MUST
@@ -15552,45 +15563,33 @@ where
 		// invalid; MAY fail when it is missing or funds less than requested. We take both
 		// MAYs: a splice that buys nothing is of no use to the request, and an amount below
 		// the request is accepted only down to the least the request named.
+		//
+		// Whether the answer is there and its amount are checked first, before the checks made
+		// of any splice's contributions; the signature after them, as it is over the script of
+		// the funding output those build.
 		let funding_request =
 			pending_splice.negotiation_contribution.as_ref().and_then(|contribution| {
-				contribution.funding_request().zip(contribution.min_funding_sats())
+				let request = contribution.funding_request()?;
+				let min_funding_sats = contribution.min_funding_sats()?;
+				let max_funding_sats = contribution.max_funding_sats()?;
+				Some((request, min_funding_sats, max_funding_sats))
 			});
 		let not_met =
 			|reason: String| ChannelError::Abort(AbortReason::FundingRequestNotMet(reason));
-		match (funding_request, msg.provide_funding.as_ref()) {
-			(None, None) => {},
+		let purchase = match (funding_request, msg.provide_funding.as_ref()) {
+			(None, None) => None,
 			(None, Some(_)) => {
 				return Err(not_met("will_fund was sent and no funds were requested".to_owned()));
 			},
 			(Some(_), None) => {
 				return Err(not_met("funds were requested and no will_fund was sent".to_owned()));
 			},
-			(Some((request, min_funding_sats)), Some(will_fund)) => {
-				// The rate and the script are our own: the rate we requested, and the script of
-				// the funding output built from our key and the key in this message. The
-				// signature is the counterparty's, with its node key, over those two.
-				let funding_script = new_funding.get_funding_redeemscript().to_p2wsh();
-				if !will_fund.verify(
-					&self.context.secp_ctx,
-					&self.context.get_counterparty_node_id(),
-					&request.funding_rate,
-					funding_script.as_script(),
-				) {
-					// Which of the three failed, for the message only.
-					let failed = if will_fund.funding_rate != request.funding_rate {
-						"will_fund's rate is not the rate requested"
-					} else if will_fund.funding_script != funding_script {
-						"will_fund's script is not the new funding output's"
-					} else {
-						"will_fund's signature is invalid"
-					};
-					return Err(not_met(failed.to_owned()));
-				}
+			(Some((request, min_funding_sats, max_funding_sats)), Some(will_fund)) => {
 				// The amount the counterparty adds: above zero and one the rate is offered for,
-				// and at least the least we asked for. The fee is computed on the smaller of
-				// the amount requested and the amount added, so a smaller amount never costs
-				// more.
+				// at least the least we asked for, and at most the most we take. The fee is
+				// computed on the smaller of the amount requested and the amount added, so
+				// neither a smaller amount nor a larger one costs more; the ceiling is for our
+				// reserve, which grows with the channel's value.
 				Self::check_sold_funding(
 					self.context.channel_id,
 					their_funding_contribution,
@@ -15605,7 +15604,47 @@ where
 						their_funding_sats, min_funding_sats,
 					)));
 				}
+				if their_funding_sats > max_funding_sats {
+					return Err(not_met(format!(
+						"the counterparty adds {} sats, more than the {} sats allowed",
+						their_funding_sats, max_funding_sats,
+					)));
+				}
+				Some((request, will_fund))
 			},
+		};
+
+		let new_funding = self
+			.validate_splice_contributions(
+				our_funding_contribution,
+				their_funding_contribution,
+				msg.funding_pubkey,
+				new_keys,
+				min_funding_satoshis,
+			)
+			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
+
+		if let Some((request, will_fund)) = purchase {
+			// The rate and the script are our own: the rate we requested, and the script of
+			// the funding output built from our key and the key in this message. The
+			// signature is the counterparty's, with its node key, over those two.
+			let funding_script = new_funding.get_funding_redeemscript().to_p2wsh();
+			if !will_fund.verify(
+				&self.context.secp_ctx,
+				&self.context.get_counterparty_node_id(),
+				&request.funding_rate,
+				funding_script.as_script(),
+			) {
+				// Which of the three failed, for the message only.
+				let failed = if will_fund.funding_rate != request.funding_rate {
+					"will_fund's rate is not the rate requested"
+				} else if will_fund.funding_script != funding_script {
+					"will_fund's script is not the new funding output's"
+				} else {
+					"will_fund's signature is invalid"
+				};
+				return Err(not_met(failed.to_owned()));
+			}
 		}
 
 		Ok(new_funding)

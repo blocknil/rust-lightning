@@ -23455,6 +23455,11 @@ fn blip36_set_will_fund_rates_to<'a, 'b, 'c, 'd>(
 	}
 }
 
+/// For the most a seller may add to a request: no ceiling of the wallet's own, which leaves the
+/// rate's maximum as the only one.
+#[cfg(test)]
+const BLIP36_NO_CEILING: u64 = u64::MAX;
+
 /// A request for 50,000 sats at the provider's rate, paid from a payment to come (type 128).
 #[cfg(test)]
 fn blip36_request_funds() -> crate::ln::liquidity_ads::RequestFunds {
@@ -23479,7 +23484,7 @@ fn blip36_splice_init_with_request<'a, 'b, 'c, 'd>(
 	let request = blip36_request_funds();
 	let provider_id = provider.node.get_our_node_id();
 	let wallet_contribution = blip36_build_fee_only(wallet, provider, channel_id)
-		.with_funding_request(request.clone(), request.requested_sats)
+		.with_funding_request(request.clone(), request.requested_sats, BLIP36_NO_CEILING)
 		.unwrap();
 	wallet
 		.node
@@ -26059,7 +26064,7 @@ fn blip36_queue_nothing<'a, 'b, 'c, 'd>(
 	let contribution = funding_template
 		.nothing(feerate)
 		.unwrap()
-		.with_funding_request(request.clone(), request.requested_sats)
+		.with_funding_request(request.clone(), request.requested_sats, BLIP36_NO_CEILING)
 		.unwrap();
 	wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None).unwrap();
 	contribution
@@ -26852,11 +26857,14 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 	// The two contributions that can carry one, and what they then say.
 	assert_eq!(fee_only().funding_request(), None);
 	assert_eq!(fee_only().min_funding_sats(), None);
+	assert_eq!(fee_only().max_funding_sats(), None);
 	for contribution in [fee_only(), nothing()] {
 		let without = contribution.clone();
-		let with = contribution.with_funding_request(request.clone(), 40_000).unwrap();
+		let with =
+			contribution.with_funding_request(request.clone(), 40_000, BLIP36_NO_CEILING).unwrap();
 		assert_eq!(with.funding_request(), Some(&request));
 		assert_eq!(with.min_funding_sats(), Some(40_000));
+		assert_eq!(with.max_funding_sats(), Some(BLIP36_NO_CEILING));
 		// Nothing else changed, and the two are not the same contribution.
 		assert_eq!(with.net_value(), without.net_value());
 		assert_eq!(with.estimated_fee(), without.estimated_fee());
@@ -26869,13 +26877,16 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 	let splice_in = funding_template()
 		.splice_in_sync(Amount::from_sat(20_000), feerate, FeeRate::MAX, &coins)
 		.unwrap();
-	refused(splice_in.with_funding_request(request.clone(), 50_000), "an input");
+	refused(splice_in.with_funding_request(request.clone(), 50_000, BLIP36_NO_CEILING), "an input");
 	let outputs = vec![TxOut {
 		value: Amount::from_sat(1_000),
 		script_pubkey: wallet.wallet_source.get_change_script().unwrap(),
 	}];
 	let splice_out = funding_template().splice_out(outputs, feerate, FeeRate::MAX).unwrap();
-	refused(splice_out.with_funding_request(request.clone(), 50_000), "an output");
+	refused(
+		splice_out.with_funding_request(request.clone(), 50_000, BLIP36_NO_CEILING),
+		"an output",
+	);
 
 	// The payment type: 128 only.
 	let payment_hashes = vec![PaymentHash([7; 32])];
@@ -26885,33 +26896,54 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 	] {
 		let mut other_type = request.clone();
 		other_type.payment_details = payment_details;
-		refused(nothing().with_funding_request(other_type.clone(), 50_000), "payment type");
-		refused(fee_only().with_funding_request(other_type, 50_000), "payment type");
+		refused(
+			nothing().with_funding_request(other_type.clone(), 50_000, BLIP36_NO_CEILING),
+			"payment type",
+		);
+		refused(
+			fee_only().with_funding_request(other_type, 50_000, BLIP36_NO_CEILING),
+			"payment type",
+		);
 	}
 
 	// The payment hashes: none, 1, 16, 17, and one named twice.
 	assert_eq!(MAX_FUNDING_REQUEST_PAYMENT_HASHES, 16);
 	refused(
-		nothing().with_funding_request(blip36_request_funds_with_hashes(0), 50_000),
+		nothing().with_funding_request(
+			blip36_request_funds_with_hashes(0),
+			50_000,
+			BLIP36_NO_CEILING,
+		),
 		"no payment hash",
 	);
-	assert!(nothing().with_funding_request(blip36_request_funds_with_hashes(1), 50_000).is_ok());
-	assert!(nothing().with_funding_request(blip36_request_funds_with_hashes(16), 50_000).is_ok());
+	assert!(nothing()
+		.with_funding_request(blip36_request_funds_with_hashes(1), 50_000, BLIP36_NO_CEILING)
+		.is_ok());
+	assert!(nothing()
+		.with_funding_request(blip36_request_funds_with_hashes(16), 50_000, BLIP36_NO_CEILING)
+		.is_ok());
 	refused(
-		nothing().with_funding_request(blip36_request_funds_with_hashes(17), 50_000),
+		nothing().with_funding_request(
+			blip36_request_funds_with_hashes(17),
+			50_000,
+			BLIP36_NO_CEILING,
+		),
 		"17 payment hashes",
 	);
 	let mut twice = blip36_request_funds_with_hashes(3);
 	if let PaymentDetails::FromFutureHtlc { payment_hashes } = &mut twice.payment_details {
 		payment_hashes[2] = payment_hashes[0];
 	}
-	refused(nothing().with_funding_request(twice, 50_000), "a payment hash twice");
+	refused(
+		nothing().with_funding_request(twice, 50_000, BLIP36_NO_CEILING),
+		"a payment hash twice",
+	);
 
 	// The amount requested: zero, and either side of the rate's range (10,000 to 2,000,000).
 	let with_amount = |requested_sats: u64| {
 		let mut request = blip36_request_funds();
 		request.requested_sats = requested_sats;
-		nothing().with_funding_request(request, 1)
+		nothing().with_funding_request(request, 1, BLIP36_NO_CEILING)
 	};
 	refused(with_amount(0), "zero requested");
 	refused(with_amount(9_999), "under the rate's minimum");
@@ -26922,13 +26954,33 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 	let mut from_zero = blip36_request_funds();
 	from_zero.funding_rate.min_funding_amount_sat = 0;
 	from_zero.requested_sats = 0;
-	refused(nothing().with_funding_request(from_zero, 1), "zero requested, a rate from zero");
+	refused(
+		nothing().with_funding_request(from_zero, 1, BLIP36_NO_CEILING),
+		"zero requested, a rate from zero",
+	);
 
 	// The least amount accepted: zero, 1, the amount requested, and one more.
-	refused(nothing().with_funding_request(request.clone(), 0), "a minimum of zero");
-	assert!(nothing().with_funding_request(request.clone(), 1).is_ok());
-	assert!(nothing().with_funding_request(request.clone(), 50_000).is_ok());
-	refused(nothing().with_funding_request(request.clone(), 50_001), "a minimum over the amount");
+	refused(
+		nothing().with_funding_request(request.clone(), 0, BLIP36_NO_CEILING),
+		"a minimum of zero",
+	);
+	assert!(nothing().with_funding_request(request.clone(), 1, BLIP36_NO_CEILING).is_ok());
+	assert!(nothing().with_funding_request(request.clone(), 50_000, BLIP36_NO_CEILING).is_ok());
+	refused(
+		nothing().with_funding_request(request.clone(), 50_001, BLIP36_NO_CEILING),
+		"a minimum over the amount",
+	);
+
+	// The most accepted (6/6's review, M1): one sat under the amount requested, the amount
+	// itself, and one more.
+	refused(
+		nothing().with_funding_request(request.clone(), 1, 49_999),
+		"a maximum under the amount",
+	);
+	let at_the_amount = nothing().with_funding_request(request.clone(), 1, 50_000).unwrap();
+	assert_eq!(at_the_amount.max_funding_sats(), Some(50_000));
+	let one_more = nothing().with_funding_request(request.clone(), 1, 50_001).unwrap();
+	assert_eq!(one_more.max_funding_sats(), Some(50_001));
 }
 
 #[test]
@@ -26956,7 +27008,8 @@ fn do_blip36_funding_request_is_in_splice_init(adds_nothing: bool, hashes: usize
 		funding_template.fee_only(feerate, FeeRate::MAX).unwrap()
 	};
 	let request = blip36_request_funds_with_hashes(hashes);
-	let contribution = contribution.with_funding_request(request.clone(), 30_000).unwrap();
+	let contribution =
+		contribution.with_funding_request(request.clone(), 30_000, BLIP36_NO_CEILING).unwrap();
 	wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None).unwrap();
 	let (_, splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
 
@@ -27046,13 +27099,14 @@ fn blip36_contribution_with_funding_request_round_trips() {
 	let channel_id = blip36_open_channel(&nodes);
 	let without = blip36_build_fee_only(wallet, provider, channel_id);
 	let request = blip36_request_funds_with_hashes(16);
-	let with = without.clone().with_funding_request(request.clone(), 12_345).unwrap();
+	let with = without.clone().with_funding_request(request.clone(), 12_345, 67_890).unwrap();
 
 	let encoded = with.encode();
 	let read: FundingContribution = Readable::read(&mut &encoded[..]).unwrap();
 	assert_eq!(read, with);
 	assert_eq!(read.funding_request(), Some(&request));
 	assert_eq!(read.min_funding_sats(), Some(12_345));
+	assert_eq!(read.max_funding_sats(), Some(67_890));
 
 	let encoded_without = without.encode();
 	let read: FundingContribution = Readable::read(&mut &encoded_without[..]).unwrap();
@@ -27089,7 +27143,8 @@ fn blip36_nothing_refused_without_a_funding_request() {
 	assert!(wallet.node.list_channels()[0].splice_details.is_none());
 
 	let request = blip36_request_funds();
-	let contribution = contribution.with_funding_request(request, 50_000).unwrap();
+	let contribution =
+		contribution.with_funding_request(request, 50_000, BLIP36_NO_CEILING).unwrap();
 	wallet.node.funding_contributed(&channel_id, &provider_id, contribution.clone(), None).unwrap();
 	let _stfu = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
 	wallet.node.peer_disconnected(provider_id);
@@ -27110,7 +27165,7 @@ fn blip36_build_nothing_with_request<'a, 'b, 'c, 'd>(
 	funding_template
 		.nothing(blip36_floor_feerate())
 		.unwrap()
-		.with_funding_request(request.clone(), request.requested_sats)
+		.with_funding_request(request.clone(), request.requested_sats, BLIP36_NO_CEILING)
 		.unwrap()
 }
 
@@ -27530,13 +27585,31 @@ enum Blip36Buyer {
 	FeeOnly,
 }
 
-/// The wallet asks for [`blip36_request_funds`], taking no less than `min_funding_sats`, on a
-/// splice at the floor feerate, and the provider accepts with a splice-in of `provider_adds`.
-/// Returns the handshake, with the provider's `splice_ack` not yet delivered.
+/// [`blip36_purchase_answered_up_to`] with no ceiling on what the provider adds.
 #[cfg(test)]
 fn blip36_purchase_answered<'a, 'b, 'c, 'd>(
 	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
 	buyer: Blip36Buyer, min_funding_sats: u64, provider_adds: Amount,
+) -> Blip36Handshake {
+	blip36_purchase_answered_up_to(
+		provider,
+		wallet,
+		channel_id,
+		buyer,
+		min_funding_sats,
+		BLIP36_NO_CEILING,
+		provider_adds,
+	)
+}
+
+/// The wallet asks for [`blip36_request_funds`], taking no less than `min_funding_sats` and
+/// no more than `max_funding_sats`, on a splice at the floor feerate, and the provider accepts
+/// with a splice-in of `provider_adds`. Returns the handshake, with the provider's
+/// `splice_ack` not yet delivered.
+#[cfg(test)]
+fn blip36_purchase_answered_up_to<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	buyer: Blip36Buyer, min_funding_sats: u64, max_funding_sats: u64, provider_adds: Amount,
 ) -> Blip36Handshake {
 	let provider_id = provider.node.get_our_node_id();
 	let wallet_id = wallet.node.get_our_node_id();
@@ -27548,7 +27621,7 @@ fn blip36_purchase_answered<'a, 'b, 'c, 'd>(
 		Blip36Buyer::FeeOnly => funding_template.fee_only(feerate, FeeRate::MAX),
 	}
 	.unwrap()
-	.with_funding_request(request.clone(), min_funding_sats)
+	.with_funding_request(request.clone(), min_funding_sats, max_funding_sats)
 	.unwrap();
 	wallet
 		.node
@@ -27919,17 +27992,19 @@ fn blip36_buyer_aborts_on_an_amount_outside_the_rates_range() {
 	// F7, check 4. The amount the seller says it adds is held to the rate's range, 10,000 to
 	// 2,000,000 sats here, and is above zero, whatever least the request named (5,000 sats
 	// here, under the rate's minimum). Our provider never answers with such an amount, so
-	// `splice_ack`'s amount is rewritten on its way. At each end of the range the wallet goes
-	// on: its first message of the transaction's construction goes out.
+	// `splice_ack`'s amount is rewritten on its way. At the range's lower end the wallet goes
+	// on: its first message of the transaction's construction goes out. (The upper end is a
+	// ceiling the wallet names itself, in the test after this one; here it names none.)
 	let range = "outside the rate's range of 10000 to 2000000 sats";
 	for (amount, min_funding_sats, refused) in [
 		(9_999, 5_000, Some(format!("contribution of 9999 sats is {range}"))),
 		(10_000, 5_000, None),
-		(2_000_000, 5_000, None),
 		(2_000_001, 5_000, Some(format!("contribution of 2000001 sats is {range}"))),
 		(0, 5_000, Some("contribution sells no funds: its value is 0 sats".to_owned())),
-		// An amount taken out, whose size alone would pass for the least asked for.
+		// Amounts taken out, whose size alone would pass for the least asked for. The
+		// purchase's checks come before those made of any splice's contributions.
 		(-1, 1, Some("contribution sells no funds: its value is -1 sats".to_owned())),
+		(-20_000, 5_000, Some("contribution sells no funds: its value is -20000 sats".to_owned())),
 	] {
 		blip36_buyer_network!(nodes, provider, wallet, channel_id, Blip36Buyer::FeeOnly);
 		let provider_id = provider.node.get_our_node_id();
@@ -27963,6 +28038,134 @@ fn blip36_buyer_aborts_on_an_amount_outside_the_rates_range() {
 		let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
 		blip36_assert_purchase_locks(provider, wallet, channel_id, &handshake);
 	}
+}
+
+#[test]
+fn blip36_buyer_takes_more_than_requested_up_to_its_maximum() {
+	// 6/6's review (M1). Liquidity ads lets a seller add more than was asked for, and the fee
+	// is on the smaller of the two amounts, so more costs no more. But the channel's value
+	// grows by what is added, and the buyer's reserve with it: a seller could answer a request
+	// for 50,000 sats with 2,000,000 and a valid `will_fund`. So the buyer names the most it
+	// takes. The wallet asks for 50,000 sats and the provider adds about 55,000. With the
+	// ceiling at the amount asked for the wallet aborts, which also tells what the provider
+	// adds exactly; with the ceiling one sat under that, it aborts; with the ceiling at
+	// exactly that, the purchase locks, and the fee owed is on the 50,000 sats asked for.
+	for buyer in [Blip36Buyer::Zero, Blip36Buyer::FeeOnly] {
+		blip36_buyer_network!(nodes, provider, wallet, channel_id, buyer);
+		let request = blip36_request_funds();
+		let adds = Amount::from_sat(55_000);
+		let min_funding_sats = request.requested_sats;
+		let purchase = |max_funding_sats: u64| {
+			blip36_purchase_answered_up_to(
+				provider,
+				wallet,
+				channel_id,
+				buyer,
+				min_funding_sats,
+				max_funding_sats,
+				adds,
+			)
+		};
+		let too_much = |handshake: &Blip36Handshake, max_funding_sats: u64| {
+			let added = handshake.splice_ack.funding_contribution_satoshis;
+			let expected = format!(
+				"the counterparty adds {added} sats, more than the {max_funding_sats} sats allowed"
+			);
+			blip36_assert_buyer_aborts_at_splice_ack(
+				provider, wallet, channel_id, handshake, true, &expected,
+			);
+		};
+
+		let handshake = purchase(request.requested_sats);
+		let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+		assert!(added >= 55_000 && added < 55_010, "{added}");
+		too_much(&handshake, request.requested_sats);
+
+		let handshake = purchase(added - 1);
+		assert_eq!(handshake.splice_ack.funding_contribution_satoshis, added as i64);
+		too_much(&handshake, added - 1);
+
+		let handshake = purchase(added);
+		assert_eq!(blip36_assert_purchase_locks(provider, wallet, channel_id, &handshake), added);
+		let fee = crate::ln::liquidity_ads::fees(
+			&request.funding_rate,
+			handshake.splice_init.funding_feerate_per_kw,
+			request.requested_sats,
+			added,
+			false,
+		)
+		.unwrap();
+		assert_eq!(fee.mining_sat(), 668 * 253 / 1_000);
+		assert_eq!(fee.service_sat(), 500);
+	}
+}
+
+#[test]
+fn blip36_buyer_refuses_tx_init_rbf_of_its_purchase() {
+	// 6/6's review (M2). Liquidity ads, the recipient of `tx_init_rbf`: MUST fail the
+	// negotiation when it carries no `request_funding` and the previous transaction had one.
+	// The wallet bought funds in a splice that is signed and not locked: both nodes wait for
+	// confirmations here, so nothing about the channel's settings stops a replacement. The
+	// provider asks to replace it. The wallet, whose own contribution to the purchase carries
+	// the request, refuses with `tx_abort`: the replacement would have taken that
+	// contribution into a round with no purchase. The purchase is untouched and locks.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let prev_funding_txid = blip36_funding_txid(wallet);
+	let wallet_balance_before = blip36_balance_msat(wallet, provider, channel_id);
+
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	assert!(signed.provider_splice_locked.is_none());
+	assert!(signed.wallet_splice_locked.is_none());
+	let details = wallet.node.list_channels()[0].splice_details.clone();
+	assert!(details.is_some());
+
+	// The provider makes the channel quiescent and asks to replace the splice, at a feerate
+	// high enough for a replacement, with its part as it was.
+	provider.node.maybe_propose_quiescence(&wallet_id, &channel_id).unwrap();
+	let stfu_provider = get_event_msg!(provider, MessageSendEvent::SendStfu, wallet_id);
+	wallet.node.handle_stfu(provider_id, &stfu_provider);
+	let stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	provider.node.handle_stfu(wallet_id, &stfu_wallet);
+	let tx_init_rbf = msgs::TxInitRbf {
+		channel_id,
+		locktime: handshake.splice_init.locktime,
+		feerate_sat_per_1000_weight: handshake.splice_init.funding_feerate_per_kw * 2,
+		funding_output_contribution: Some(handshake.splice_ack.funding_contribution_satoshis),
+	};
+	wallet.node.handle_tx_init_rbf(provider_id, &tx_init_rbf);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	assert_eq!(
+		tx_abort_data(&tx_abort),
+		"Rejecting RBF attempt: The splice to replace is a purchase of funds, and tx_init_rbf has no request_funding"
+	);
+	let events = wallet.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	// The purchase is as it was at the wallet, which has left quiescence.
+	assert_eq!(wallet.node.list_channels()[0].splice_details, details);
+	assert_eq!(blip36_quiescence(wallet, provider, &channel_id), ChannelQuiescence::NotQuiescent);
+
+	// The provider, which did not really send the `tx_init_rbf`, has no round for the
+	// `tx_abort` to end; its quiescence is ended here. The purchase then locks.
+	provider.node.handle_tx_abort(wallet_id, &tx_abort);
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	provider.node.exit_quiescence(&wallet_id, &channel_id).unwrap();
+	mine_transaction(provider, &signed.splice_tx);
+	mine_transaction(wallet, &signed.splice_tx);
+	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
+	assert!(locked.stfu.is_none());
+	assert_eq!(blip36_funding_txid(wallet), signed.splice_tx.compute_txid());
+	assert_ne!(blip36_funding_txid(wallet), prev_funding_txid);
+	assert_eq!(
+		blip36_balance_msat(wallet, provider, channel_id),
+		wallet_balance_before - BLIP36_FEE_ONLY_SATS * 1_000
+	);
+	blip36_assert_payments_flow(provider, wallet);
 }
 
 #[test]
