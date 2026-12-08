@@ -703,6 +703,9 @@ impl InteractiveTxSigningSession {
 			.count()
 	}
 
+	/// The outputs we added. Unlike [`Self::remote_outputs_count`], this counts the shared output
+	/// when we are the initiator, so an initiator always has a contribution: it is asked to sign
+	/// the funding transaction and can cancel the splice until it has.
 	fn local_outputs_count(&self) -> usize {
 		self.unsigned_tx
 			.output_metadata
@@ -720,11 +723,17 @@ impl InteractiveTxSigningSession {
 		self.remote_inputs_count() > 0 || self.remote_outputs_count() > 0
 	}
 
+	/// The outputs the counterparty added, not counting the shared output. The shared output is
+	/// added by the initiator but belongs to both sides, as the shared input does, so a splice
+	/// whose initiator adds nothing but the shared input and output has no contribution from it.
 	fn remote_outputs_count(&self) -> usize {
+		let shared_index = self.unsigned_tx.shared_output_index as usize;
 		self.unsigned_tx
 			.output_metadata
 			.iter()
-			.filter(|output| !output.is_local(self.unsigned_tx.holder_is_initiator))
+			.enumerate()
+			.filter(|(_, output)| !output.is_local(self.unsigned_tx.holder_is_initiator))
+			.filter(|(index, _)| *index != shared_index)
 			.count()
 	}
 
@@ -3308,9 +3317,9 @@ mod tests {
 	// splice and adds only the shared input and output. Node B is the seller (the provider): it
 	// adds one input, a change output, and 50,000 sats to the channel.
 	//
-	// These pin today's behaviour. T5 is turned round by the fix that stops counting the shared
-	// output as the remote side's contribution; T6, T6b and T7 are the rules the fee-in-splice
-	// design has to live within.
+	// T5 is turned round by the fix that stops counting the shared output as the remote side's
+	// contribution; T6, T6b and T7 pin today's rules, which the fee-in-splice design has to live
+	// within.
 
 	// The channel before the splice: 100,000 sats, of which the buyer owns 40,000.
 	const BLIP36_PREV_VALUE: u64 = 100_000;
@@ -3392,11 +3401,12 @@ mod tests {
 	}
 
 	#[test]
-	fn blip36_shape_shared_output_counts_as_remote_contribution() {
-		// T5. In a completed splice to which the buyer added only the shared input and the shared
-		// output, the seller still counts the buyer as having contributed: the shared input is
-		// left out of the count of the remote side's inputs, but the shared output is not left
-		// out of the count of its outputs.
+	fn blip36_shape_shared_output_not_remote_contribution() {
+		// T5, turned round. In a completed splice to which the buyer added only the shared input
+		// and the shared output, the seller doesn't count the buyer as having contributed: the
+		// shared output is left out of the count of the remote side's outputs, as the shared
+		// input is left out of the count of its inputs. So the seller's inbound splice depth
+		// doesn't apply to it.
 		let (buyer_session, seller_session) =
 			do_test_interactive_tx_constructor_returning_sessions(blip36_purchase_session(
 				"bLIP-36 T5: the shared output in the seller's counts",
@@ -3406,17 +3416,69 @@ mod tests {
 			))
 			.unwrap();
 		assert_eq!(seller_session.remote_inputs_count(), 0);
-		assert_eq!(seller_session.remote_outputs_count(), 1);
-		assert!(seller_session.has_remote_contribution());
+		assert_eq!(seller_session.remote_outputs_count(), 0);
+		assert!(!seller_session.has_remote_contribution());
 		assert!(seller_session.has_local_contribution());
-		// The buyer's own view: it contributed (the shared output counts as its own), and so
-		// did the seller (an input and a change output).
+		// The buyer's own view is unchanged: the shared output still counts as its own, so it is
+		// asked to sign and can cancel until it has; and the seller contributed (an input and a
+		// change output).
 		assert_eq!(buyer_session.local_inputs_count(), 0);
 		assert_eq!(buyer_session.local_outputs_count(), 1);
 		assert!(buyer_session.has_local_contribution());
 		assert_eq!(buyer_session.remote_inputs_count(), 1);
 		assert_eq!(buyer_session.remote_outputs_count(), 1);
 		assert!(buyer_session.has_remote_contribution());
+	}
+
+	#[test]
+	fn blip36_shape_initiator_output_still_remote_contribution() {
+		// Beside T5: an initiator that adds an output of its own besides the shared one still
+		// counts as having contributed at the acceptor. Only the shared output is left out.
+		let mut session = blip36_purchase_session(
+			"bLIP-36 T5: an initiator's own output still counts",
+			0,
+			0,
+			None,
+		);
+		// The buyer splices 5,000 sats out, paying its share of the fee (2,000) and the output
+		// from its channel balance.
+		let new_value = BLIP36_PREV_VALUE - 7_000 + BLIP36_SELLER_ADDED;
+		session.shared_output_a = generate_funding_txout(new_value, BLIP36_BUYER_OWNED - 7_000);
+		session.shared_output_b =
+			generate_funding_txout(new_value, BLIP36_SELLER_OWNED + BLIP36_SELLER_ADDED);
+		session.outputs_a = generate_outputs(&[TestOutput::P2WPKH(5_000)]);
+		let (buyer_session, seller_session) =
+			do_test_interactive_tx_constructor_returning_sessions(session).unwrap();
+		assert_eq!(seller_session.remote_inputs_count(), 0);
+		assert_eq!(seller_session.remote_outputs_count(), 1);
+		assert!(seller_session.has_remote_contribution());
+		assert_eq!(buyer_session.local_outputs_count(), 2);
+		assert!(buyer_session.has_local_contribution());
+	}
+
+	#[test]
+	fn blip36_shape_initiator_input_still_remote_contribution() {
+		// Beside T5: an initiator that adds an input of its own counts as having contributed at
+		// the acceptor, so a splice-in it starts is still held to the acceptor's inbound depth.
+		let mut session = blip36_purchase_session(
+			"bLIP-36 T5: an initiator's own input still counts",
+			0,
+			0,
+			None,
+		);
+		// The buyer splices in a 20,000 sat coin: 17,000 into the channel, 3,000 in fees.
+		let new_value = BLIP36_PREV_VALUE + 17_000 + BLIP36_SELLER_ADDED;
+		session.inputs_a = generate_inputs(&[TestOutput::P2WPKH(20_000)]);
+		session.shared_output_a = generate_funding_txout(new_value, BLIP36_BUYER_OWNED + 17_000);
+		session.shared_output_b =
+			generate_funding_txout(new_value, BLIP36_SELLER_OWNED + BLIP36_SELLER_ADDED);
+		let (buyer_session, seller_session) =
+			do_test_interactive_tx_constructor_returning_sessions(session).unwrap();
+		assert_eq!(seller_session.remote_inputs_count(), 1);
+		assert_eq!(seller_session.remote_outputs_count(), 0);
+		assert!(seller_session.has_remote_contribution());
+		assert_eq!(buyer_session.local_inputs_count(), 1);
+		assert!(buyer_session.has_local_contribution());
 	}
 
 	#[test]
