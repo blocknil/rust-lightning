@@ -23345,9 +23345,11 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(debug_assertions)]
 	#[should_panic(expected = "liquidity ads rates are set before any peer connects")]
 	fn test_liquidity_ads_rates_set_while_connected_panics() {
-		// Rates are fixed for the node's life: setting them with a peer connected is a bug.
+		// Rates are fixed for the node's life: setting them with a peer connected is a bug. The
+		// check is a debug assertion, so the test runs only where debug assertions are on.
 		let chanmon_cfgs = create_chanmon_cfgs(2);
 		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
