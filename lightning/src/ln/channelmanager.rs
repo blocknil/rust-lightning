@@ -12979,7 +12979,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		&self, err: InteractiveTxMsgError, channel_id: ChannelId, counterparty_node_id: &PublicKey,
 		user_channel_id: u128,
 	) -> MsgHandleErrInternal {
-		let err = self.report_interactive_tx_msg_err(
+		let (err, _) = self.report_interactive_tx_msg_err(
 			err,
 			channel_id,
 			counterparty_node_id,
@@ -12989,12 +12989,15 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	}
 
 	/// Raises the events for the contributions of ours that failed with `err`, if any, and
-	/// returns the underlying error for the caller to handle.
+	/// returns the underlying error for the caller to handle, with whether any contribution
+	/// failed: events were then raised and a round of ours ended, both of which are to be
+	/// persisted.
 	fn report_interactive_tx_msg_err(
 		&self, err: InteractiveTxMsgError, channel_id: ChannelId, counterparty_node_id: &PublicKey,
 		user_channel_id: u128,
-	) -> ChannelError {
+	) -> (ChannelError, bool) {
 		let (err, splice_failure) = err.into_parts();
+		let contribution_failed = splice_failure.is_some();
 		if let Some((splice_funding_failed, reason)) = splice_failure {
 			let pending_events = &mut self.pending_events.lock().unwrap();
 			for splice_funding_failed in splice_funding_failed {
@@ -13010,7 +13013,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				);
 			}
 		}
-		err
+		(err, contribution_failed)
 	}
 
 	fn internal_tx_msg<
@@ -14624,8 +14627,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	}
 
 	/// Handle incoming splice request ack, transition channel to splice-pending (unless some check fails).
+	/// `contribution_failed` is set when the message made us abort the round we started: our
+	/// contribution was reported as failed and the round's state is gone, so the caller
+	/// persists.
 	fn internal_splice_ack(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceAck,
+		contribution_failed: &mut bool,
 	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
@@ -14658,12 +14665,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							&self.logger,
 						)
 						.map_err(|err| {
-							self.report_interactive_tx_msg_err(
+							let (err, failed) = self.report_interactive_tx_msg_err(
 								err,
 								msg.channel_id,
 								counterparty_node_id,
 								user_channel_id,
-							)
+							);
+							*contribution_failed = failed;
+							err
 						});
 					let tx_msg_opt =
 						try_channel_entry!(self, peer_state, splice_ack_res, chan_entry);
@@ -14685,8 +14694,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		}
 	}
 
+	/// `contribution_failed` is set when the message made us abort the round we started: our
+	/// contribution was reported as failed and the round's state is gone, so the caller
+	/// persists.
 	fn internal_tx_ack_rbf(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::TxAckRbf,
+		contribution_failed: &mut bool,
 	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
@@ -14719,12 +14732,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							&self.logger,
 						)
 						.map_err(|err| {
-							self.report_interactive_tx_msg_err(
+							let (err, failed) = self.report_interactive_tx_msg_err(
 								err,
 								msg.channel_id,
 								counterparty_node_id,
 								user_channel_id,
-							)
+							);
+							*contribution_failed = failed;
+							err
 						});
 					let tx_msg_opt =
 						try_channel_entry!(self, peer_state, tx_ack_rbf_res, chan_entry);
@@ -18145,9 +18160,15 @@ impl<
 
 	fn handle_splice_ack(&self, counterparty_node_id: PublicKey, msg: &msgs::SpliceAck) {
 		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
-			let res = self.internal_splice_ack(&counterparty_node_id, msg);
+			let mut contribution_failed = false;
+			let res =
+				self.internal_splice_ack(&counterparty_node_id, msg, &mut contribution_failed);
 			let persist = match &res {
 				Err(e) if e.closes_channel() => NotifyOption::DoPersist,
+				// Blocknil patch (Fix F7): an answer that made us abort ended our round and
+				// raised the events for its contribution. Both are persisted, as they were
+				// when the counterparty's echo of our `tx_abort` ended the round.
+				Err(_) if contribution_failed => NotifyOption::DoPersist,
 				Err(_) => NotifyOption::SkipPersistHandleEvents,
 				Ok(()) => NotifyOption::SkipPersistHandleEvents,
 			};
@@ -18507,9 +18528,15 @@ impl<
 
 	fn handle_tx_ack_rbf(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAckRbf) {
 		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
-			let res = self.internal_tx_ack_rbf(&counterparty_node_id, msg);
+			let mut contribution_failed = false;
+			let res =
+				self.internal_tx_ack_rbf(&counterparty_node_id, msg, &mut contribution_failed);
 			let persist = match &res {
 				Err(e) if e.closes_channel() => NotifyOption::DoPersist,
+				// Blocknil patch (Fix F7): an answer that made us abort ended our round and
+				// raised the events for its contribution. Both are persisted, as they were
+				// when the counterparty's echo of our `tx_abort` ended the round.
+				Err(_) if contribution_failed => NotifyOption::DoPersist,
 				Err(_) => NotifyOption::SkipPersistHandleEvents,
 				Ok(()) => NotifyOption::SkipPersistHandleEvents,
 			};

@@ -26854,6 +26854,12 @@ enum Blip36AfterAbortAtAck {
 	SecondAttempt,
 	/// The connection drops before the echo arrives.
 	Disconnect,
+	/// A `tx_abort` of the acceptor's own, sent before ours reached it, arrives before the
+	/// echo.
+	CrossingAbort,
+	/// Messages of the transaction's construction, sent by the acceptor before our
+	/// `tx_abort` reached it, arrive before the echo.
+	StrayMessages,
 }
 
 #[test]
@@ -26871,6 +26877,8 @@ fn blip36_initiator_that_aborts_at_splice_ack_resets_its_round() {
 	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::Echo);
 	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::SecondAttempt);
 	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::Disconnect);
+	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::CrossingAbort);
+	do_blip36_initiator_aborts_at_ack(false, Blip36AfterAbortAtAck::StrayMessages);
 }
 
 #[test]
@@ -26881,6 +26889,8 @@ fn blip36_initiator_that_aborts_at_tx_ack_rbf_resets_its_round() {
 	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::Echo);
 	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::SecondAttempt);
 	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::Disconnect);
+	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::CrossingAbort);
+	do_blip36_initiator_aborts_at_ack(true, Blip36AfterAbortAtAck::StrayMessages);
 }
 
 #[cfg(test)]
@@ -26918,6 +26928,7 @@ fn do_blip36_initiator_aborts_at_ack(rbf: bool, after: Blip36AfterAbortAtAck) {
 		acceptor.node.handle_tx_init_rbf(initiator_id, &tx_init_rbf);
 		let mut tx_ack_rbf = get_event_msg!(acceptor, MessageSendEvent::SendTxAckRbf, initiator_id);
 		tx_ack_rbf.funding_output_contribution = Some(-90_000);
+		let _ = initiator.node.get_and_clear_needs_persistence();
 		initiator.node.handle_tx_ack_rbf(acceptor_id, &tx_ack_rbf);
 	} else {
 		let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, acceptor_id);
@@ -26925,8 +26936,12 @@ fn do_blip36_initiator_aborts_at_ack(rbf: bool, after: Blip36AfterAbortAtAck) {
 		let mut splice_ack =
 			get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, initiator_id);
 		splice_ack.funding_contribution_satoshis = -90_000;
+		let _ = initiator.node.get_and_clear_needs_persistence();
 		initiator.node.handle_splice_ack(acceptor_id, &splice_ack);
 	}
+	// From the fix's review (L1): the round that ended and the events raised for it are to be
+	// persisted, as they were when the echo ended the round.
+	assert!(initiator.node.get_and_clear_needs_persistence());
 
 	// The initiator aborts, and its round is over: one `tx_abort` with its reason, the
 	// failure reported with the same reason, no quiescence, no round.
@@ -27026,6 +27041,32 @@ fn do_blip36_initiator_aborts_at_ack(rbf: bool, after: Blip36AfterAbortAtAck) {
 			let tx_abort = get_event_msg!(initiator, MessageSendEvent::SendTxAbort, acceptor_id);
 			acceptor.node.handle_tx_abort(initiator_id, &tx_abort);
 			let echo = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, initiator_id);
+			initiator_takes_echo(&echo);
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+		},
+		Blip36AfterAbortAtAck::CrossingAbort => {
+			// From the fix's review. The acceptor's own `tx_abort` finds no round of ours: it
+			// is not echoed (that would be a third `tx_abort`), and nothing is raised for it.
+			// Then the echo of ours arrives, as above.
+			let crossing = msgs::TxAbort { channel_id, data: b"crossing".to_vec() };
+			initiator_takes_echo(&crossing);
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+			let echo = acceptor_echoes();
+			initiator_takes_echo(&echo);
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+		},
+		Blip36AfterAbortAtAck::StrayMessages => {
+			// From the fix's review. What the acceptor sent for the round before our
+			// `tx_abort` reached it finds us out of quiescence, and is ignored: no warning,
+			// no disconnect, no event.
+			let script_pubkey = acceptor.wallet_source.get_change_script().unwrap();
+			let tx_add_output =
+				msgs::TxAddOutput { channel_id, serial_id: 1, sats: 1_000, script: script_pubkey };
+			initiator.node.handle_tx_add_output(acceptor_id, &tx_add_output);
+			initiator.node.handle_tx_complete(acceptor_id, &msgs::TxComplete { channel_id });
+			assert!(initiator.node.get_and_clear_pending_events().is_empty());
+			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+			let echo = acceptor_echoes();
 			initiator_takes_echo(&echo);
 			assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
 		},
