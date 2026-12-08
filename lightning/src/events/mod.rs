@@ -1926,7 +1926,12 @@ pub enum Event {
 		/// What the counterparty asks for: the amount, the rate it chose and how it pays the fee.
 		request: RequestFunds,
 		/// What the counterparty adds to (positive) or takes from (negative) the channel in this
-		/// splice, in satoshis: `splice_init`'s `funding_contribution_satoshis`.
+		/// splice, in satoshis: `splice_init`'s `funding_contribution_satoshis`. A request
+		/// with a positive value is refused when it is accepted. The value may be negative: by
+		/// the counterparty's share of the on-chain fee alone, or by more, when it also takes
+		/// funds out with outputs of its own (a splice-out inside a purchase). That is allowed,
+		/// with the reserves checked as for any splice; whether to sell to such a request is
+		/// the caller's decision.
 		their_funding_contribution_satoshis: i64,
 		/// The feerate the counterparty set for the splice transaction, per 1000 weight units.
 		funding_feerate_per_kw: u32,

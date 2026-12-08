@@ -7419,6 +7419,18 @@ impl<
 	/// to do. The caller also decides whether the request is one to accept at all (the amount,
 	/// the feerate's ceiling, the payments it names).
 	///
+	/// **The caller bounds the counterparty's feerate.** The contribution's `max_feerate` is
+	/// the only bound applied here to what we pay on chain for our part, and it is the
+	/// counterparty that sets the splice's feerate. With `FeeRate::MAX` as the maximum, a
+	/// counterparty's feerate can turn nearly all of our change into fee. So build the
+	/// contribution with the highest feerate you would pay, and check the event's
+	/// `funding_feerate_per_kw` before accepting.
+	///
+	/// **The amount sold is the caller's too.** What `splice_ack` says we fund is the
+	/// contribution's value at the counterparty's feerate. It is held to the rate's range but
+	/// not compared with the amount requested: liquidity ads lets a seller fund less or more.
+	/// A buyer may refuse an answer that funds less than it asked for.
+	///
 	/// **A seller keeps the channel open.** Liquidity ads: the seller "MUST keep the channel
 	/// open for at least a month to honor the liquidity purchase". Nothing here enforces it: a
 	/// node that accepts a request must not close the channel on its own for a month after.
@@ -7434,7 +7446,9 @@ impl<
 	///    one), or the counterparty has made another since;
 	/// 2. the request's rate is not one of the rates set with
 	///    [`ChannelManager::set_will_fund_rates`], field for field;
-	/// 3. its payment type is not among those rates' payment types, or is not known;
+	/// 3. its payment type is not among those rates' payment types, or is not known, or is
+	///    one that pays the fee inside the funding transaction (types 0 and 130), which are
+	///    not sold yet, advertised or not: only type 128 is;
 	/// 4. the contribution's value is not above zero, or is outside the rate's minimum and
 	///    maximum funding amounts;
 	/// 5. the counterparty adds value of its own to the splice (it may add the shared input

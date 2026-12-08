@@ -1972,6 +1972,9 @@ pub struct TestKeysInterface {
 	pub unavailable_signers_ops: Mutex<HashMap<[u8; 32], HashSet<SignerOp>>>,
 	pub next_signer_disabled_ops: Mutex<HashSet<SignerOp>>,
 	pub override_next_keys_id: Mutex<Option<[u8; 32]>>,
+	/// Blocknil patch (bLIP-36 2/6): while set, [`NodeSigner::sign_liquidity_ads_purchase`]
+	/// fails, as a signer that can't sign now does.
+	pub fail_liquidity_ads_purchase: AtomicBool,
 }
 
 impl std::fmt::Debug for TestKeysInterface {
@@ -2036,6 +2039,9 @@ impl NodeSigner for TestKeysInterface {
 	fn sign_liquidity_ads_purchase(
 		&self, funding_rate: &crate::ln::liquidity_ads::FundingRate, funding_script: &Script,
 	) -> Result<Signature, ()> {
+		if self.fail_liquidity_ads_purchase.load(Ordering::Acquire) {
+			return Err(());
+		}
 		self.backing.sign_liquidity_ads_purchase(funding_rate, funding_script)
 	}
 }
@@ -2133,6 +2139,7 @@ impl TestKeysInterface {
 			unavailable_signers_ops: Mutex::new(new_hash_map()),
 			next_signer_disabled_ops: Mutex::new(new_hash_set()),
 			override_next_keys_id: Mutex::new(None),
+			fail_liquidity_ads_purchase: AtomicBool::new(false),
 		}
 	}
 
