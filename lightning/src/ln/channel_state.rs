@@ -526,8 +526,10 @@ pub struct ChannelDetails {
 	/// that, when the buyer "has enough channel balance" to pay the fee (lines 183 and 219),
 	/// and doesn't say how that balance is counted. This is the balance LDK holds each side's
 	/// reserve against when it checks a splice, so a buyer reading its own side and a seller
-	/// reading the buyer's (the counterparty's) side reach the same answer as LDK, and as each
-	/// other. See [`SpliceBalanceFloor`].
+	/// reading the buyer's (the counterparty's) side both read the balance LDK checks, not one
+	/// they work out. The two nodes' figures are equal when neither has an update in flight or
+	/// waiting to be sent. Whether that balance is "enough" is the caller's rule, which need
+	/// not be LDK's own edge to the sat. See [`SpliceBalanceFloor`].
 	///
 	/// [`Self::next_splice_out_maximum_sat`] does not serve for this: it is our side only, and
 	/// it takes off the reserve of a channel made smaller by a splice-out, where a purchase of
@@ -844,14 +846,21 @@ impl_writeable_tlv_based!(SpliceSigning, {
 /// the channel, after the anchors and the fee of a commitment transaction with one more HTLC.
 /// A whole number of satoshis, given in millisatoshis.
 ///
-/// A splice is refused unless each side that contributes to it is left with at least its
-/// reserve after the splice: this balance plus that side's contribution. So a buyer of
-/// liquidity can pay a fee from its balance, as bLIP-36's `from_channel_balance_for_future_htlc`
-/// asks, when this balance covers its share of the on-chain fee, the liquidity fee and its
-/// reserve after the splice ([`crate::ln::liquidity_ads::can_buy`]).
+/// LDK refuses a splice unless each side that contributes to it is left with at least its
+/// reserve after the splice, counted as this balance plus that side's contribution. Whether a
+/// buyer of liquidity has enough to pay a fee from its balance, as bLIP-36's
+/// `from_channel_balance_for_future_htlc` asks, is decided by the caller with
+/// [`crate::ln::liquidity_ads::can_buy`], from this balance, the buyer's share of the on-chain
+/// fee, the liquidity fee and a reserve the caller chooses: the larger of the buyer's reserve
+/// after the splice and its dust limit. That rule is the caller's and is stricter than LDK's:
+/// LDK takes the reserve of the channel's real value after the splice, and doesn't count the
+/// dust limit.
 ///
-/// It is read outside quiescence, so an HTLC added before a splice starts can change it; the
-/// check LDK makes when the splice starts is the authority.
+/// Each node counts the HTLCs it has added and not yet sent (in its holding cell), which its
+/// peer hasn't seen, and a node can agree to quiescence with such HTLCs waiting. So the two
+/// nodes' figures for one side are equal only when neither has an update in flight or waiting
+/// to be sent. The figure is also read before quiescence, so an HTLC added before a splice
+/// starts can change it. The check LDK makes when the splice starts is the authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpliceBalanceFloor {
 	/// Our balance, in millisatoshis.
