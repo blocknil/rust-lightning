@@ -8422,6 +8422,9 @@ where
 			// preserved.
 			self.context.interactive_tx_signing_session.take();
 			self.context.signer_pending_funding = false;
+			// Blocknil patch (Fix, F9-0): our initial `commitment_signed` held for a monitor
+			// update goes with the round; the update's completion sends nothing.
+			self.context.monitor_pending_splice_commitment_signed = false;
 		}
 
 		(splice_funding_failed, splice_funding_negotiated)
@@ -11987,11 +11990,19 @@ where
 				})?;
 
 			let is_splice = self.pending_splice.is_some();
-			if is_splice && self.context.channel_state.is_monitor_update_in_progress() {
-				// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice waits
-				// for the monitor update in progress, as when it was first sent (BOLT 2, bolt02
-				// L1849; see `monitor_pending_splice_commitment_signed`), and our `tx_signatures`
-				// with it. The update's completion sends both.
+			if is_splice
+				&& self.context.monitor_pending_splice_commitment_signed
+				&& self.context.channel_state.is_monitor_update_in_progress()
+			{
+				// Blocknil patch (Fix, F9-0): our initial `commitment_signed` of a splice is
+				// still held for the monitor update it waits for in this session, which writes
+				// our signatures (BOLT 2, bolt02 L1849; see
+				// `monitor_pending_splice_commitment_signed`): it is not resent before that
+				// update completes, and our `tx_signatures` wait with it. The update's
+				// completion sends both. Once that update has completed, or after a reload (the
+				// flag is not written, and what was reloaded holds our signatures), nothing is
+				// held here: an unrelated update in progress does not hold a message already
+				// sent.
 				log_debug!(logger, "Waiting for monitor update before retransmitting splice commitment_signed");
 				self.context.monitor_pending_splice_commitment_signed = true;
 				tx_signatures.take();
@@ -13495,6 +13506,9 @@ where
 		};
 
 		self.context.interactive_tx_signing_session = None;
+		// Blocknil patch (Fix, F9-0): a round still being signed is dropped with the pending
+		// splice, and our initial `commitment_signed` held for it with it.
+		self.context.monitor_pending_splice_commitment_signed = false;
 		self.pending_splice = None;
 		self.context.announcement_sigs = None;
 		self.context.broadcasted_signed_announcement = false;
@@ -14208,6 +14222,12 @@ where
 	}
 
 	fn maybe_get_next_funding(&self) -> Option<msgs::NextFunding> {
+		// Divergence from BOLT 2 (upstream's behaviour, left as is): `next_funding` is included
+		// whenever a signing session is open and has not received `tx_signatures`, also before we
+		// sent `commitment_signed` for it, where BOLT 2 says the sender MUST NOT include it. The
+		// Blocknil patch (Fix, F9-0) that holds a splice's initial `commitment_signed` for a
+		// monitor update makes that state common; between LDK nodes it is harmless. Recorded in
+		// the patch inventory row "`Fix:` F9-0 (option B)".
 		// The sending node:
 		//   - if it has sent `commitment_signed` for an interactive transaction construction but
 		//     it has not received `tx_signatures`:
