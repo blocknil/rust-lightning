@@ -76,7 +76,12 @@ pub fn do_test<L: Logger>(data: &[u8], logger: &L) {
 
 		let mut features = InitFeatures::empty();
 		features.set_onion_messages_optional();
-		let init = msgs::Init { features, networks: None, remote_network_address: None };
+		let init = msgs::Init {
+			features,
+			networks: None,
+			remote_network_address: None,
+			option_will_fund: Default::default(),
+		};
 
 		onion_messenger.peer_connected(peer_node_id, &init, false).unwrap();
 		onion_messenger.handle_onion_message(peer_node_id, &msg);
@@ -277,6 +282,13 @@ impl NodeSigner for KeyProvider {
 
 	fn sign_gossip_message(
 		&self, _msg: lightning::ln::msgs::UnsignedGossipMessage,
+	) -> Result<bitcoin::secp256k1::ecdsa::Signature, ()> {
+		unreachable!()
+	}
+
+	fn sign_liquidity_ads_purchase(
+		&self, _funding_rate: &lightning::ln::liquidity_ads::FundingRate,
+		_funding_script: &bitcoin::Script,
 	) -> Result<bitcoin::secp256k1::ecdsa::Signature, ()> {
 		unreachable!()
 	}

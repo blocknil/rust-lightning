@@ -384,8 +384,12 @@ pub fn complete_splice_handshake<'a, 'b, 'c, 'd>(
 	initiator.node.handle_stfu(node_id_acceptor, &stfu_ack);
 
 	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, node_id_acceptor);
+	// LDK neither buys nor sells inbound liquidity (liquidity ads) in a splice yet: it sends no
+	// `request_funding` and no `will_fund`.
+	assert!(splice_init.request_funding.is_none());
 	acceptor.node.handle_splice_init(node_id_initiator, &splice_init);
 	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	assert!(splice_ack.provide_funding.is_none());
 	initiator.node.handle_splice_ack(node_id_acceptor, &splice_ack);
 
 	let new_funding_script = chan_utils::make_funding_redeemscript(
@@ -14139,6 +14143,7 @@ fn test_splice_init_before_quiescence_sends_warning() {
 		locktime: 0,
 		funding_pubkey,
 		require_confirmed_inputs: None,
+		request_funding: None,
 	};
 	nodes[0].node.handle_splice_init(node_id_1, &splice_init);
 
@@ -20088,6 +20093,288 @@ fn blip36_tx_abort_with_no_splice_pending_is_not_echoed() {
 	assert_eq!(blip36_quiescence(provider, wallet, &channel_id), ChannelQuiescence::NotQuiescent);
 
 	blip36_assert_payments_flow(provider, wallet);
+}
+
+// The liquidity-ads tests' channel: node 0 opens it zero-reserve for node 1, and node 1, not a
+// trusted peer, keeps the usual 1% for node 0. So the two reserves differ, and reading the other
+// side's fields gives the wrong one.
+#[cfg(test)]
+const LIQUIDITY_ADS_CHANNEL_VALUE_SAT: u64 = 100_000;
+#[cfg(test)]
+const LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT: u64 = 354;
+
+// A node's view of the channel: (holder dust, counterparty dust, holder-selected reserve,
+// counterparty-selected reserve).
+#[cfg(test)]
+fn liquidity_ads_reserve_view(
+	node: &Node<'_, '_, '_>, counterparty: &Node<'_, '_, '_>, channel_id: ChannelId,
+) -> (u64, u64, u64, u64) {
+	let per_peer_state_lock;
+	let mut peer_state_lock;
+	let chan =
+		get_channel_ref!(node, counterparty, per_peer_state_lock, peer_state_lock, channel_id);
+	(
+		chan.context().holder_dust_limit_satoshis,
+		chan.context().counterparty_dust_limit_satoshis,
+		chan.funding().holder_selected_channel_reserve_satoshis,
+		chan.funding().counterparty_selected_channel_reserve_satoshis.unwrap(),
+	)
+}
+
+// Opens the liquidity-ads tests' channel, with node 1's dust limit set to `node_1_dust_limit_sat`
+// on both nodes' views of it.
+#[cfg(test)]
+fn open_liquidity_ads_channel<'a, 'b, 'c>(
+	nodes: &Vec<Node<'a, 'b, 'c>>, node_1_dust_limit_sat: u64,
+) -> ChannelId {
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	nodes[0]
+		.node
+		.create_channel_to_trusted_peer_0reserve(
+			node_id_1,
+			LIQUIDITY_ADS_CHANNEL_VALUE_SAT,
+			0,
+			42,
+			None,
+			None,
+		)
+		.unwrap();
+	let open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_id_1);
+	assert_eq!(open_channel.common_fields.dust_limit_satoshis, LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT);
+	nodes[1].node.handle_open_channel(node_id_0, &open_channel);
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match events[0] {
+		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			// Not a trusted peer: node 1 selects the usual reserve for node 0.
+			nodes[1]
+				.node
+				.accept_inbound_channel(&temporary_channel_id, &node_id_0, 0, None)
+				.unwrap();
+		},
+		_ => panic!("Unexpected event"),
+	};
+	let accept_channel = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_id_0);
+	nodes[0].node.handle_accept_channel(node_id_1, &accept_channel);
+
+	let (temporary_channel_id, tx, _) =
+		create_funding_transaction(&nodes[0], &node_id_1, LIQUIDITY_ADS_CHANNEL_VALUE_SAT, 42);
+	nodes[0]
+		.node
+		.funding_transaction_generated(temporary_channel_id, node_id_1, tx.clone())
+		.unwrap();
+	nodes[1].node.handle_funding_created(
+		node_id_0,
+		&get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_id_1),
+	);
+	check_added_monitors(&nodes[1], 1);
+	expect_channel_pending_event(&nodes[1], &node_id_0);
+	nodes[0].node.handle_funding_signed(
+		node_id_1,
+		&get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_id_0),
+	);
+	check_added_monitors(&nodes[0], 1);
+	expect_channel_pending_event(&nodes[0], &node_id_1);
+	nodes[0].tx_broadcaster.clear();
+	let (channel_ready, channel_id) =
+		create_chan_between_nodes_with_value_confirm(&nodes[0], &nodes[1], &tx);
+	let (announcement, as_update, bs_update) =
+		create_chan_between_nodes_with_value_b(&nodes[0], &nodes[1], &channel_ready);
+	update_nodes_with_chan_announce(&nodes, 0, 1, &announcement, &as_update, &bs_update);
+
+	// Node 1's dust limit differs from node 0's, set on both nodes' views of it.
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(nodes[0], nodes[1], per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().counterparty_dust_limit_satoshis = node_1_dust_limit_sat;
+	}
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(nodes[1], nodes[0], per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().holder_dust_limit_satoshis = node_1_dust_limit_sat;
+	}
+
+	assert_eq!(
+		liquidity_ads_reserve_view(&nodes[0], &nodes[1], channel_id),
+		(LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT, node_1_dust_limit_sat, 0, 1_000)
+	);
+	assert_eq!(
+		liquidity_ads_reserve_view(&nodes[1], &nodes[0], channel_id),
+		(node_1_dust_limit_sat, LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT, 1_000, 0)
+	);
+	channel_id
+}
+
+#[test]
+fn test_liquidity_ads_splice_reserve_matches_ldk_on_both_sides() {
+	// liquidity_ads::splice_reserve_sat must name the reserve LDK holds a buyer to after a splice,
+	// from the buyer's own node and from the seller's. Node 1's dust limit is above 1% of the
+	// value after the splice, so reading the other side's dust limit gives the wrong reserve too.
+	use crate::ln::liquidity_ads::splice_reserve_sat;
+
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	const SPLICE_IN_SAT: u64 = 200_000;
+	const NODE_1_DUST_LIMIT_SAT: u64 = 5_000;
+	let channel_id = open_liquidity_ads_channel(&nodes, NODE_1_DUST_LIMIT_SAT);
+	let before_0 = liquidity_ads_reserve_view(&nodes[0], &nodes[1], channel_id);
+	let before_1 = liquidity_ads_reserve_view(&nodes[1], &nodes[0], channel_id);
+
+	let _ = provide_anchor_reserves(&nodes);
+	let contribution =
+		initiate_splice_in(&nodes[0], &nodes[1], channel_id, Amount::from_sat(SPLICE_IN_SAT));
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	let after_0 = liquidity_ads_reserve_view(&nodes[0], &nodes[1], channel_id);
+	let after_1 = liquidity_ads_reserve_view(&nodes[1], &nodes[0], channel_id);
+	assert_eq!(after_0, (LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT, NODE_1_DUST_LIMIT_SAT, 0, 3_000));
+	assert_eq!(after_1, (NODE_1_DUST_LIMIT_SAT, LIQUIDITY_ADS_NODE_0_DUST_LIMIT_SAT, 3_000, 0));
+	let details_0 = &nodes[0].node.list_channels()[0];
+	let details_1 = &nodes[1].node.list_channels()[0];
+	// The splice adds a few sats more than asked; the value LDK holds is the one used.
+	let post_value_sat = details_0.channel_value_satoshis;
+	assert!(post_value_sat >= LIQUIDITY_ADS_CHANNEL_VALUE_SAT + SPLICE_IN_SAT);
+	assert!(post_value_sat < LIQUIDITY_ADS_CHANNEL_VALUE_SAT + SPLICE_IN_SAT + 100);
+
+	// The buyer's reserve, from the buyer's node: its holder dust limit and whether the reserve
+	// its counterparty selected for it is zero.
+	let from_buyer = |(holder_dust, _, _, counterparty_selected): (u64, u64, u64, u64)| {
+		splice_reserve_sat(post_value_sat, holder_dust, counterparty_selected == 0).unwrap()
+	};
+	// The buyer's reserve, from the seller's node: its counterparty dust limit and whether the
+	// reserve it selected for the buyer is zero.
+	let from_seller = |(_, counterparty_dust, holder_selected, _): (u64, u64, u64, u64)| {
+		splice_reserve_sat(post_value_sat, counterparty_dust, holder_selected == 0).unwrap()
+	};
+
+	// Node 0 buys from node 1: 1% of the new value.
+	assert_eq!(from_buyer(before_0), 3_000);
+	assert_eq!(from_seller(before_1), 3_000);
+	assert_eq!(details_0.unspendable_punishment_reserve, Some(3_000));
+	assert_eq!(details_1.counterparty.unspendable_punishment_reserve, 3_000);
+	// Node 1 buys from node 0: still zero.
+	assert_eq!(from_buyer(before_1), 0);
+	assert_eq!(from_seller(before_0), 0);
+	assert_eq!(details_1.unspendable_punishment_reserve, Some(0));
+	assert_eq!(details_0.counterparty.unspendable_punishment_reserve, 0);
+	// The other side's fields name the other reserve.
+	assert_ne!(from_seller(before_0), from_buyer(before_0));
+}
+
+#[cfg(test)]
+fn do_test_liquidity_ads_can_buy_at_ldk_boundary(node_0_buys: bool, splice_passes: bool) {
+	// can_buy, fed the buyer's floor balance and the reserve from splice_reserve_sat (by either
+	// side's fields), allows exactly what LDK's own splice validation allows: at its largest
+	// amount a real splice-out goes through on both nodes, one sat more is refused. Shown with a
+	// zero fee and the buyer taking the funds out; the fee and a seller's contribution come with
+	// the purchase itself.
+	use crate::ln::liquidity_ads::{can_buy, splice_reserve_sat};
+
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let channel_id = open_liquidity_ads_channel(&nodes, 500);
+	let before_0 = liquidity_ads_reserve_view(&nodes[0], &nodes[1], channel_id);
+	let before_1 = liquidity_ads_reserve_view(&nodes[1], &nodes[0], channel_id);
+
+	let _ = provide_anchor_reserves(&nodes);
+
+	// Give node 1 a balance. Node 0 funds the channel and pays the commitment fee.
+	const NODE_1_BALANCE_SAT: u64 = 20_000;
+	send_payment(&nodes[0], &[&nodes[1]], NODE_1_BALANCE_SAT * 1000);
+
+	let details_0 = nodes[0].node.list_channels()[0].clone();
+	let details_1 = nodes[1].node.list_channels()[0].clone();
+	let channel_type = details_0.channel_type.clone().unwrap();
+	let anchors_sat =
+		if channel_type == ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies() {
+			ANCHOR_OUTPUT_VALUE_SATOSHI * 2
+		} else {
+			0
+		};
+	let feerate = details_0.feerate_sat_per_1000_weight.unwrap();
+	// The buyer's floor balance, as get_holder_counterparty_balances_floor_incl_fee has it: the
+	// funder's is after the anchors and the fee of a commitment with one more HTLC.
+	let floor_0_sat = LIQUIDITY_ADS_CHANNEL_VALUE_SAT
+		- NODE_1_BALANCE_SAT
+		- anchors_sat
+		- chan_utils::commit_tx_fee_sat(feerate, 1, &channel_type);
+	let floor_1_sat = NODE_1_BALANCE_SAT;
+
+	let (buyer, seller, buyer_view, seller_view, floor_sat, details) = if node_0_buys {
+		(&nodes[0], &nodes[1], before_0, before_1, floor_0_sat, details_0)
+	} else {
+		(&nodes[1], &nodes[0], before_1, before_0, floor_1_sat, details_1)
+	};
+	// The buyer's reserve after it takes `out_sat` from the channel, by the helper's doc.
+	let reserve = |out_sat: u64| {
+		let post = LIQUIDITY_ADS_CHANNEL_VALUE_SAT - out_sat;
+		let from_buyer = splice_reserve_sat(post, buyer_view.0, buyer_view.3 == 0).unwrap();
+		let from_seller = splice_reserve_sat(post, seller_view.1, seller_view.2 == 0).unwrap();
+		assert_eq!(from_buyer, from_seller);
+		from_buyer
+	};
+	// can_buy's boundary: the largest amount the buyer can take out of its balance.
+	let mut max_out_sat = 0;
+	while can_buy(floor_sat * 1000, 0, max_out_sat + 1, reserve(max_out_sat + 1)) {
+		max_out_sat += 1;
+	}
+	assert!(can_buy(floor_sat * 1000, 0, max_out_sat, reserve(max_out_sat)));
+	assert!(!can_buy(floor_sat * 1000, 0, max_out_sat + 1, reserve(max_out_sat + 1)));
+	assert_eq!(floor_sat - max_out_sat, reserve(max_out_sat), "exactly at the reserve");
+	// LDK's own number.
+	assert_eq!(details.next_splice_out_maximum_sat, max_out_sat);
+
+	// And LDK's validation of a real splice-out: at can_buy's boundary it passes on both nodes,
+	// one sat over it is refused.
+	let estimated_fees_sat = 183;
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(max_out_sat - estimated_fees_sat)
+			+ if splice_passes { Amount::ZERO } else { Amount::ONE_SAT },
+		script_pubkey: buyer.wallet_source.get_change_script().unwrap(),
+	}];
+	if splice_passes {
+		let contribution = initiate_splice_out(buyer, seller, channel_id, outputs).unwrap();
+		let (splice_tx, _) = splice_channel(buyer, seller, channel_id, contribution);
+		mine_transaction(buyer, &splice_tx);
+		mine_transaction(seller, &splice_tx);
+		lock_splice_after_blocks(buyer, seller, ANTI_REORG_DELAY - 1);
+		let after = &buyer.node.list_channels()[0];
+		assert_eq!(after.channel_value_satoshis, LIQUIDITY_ADS_CHANNEL_VALUE_SAT - max_out_sat);
+		assert_eq!(after.unspendable_punishment_reserve, Some(reserve(max_out_sat)));
+	} else {
+		assert!(matches!(
+			build_splice_out_contribution(buyer, seller, channel_id, outputs),
+			Err(FundingContributionError::InvalidSpliceValue),
+		));
+	}
+}
+
+#[test]
+fn test_liquidity_ads_can_buy_at_ldk_boundary() {
+	do_test_liquidity_ads_can_buy_at_ldk_boundary(true, true);
+	do_test_liquidity_ads_can_buy_at_ldk_boundary(true, false);
+	do_test_liquidity_ads_can_buy_at_ldk_boundary(false, true);
+	do_test_liquidity_ads_can_buy_at_ldk_boundary(false, false);
 }
 
 // The fee-only contribution (F1): `FundingTemplate::fee_only` builds a contribution that adds no

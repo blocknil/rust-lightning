@@ -26,7 +26,8 @@ use crate::lsps5::msgs::{
 	LSPS5_REMOVE_WEBHOOK_METHOD_NAME, LSPS5_SET_WEBHOOK_METHOD_NAME,
 };
 
-use crate::prelude::HashMap;
+use crate::lsps0::extension::{is_lsps_method, LSPSExtensionMessageKind};
+use crate::prelude::{new_hash_map, HashMap};
 
 use lightning::ln::msgs::{DecodeError, LightningError};
 use lightning::ln::wire;
@@ -54,6 +55,8 @@ pub(crate) const JSONRPC_RESULT_FIELD_KEY: &str = "result";
 pub(crate) const JSONRPC_ERROR_FIELD_KEY: &str = "error";
 pub(crate) const JSONRPC_INVALID_MESSAGE_ERROR_CODE: i32 = -32700;
 pub(crate) const JSONRPC_INVALID_MESSAGE_ERROR_MESSAGE: &str = "parse error";
+pub(crate) const JSONRPC_METHOD_NOT_FOUND_ERROR_CODE: i32 = -32601;
+pub(crate) const JSONRPC_METHOD_NOT_FOUND_ERROR_MESSAGE: &str = "Method not found";
 pub(crate) const JSONRPC_INTERNAL_ERROR_ERROR_CODE: i32 = -32603;
 pub(crate) const JSONRPC_INTERNAL_ERROR_ERROR_MESSAGE: &str = "Internal error";
 
@@ -357,6 +360,13 @@ impl Display for LSPSResponseError {
 pub enum LSPSMessage {
 	/// An invalid variant.
 	Invalid(LSPSResponseError),
+	/// A request, under the given id, for a method we don't recognize.
+	///
+	/// Parsed from a well-formed request whose `method` we don't know, and sent as our answer to
+	/// it: a -32601 "Method not found" error response under the same id. bLIP-50 has an LSP
+	/// answer so, rather than treat the request as a "bad message format", so that a client can
+	/// learn that a method isn't supported.
+	MethodNotFound(LSPSRequestId),
 	/// An LSPS0 message.
 	LSPS0(LSPS0Message),
 	/// An LSPS1 message.
@@ -379,9 +389,44 @@ impl LSPSMessage {
 		json_str: &str, counterparty_node_id: PublicKey,
 		request_id_to_method_map: &mut HashMap<(PublicKey, LSPSRequestId), LSPSMethod>,
 	) -> Result<Self, serde_json::Error> {
-		let deserializer = &mut serde_json::Deserializer::from_str(json_str);
-		let visitor = LSPSMessageVisitor { counterparty_node_id, request_id_to_method_map };
-		deserializer.deserialize_any(visitor)
+		match Self::parse(json_str, Some(counterparty_node_id), request_id_to_method_map, false)? {
+			ParsedLSPSMessage::Lsps(msg) => Ok(msg),
+			ParsedLSPSMessage::Extension(_) => {
+				debug_assert!(false, "no extension message without an extension");
+				Err(de::Error::custom("Received an extension message"))
+			},
+		}
+	}
+
+	/// As [`Self::from_str_with_id_map`], but with `extension` the messages that aren't LSPS's
+	/// (see [`crate::lsps0::extension`]) are told apart instead of failing. Such a message must be
+	/// one JSON object and nothing else, with no zero byte, as bLIP-50 asks of every message: its
+	/// payload is handed on whole.
+	pub(crate) fn parse(
+		json_str: &str, counterparty_node_id: Option<PublicKey>,
+		request_id_to_method_map: &mut HashMap<(PublicKey, LSPSRequestId), LSPSMethod>,
+		extension: bool,
+	) -> Result<ParsedLSPSMessage, serde_json::Error> {
+		let mut deserializer = serde_json::Deserializer::from_str(json_str);
+		let visitor =
+			LSPSMessageVisitor { counterparty_node_id, request_id_to_method_map, extension };
+		let parsed = (&mut deserializer).deserialize_any(visitor)?;
+		if let ParsedLSPSMessage::Extension(_) = parsed {
+			// Nothing may follow the object. A raw zero byte is invalid JSON anywhere, so it has
+			// already failed the parse or fails here.
+			deserializer.end()?;
+		}
+		Ok(parsed)
+	}
+
+	/// What an extension's `json_str` would be read as by a peer with an extension handler, if
+	/// it is an extension's message at all. Responses are told apart as if no LSPS request were
+	/// outstanding.
+	pub(crate) fn extension_kind(json_str: &str) -> Option<LSPSExtensionMessageKind> {
+		match Self::parse(json_str, None, &mut new_hash_map(), true) {
+			Ok(ParsedLSPSMessage::Extension(kind)) => Some(kind),
+			_ => None,
+		}
 	}
 
 	/// Returns the request id and the method.
@@ -515,6 +560,15 @@ impl Serialize for LSPSMessage {
 				jsonrpc_object.serialize_field(JSONRPC_ID_FIELD_KEY, &serde_json::Value::Null)?;
 				jsonrpc_object.serialize_field(JSONRPC_ERROR_FIELD_KEY, &error)?;
 			},
+			LSPSMessage::MethodNotFound(request_id) => {
+				let error = LSPSResponseError {
+					code: JSONRPC_METHOD_NOT_FOUND_ERROR_CODE,
+					message: String::from(JSONRPC_METHOD_NOT_FOUND_ERROR_MESSAGE),
+					data: None,
+				};
+				jsonrpc_object.serialize_field(JSONRPC_ID_FIELD_KEY, &request_id.0)?;
+				jsonrpc_object.serialize_field(JSONRPC_ERROR_FIELD_KEY, &error)?;
+			},
 			LSPSMessage::LSPS5(LSPS5Message::Request(request_id, request)) => {
 				jsonrpc_object.serialize_field(JSONRPC_ID_FIELD_KEY, &request_id.0)?;
 				jsonrpc_object
@@ -559,13 +613,28 @@ impl Serialize for LSPSMessage {
 	}
 }
 
+// A message's `error`, as read: typed for LSPS alone, a value when an extension may take it.
+enum ErrorField {
+	Typed(LSPSResponseError),
+	Raw(serde_json::Value),
+}
+
+/// A message read from the LSPS0 transport: LSPS's, or one for an extension handler.
+pub(crate) enum ParsedLSPSMessage {
+	Lsps(LSPSMessage),
+	Extension(LSPSExtensionMessageKind),
+}
+
 struct LSPSMessageVisitor<'a> {
-	counterparty_node_id: PublicKey,
+	// `None` only to classify an outbound message, with nothing outstanding.
+	counterparty_node_id: Option<PublicKey>,
 	request_id_to_method_map: &'a mut HashMap<(PublicKey, LSPSRequestId), LSPSMethod>,
+	// Whether an extension handler takes the messages that aren't LSPS's.
+	extension: bool,
 }
 
 impl<'de, 'a> Visitor<'de> for LSPSMessageVisitor<'a> {
-	type Value = LSPSMessage;
+	type Value = ParsedLSPSMessage;
 
 	fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
 		formatter.write_str("JSON-RPC object")
@@ -576,10 +645,12 @@ impl<'de, 'a> Visitor<'de> for LSPSMessageVisitor<'a> {
 		A: MapAccess<'de>,
 	{
 		let mut id: Option<LSPSRequestId> = None;
-		let mut method: Option<LSPSMethod> = None;
+		// Read as a string, not as an `LSPSMethod`, so that a request for a method we don't know
+		// can still be answered under its id.
+		let mut method: Option<String> = None;
 		let mut params = None;
 		let mut result = None;
-		let mut error: Option<LSPSResponseError> = None;
+		let mut error: Option<ErrorField> = None;
 
 		while let Some(key) = map.next_key()? {
 			match key {
@@ -603,7 +674,13 @@ impl<'de, 'a> Visitor<'de> for LSPSMessageVisitor<'a> {
 					result = Some(map.next_value()?);
 				},
 				"error" => {
-					error = Some(map.next_value()?);
+					// Read as a value only for an extension, so that its error object need not fit
+					// `LSPSResponseError`; for LSPS alone, exactly as before.
+					error = Some(if self.extension {
+						ErrorField::Raw(map.next_value()?)
+					} else {
+						ErrorField::Typed(map.next_value()?)
+					});
 				},
 				_ => {
 					let _: serde_json::Value = map.next_value()?;
@@ -611,14 +688,49 @@ impl<'de, 'a> Visitor<'de> for LSPSMessageVisitor<'a> {
 			}
 		}
 
+		if self.extension {
+			let kind = match (&id, &method) {
+				(None, Some(name)) if !is_lsps_method(name) => {
+					Some(LSPSExtensionMessageKind::Notification)
+				},
+				(Some(_), Some(name)) if !is_lsps_method(name) => {
+					Some(LSPSExtensionMessageKind::Request)
+				},
+				(Some(id), None)
+					if !self.counterparty_node_id.map_or(false, |peer| {
+						self.request_id_to_method_map.contains_key(&(peer, id.clone()))
+					}) =>
+				{
+					Some(LSPSExtensionMessageKind::Response)
+				},
+				_ => None,
+			};
+			if let Some(kind) = kind {
+				return Ok(ParsedLSPSMessage::Extension(kind));
+			}
+		}
+
+		let error: Option<LSPSResponseError> = match error {
+			None => None,
+			Some(ErrorField::Typed(error)) => Some(error),
+			Some(ErrorField::Raw(value)) => {
+				Some(serde_json::from_value(value).map_err(de::Error::custom)?)
+			},
+		};
+		self.lsps_message(id, method, params, result, error).map(ParsedLSPSMessage::Lsps)
+	}
+}
+
+impl<'a> LSPSMessageVisitor<'a> {
+	fn lsps_message<E: de::Error>(
+		self, id: Option<LSPSRequestId>, method: Option<String>, params: Option<serde_json::Value>,
+		result: Option<serde_json::Value>, error: Option<LSPSResponseError>,
+	) -> Result<LSPSMessage, E> {
 		let id = match id {
 			Some(id) => id,
 			None => {
-				if let Some(method) = method {
-					return Err(de::Error::custom(format!(
-						"Received unknown notification: {}",
-						method.as_static_str()
-					)));
+				if method.is_some() {
+					return Err(de::Error::custom("Received unknown notification"));
 				} else {
 					if let Some(error) = error {
 						if error.code == JSONRPC_INVALID_MESSAGE_ERROR_CODE {
@@ -629,6 +741,19 @@ impl<'de, 'a> Visitor<'de> for LSPSMessageVisitor<'a> {
 					return Err(de::Error::custom("Received unknown error message"));
 				}
 			},
+		};
+
+		let method = match method {
+			Some(name) => match LSPSMethod::from_str(&name) {
+				Ok(method) => Some(method),
+				// Only a clean request: one that also carries a `result` or an `error` is a bad
+				// message, as before.
+				Err(_) if result.is_none() && error.is_none() => {
+					return Ok(LSPSMessage::MethodNotFound(id))
+				},
+				Err(_) => return Err(de::Error::custom("Unknown method name")),
+			},
+			None => None,
 		};
 
 		match method {
@@ -700,8 +825,10 @@ impl<'de, 'a> Visitor<'de> for LSPSMessageVisitor<'a> {
 				},
 			},
 			None => {
-				match self.request_id_to_method_map.remove(&(self.counterparty_node_id, id.clone()))
-				{
+				let outstanding = self
+					.counterparty_node_id
+					.and_then(|peer| self.request_id_to_method_map.remove(&(peer, id.clone())));
+				match outstanding {
 					Some(method) => match method {
 						LSPSMethod::LSPS0ListProtocols => {
 							if let Some(error) = error {
@@ -1030,6 +1157,59 @@ mod tests {
 	use lightning::io::Cursor;
 
 	#[test]
+	fn unknown_method_request_parses_to_method_not_found() {
+		let secp = bitcoin::secp256k1::Secp256k1::new();
+		let key = bitcoin::secp256k1::SecretKey::from_slice(&[42; 32]).unwrap();
+		let peer = PublicKey::from_secret_key(&secp, &key);
+		let mut map = new_hash_map();
+
+		// The method may come before or after the id, and may be escaped.
+		for json in [
+			r#"{"jsonrpc":"2.0","id":"x1","method":"vendor.thing","params":{"a":1}}"#,
+			r#"{"method":"vendor.thing","jsonrpc":"2.0","id":"x1"}"#,
+			r#"{"jsonrpc":"2.0","id":"x1","method":"vendor\u002ething"}"#,
+		] {
+			let msg = LSPSMessage::from_str_with_id_map(json, peer, &mut map).unwrap();
+			assert_eq!(msg, LSPSMessage::MethodNotFound(LSPSRequestId("x1".to_string())));
+		}
+
+		// Our answer is a -32601 error response under the same id.
+		let answer =
+			serde_json::to_value(&LSPSMessage::MethodNotFound(LSPSRequestId("x1".to_string())))
+				.unwrap();
+		assert_eq!(
+			answer,
+			json!({"jsonrpc":"2.0","id":"x1","error":{"code":-32601,"message":"Method not found","data":null}})
+		);
+
+		// An escaped known method is that method.
+		let json = r#"{"jsonrpc":"2.0","id":"x1","method":"lsps0.list\u005fprotocols"}"#;
+		assert!(matches!(
+			LSPSMessage::from_str_with_id_map(json, peer, &mut map).unwrap(),
+			LSPSMessage::LSPS0(LSPS0Message::Request(..))
+		));
+
+		// Still errors, so never echoed: a notification (no id), a method that isn't a string,
+		// an id that isn't a string or is too long, and a request carrying a result or error.
+		let long_id = format!(
+			r#"{{"jsonrpc":"2.0","id":"{}","method":"vendor.thing"}}"#,
+			"a".repeat(MAX_REQUEST_ID_LEN + 1)
+		);
+		for json in [
+			r#"{"jsonrpc":"2.0","method":"vendor.thing","params":{}}"#,
+			r#"{"jsonrpc":"2.0","method":"lsps2.get_info","params":{}}"#,
+			r#"{"jsonrpc":"2.0","id":"x2","method":7}"#,
+			r#"{"jsonrpc":"2.0","id":null,"method":"vendor.thing"}"#,
+			r#"{"jsonrpc":"2.0","id":7,"method":"vendor.thing"}"#,
+			r#"{"jsonrpc":"2.0","id":"x3","method":"vendor.thing","result":{}}"#,
+			r#"{"jsonrpc":"2.0","id":"x3","method":"vendor.thing","error":{"code":1,"message":"m"}}"#,
+			&long_id,
+		] {
+			assert!(LSPSMessage::from_str_with_id_map(json, peer, &mut map).is_err(), "{}", json);
+		}
+	}
+
+	#[test]
 	fn datetime_serializaton() {
 		let expected_datetime = LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap();
 		let mut buf = Vec::new();
@@ -1134,5 +1314,32 @@ mod tests {
 		assert!(!err.contains('\n'), "{}", err);
 		assert!(!err.contains('\u{0}'), "{}", err);
 		assert!(!err.contains('\u{1b}'), "{}", err);
+	}
+
+	#[test]
+	fn without_extension_an_error_object_is_read_as_before() {
+		let peer = crate::tests::utils::parse_pubkey(
+			"027100442c3b79f606f80f322d98d499eefcb060599efc5d4ecb00209c2cb54190",
+		)
+		.unwrap();
+		let mut map = HashMap::with_hasher(Default::default());
+		let outstanding = |map: &mut HashMap<_, _>| {
+			map.insert((peer, LSPSRequestId("r1".to_string())), LSPSMethod::LSPS0ListProtocols);
+		};
+
+		// A well-formed error response to an outstanding request is LSPS's.
+		outstanding(&mut map);
+		let json = r#"{"jsonrpc":"2.0","id":"r1","error":{"code":1,"message":"m"}}"#;
+		assert!(LSPSMessage::from_str_with_id_map(json, peer, &mut map).is_ok());
+
+		// An error object `LSPSResponseError` doesn't take is still a bad message, read typed as
+		// it always was, not as a value first (which would let the last of two keys win).
+		for json in [
+			r#"{"jsonrpc":"2.0","id":"r1","error":{"code":1,"code":2,"message":"m"}}"#,
+			r#"{"jsonrpc":"2.0","id":"r1","error":"x","error":{"code":1,"message":"m"}}"#,
+		] {
+			outstanding(&mut map);
+			assert!(LSPSMessage::from_str_with_id_map(json, peer, &mut map).is_err(), "{}", json);
+		}
 	}
 }

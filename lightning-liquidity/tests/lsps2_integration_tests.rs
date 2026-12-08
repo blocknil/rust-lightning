@@ -336,6 +336,86 @@ fn invoice_generation_flow() {
 }
 
 #[test]
+fn unknown_method_is_answered_and_lsps2_still_works() {
+	// bLIP-50: an LSP answers a request for a method it doesn't recognize with -32601 "Method not
+	// found" under the request's id, and keeps serving the client.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, _promise_secret) = setup_test_lsps2_nodes(nodes);
+	let LSPSNodes { service_node, client_node } = lsps_nodes;
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+
+	// Twice: the second is answered too.
+	for id in ["vendor-1", "vendor-2"] {
+		let payload = format!(
+			r#"{{"jsonrpc":"2.0","id":"{}","method":"vendor.get_config","params":{{}}}}"#,
+			id
+		);
+		let err = service_node
+			.liquidity_manager
+			.handle_custom_message(
+				lightning_liquidity::lsps0::ser::RawLSPSMessage { payload },
+				client_node_id,
+			)
+			.unwrap_err();
+		assert!(matches!(err.action, lightning::ln::msgs::ErrorAction::IgnoreAndLog(_)));
+
+		let answer = get_lsps_message!(service_node, client_node_id);
+		let answer: serde_json::Value = serde_json::from_str(&answer.payload).unwrap();
+		assert_eq!(answer["jsonrpc"], "2.0");
+		assert_eq!(answer["id"], id);
+		assert_eq!(answer["error"]["code"], -32601);
+		assert_eq!(answer["error"]["message"], "Method not found");
+		assert!(answer.get("result").is_none());
+	}
+
+	// The client is still heard: its `lsps2.get_info` is answered.
+	let client_handler = client_node.liquidity_manager.lsps2_client_handler().unwrap();
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	let get_info_request_id = client_handler.request_opening_params(service_node_id, None);
+	let get_info_request = get_lsps_message!(client_node, service_node_id);
+	service_node.liquidity_manager.handle_custom_message(get_info_request, client_node_id).unwrap();
+
+	match service_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::GetInfo { request_id, .. }) => {
+			assert_eq!(request_id, get_info_request_id);
+		},
+		_ => panic!("Unexpected event"),
+	}
+	let raw_opening_params = LSPS2RawOpeningFeeParams {
+		min_fee_msat: 100,
+		proportional: 21,
+		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+		min_lifetime: 144,
+		max_client_to_self_delay: 128,
+		min_payment_size_msat: 1,
+		max_payment_size_msat: 100_000_000,
+	};
+	service_handler
+		.opening_fee_params_generated(
+			&client_node_id,
+			get_info_request_id.clone(),
+			vec![raw_opening_params],
+		)
+		.unwrap();
+	let get_info_response = get_lsps_message!(service_node, client_node_id);
+	client_node
+		.liquidity_manager
+		.handle_custom_message(get_info_response, service_node_id)
+		.unwrap();
+	match client_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS2Client(LSPS2ClientEvent::OpeningParametersReady {
+			request_id,
+			..
+		}) => assert_eq!(request_id, get_info_request_id),
+		_ => panic!("Unexpected event"),
+	}
+}
+
+#[test]
 fn channel_open_failed() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
@@ -4020,11 +4100,13 @@ fn duplicate_forward_is_credited_once_after_reconnect() {
 			features: client_node.inner.node.init_features(),
 			networks: None,
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		};
 		let service_init = Init {
 			features: service_node.inner.node.init_features(),
 			networks: None,
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		};
 		service_node.inner.node.peer_connected(client_node_id, &client_init, true).unwrap();
 		client_node.inner.node.peer_connected(service_node_id, &service_init, false).unwrap();

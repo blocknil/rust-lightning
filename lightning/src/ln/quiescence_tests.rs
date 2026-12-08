@@ -648,6 +648,7 @@ fn do_test_quiescence_during_disconnection(with_pending_claim: bool, propose_dis
 		features: nodes[1].node.init_features(),
 		networks: None,
 		remote_network_address: None,
+		option_will_fund: Default::default(),
 	};
 	nodes[0].node.peer_connected(node_b_id, &init_msg, true).unwrap();
 	nodes[1].node.peer_connected(node_a_id, &init_msg, true).unwrap();
@@ -800,6 +801,7 @@ fn reconnect_returning_bs_msgs(nodes: &[Node]) -> Vec<MessageSendEvent> {
 		features: nodes[1].node.init_features(),
 		networks: None,
 		remote_network_address: None,
+		option_will_fund: Default::default(),
 	};
 	nodes[0].node.peer_connected(node_b_id, &init_msg, true).unwrap();
 	nodes[1].node.peer_connected(node_a_id, &init_msg, true).unwrap();
@@ -1085,7 +1087,12 @@ fn test_quiescence_refusals() {
 	nodes[1].node.peer_disconnected(node_id_0);
 	let mut features = nodes[1].node.init_features();
 	features.clear_quiescence();
-	let init_msg = msgs::Init { features, networks: None, remote_network_address: None };
+	let init_msg = msgs::Init {
+		features,
+		networks: None,
+		remote_network_address: None,
+		option_will_fund: Default::default(),
+	};
 	nodes[0].node.peer_connected(node_id_1, &init_msg, true).unwrap();
 	assert_eq!(
 		nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_id),

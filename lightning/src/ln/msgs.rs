@@ -122,6 +122,8 @@ pub struct Init {
 	/// public IPv4 address (NAT) and use that for a [`NodeAnnouncement`] update message containing
 	/// the new address.
 	pub remote_network_address: Option<SocketAddress>,
+	/// The rates at which the sender sells inbound liquidity (liquidity ads), if it does.
+	pub option_will_fund: crate::ln::liquidity_ads::InitWillFundRates,
 }
 
 /// An [`error`] message to be sent to or received from a peer.
@@ -464,6 +466,11 @@ pub struct SpliceInit {
 	pub funding_pubkey: PublicKey,
 	/// If set, only confirmed inputs added (by the splice acceptor) will be accepted
 	pub require_confirmed_inputs: Option<()>,
+	/// A request to buy inbound liquidity from the acceptor in this splice (liquidity ads'
+	/// `request_funding`, as bLIP-36 uses it on `splice_init`).
+	///
+	/// Read and written only: LDK doesn't set it yet and ignores it when received.
+	pub request_funding: Option<crate::ln::liquidity_ads::RequestFunds>,
 }
 
 /// A `splice_ack` message to be received by or sent to the splice initiator.
@@ -480,6 +487,11 @@ pub struct SpliceAck {
 	pub funding_pubkey: PublicKey,
 	/// If set, only confirmed inputs added (by the splice initiator) will be accepted
 	pub require_confirmed_inputs: Option<()>,
+	/// The acceptor's answer to a request to buy inbound liquidity: the rate and its signature
+	/// over the purchase (liquidity ads' `will_fund`, as bLIP-36 uses it on `splice_ack`).
+	///
+	/// Read and written only: LDK doesn't set it yet and ignores it when received.
+	pub provide_funding: Option<crate::ln::liquidity_ads::WillFund>,
 }
 
 /// A `splice_locked` message to be sent to or received from a peer.
@@ -2216,6 +2228,14 @@ pub trait ChannelMessageHandler: BaseMessageHandler {
 	/// connecting to peers.
 	fn get_chain_hashes(&self) -> Option<Vec<ChainHash>>;
 
+	/// The rates at which this handler sells inbound liquidity (liquidity ads), sent in our
+	/// [`Init`] to the given peer. `None`, the default, sends none.
+	fn provided_will_fund_rates(
+		&self, _their_node_id: PublicKey,
+	) -> Option<crate::ln::liquidity_ads::WillFundRates> {
+		None
+	}
+
 	/// Indicates that a message was received from any peer for any handler.
 	/// Called before the message is passed to the appropriate handler.
 	/// Useful for indicating that a network connection is active.
@@ -2350,6 +2370,11 @@ impl<T: ChannelMessageHandler + ?Sized, C: Deref<Target = T>> ChannelMessageHand
 	}
 	fn get_chain_hashes(&self) -> Option<Vec<ChainHash>> {
 		self.deref().get_chain_hashes()
+	}
+	fn provided_will_fund_rates(
+		&self, their_node_id: PublicKey,
+	) -> Option<crate::ln::liquidity_ads::WillFundRates> {
+		self.deref().provided_will_fund_rates(their_node_id)
 	}
 	fn message_received(&self) {
 		self.deref().message_received()
@@ -3050,6 +3075,9 @@ impl_writeable_msg!(SpliceInit, {
 	funding_pubkey,
 }, {
 	(2, require_confirmed_inputs, option), // `splice_init_tlvs`
+	// Liquidity ads' `request_funding`. Its spec predates splicing and names no number for
+	// `splice_init`; 1339 is eclair's, the one implementation that sells liquidity in a splice.
+	(1339, request_funding, option),
 });
 
 impl_writeable_msg!(SpliceAck, {
@@ -3058,6 +3086,8 @@ impl_writeable_msg!(SpliceAck, {
 	funding_pubkey,
 }, {
 	(2, require_confirmed_inputs, option), // `splice_ack_tlvs`
+	// Liquidity ads' `will_fund`, at eclair's number for the same reason as `request_funding`.
+	(1339, provide_funding, option),
 });
 
 impl_writeable_msg!(SpliceLocked, {
@@ -3280,6 +3310,10 @@ impl Writeable for Init {
 		encode_tlv_stream!(w, {
 			(1, self.networks.as_ref().map(|n| WithoutLength(n)), option),
 			(3, self.remote_network_address, option),
+			// Liquidity ads' `option_will_fund`: 5 in the spec, 1339 in eclair. The spec text
+			// doesn't settle the number, so we write both and read either.
+			(5, self.option_will_fund.tlv_5, option),
+			(1339, self.option_will_fund.tlv_1339, option),
 		});
 		Ok(())
 	}
@@ -3291,14 +3325,22 @@ impl LengthReadable for Init {
 		let features: InitFeatures = Readable::read(r)?;
 		let mut remote_network_address: Option<SocketAddress> = None;
 		let mut networks: Option<WithoutLength<Vec<ChainHash>>> = None;
+		let mut option_will_fund_5: Option<crate::ln::liquidity_ads::WillFundRates> = None;
+		let mut option_will_fund_1339: Option<crate::ln::liquidity_ads::WillFundRates> = None;
 		decode_tlv_stream!(r, {
 			(1, networks, option),
-			(3, remote_network_address, option)
+			(3, remote_network_address, option),
+			(5, option_will_fund_5, option),
+			(1339, option_will_fund_1339, option),
 		});
 		Ok(Init {
 			features: features | global_features,
 			networks: networks.map(|n| n.0),
 			remote_network_address,
+			option_will_fund: crate::ln::liquidity_ads::InitWillFundRates {
+				tlv_5: option_will_fund_5,
+				tlv_1339: option_will_fund_1339,
+			},
 		})
 	}
 }
@@ -5815,6 +5857,7 @@ mod tests {
 			locktime: 0,
 			funding_pubkey: pubkey_1,
 			require_confirmed_inputs: Some(()),
+			request_funding: None,
 		};
 		let encoded_value = splice_init.encode();
 		assert_eq!(encoded_value.as_hex().to_string(), "0202020202020202020202020202020202020202020202020202020202020202fffffffffffe1dc0000007d000000000031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f0200");
@@ -5849,6 +5892,7 @@ mod tests {
 			funding_contribution_satoshis: -123456,
 			funding_pubkey: pubkey_1,
 			require_confirmed_inputs: Some(()),
+			provide_funding: None,
 		};
 		let encoded_value = splice_ack.encode();
 		assert_eq!(encoded_value.as_hex().to_string(), "0202020202020202020202020202020202020202020202020202020202020202fffffffffffe1dc0031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f0200");
@@ -6380,12 +6424,14 @@ mod tests {
 			features: InitFeatures::from_le_bytes(vec![0xFF, 0xFF, 0xFF]),
 			networks: Some(vec![mainnet_hash]),
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		}.encode(), <Vec<u8>>::from_hex("00023fff0003ffffff01206fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000").unwrap());
 		assert_eq!(
 			msgs::Init {
 				features: InitFeatures::from_le_bytes(vec![0xFF]),
 				networks: None,
 				remote_network_address: None,
+				option_will_fund: Default::default(),
 			}
 			.encode(),
 			<Vec<u8>>::from_hex("0001ff0001ff").unwrap()
@@ -6395,6 +6441,7 @@ mod tests {
 				features: InitFeatures::from_le_bytes(vec![]),
 				networks: Some(vec![mainnet_hash]),
 				remote_network_address: None,
+				option_will_fund: Default::default(),
 			}
 			.encode(),
 			<Vec<u8>>::from_hex(
@@ -6406,6 +6453,7 @@ mod tests {
 			features: InitFeatures::from_le_bytes(vec![]),
 			networks: Some(vec![ChainHash::from(&[1; 32]), ChainHash::from(&[2; 32])]),
 			remote_network_address: None,
+			option_will_fund: Default::default(),
 		}.encode(), <Vec<u8>>::from_hex("00000000014001010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202").unwrap());
 		let init_msg = msgs::Init {
 			features: InitFeatures::from_le_bytes(vec![]),
@@ -6414,6 +6462,7 @@ mod tests {
 				addr: [127, 0, 0, 1],
 				port: 1000,
 			}),
+			option_will_fund: Default::default(),
 		};
 		let encoded_value = init_msg.encode();
 		let target_value = <Vec<u8>>::from_hex("0000000001206fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d61900000000000307017f00000103e8").unwrap();
@@ -7229,10 +7278,125 @@ mod tests {
 	// the record by its length without reading the value.
 	const BLIP36_OPAQUE_VALUE: [u8; 12] = [0x36; 12];
 
+	// The splice messages' fixtures in eclair's codec tests (`LightningMessageCodecsSpec.scala:
+	// 421-424`): the rate both d.1 and d.2 carry.
+	fn blip36_eclair_splice_rate() -> crate::ln::liquidity_ads::FundingRate {
+		crate::ln::liquidity_ads::FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 100_000,
+			funding_weight: 400,
+			funding_fee_basis: 150,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 0,
+		}
+	}
+
+	// Reads `bytes` as `M`, checks it is `expected`, and that writing it again gives `bytes`.
+	fn blip36_assert_round_trip<M>(bytes: &[u8], expected: &M)
+	where
+		M: Writeable + LengthReadable + PartialEq + core::fmt::Debug,
+	{
+		let read: M = LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..]).unwrap();
+		assert_eq!(&read, expected);
+		assert_eq!(read.encode(), bytes);
+	}
+
 	#[test]
-	fn blip36_splice_init_drops_request_funding_tlv() {
-		// C1. `request_funding` on `splice_init`: type 5 in the liquidity-ads text, 1339 in
-		// eclair. Both are dropped today, each alone and both together.
+	fn blip36_splice_init_reads_request_funding() {
+		// C1, turned round: liquidity ads' `request_funding` on `splice_init`, at eclair's 1339,
+		// with each payment type, alone and after a TLV the codec knew before. Type 5 is not
+		// `request_funding` on `splice_init` and is still dropped.
+		use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds};
+		let secp_ctx = Secp256k1::new();
+		let (_, pubkey_1) = get_keys_from!(
+			"0101010101010101010101010101010101010101010101010101010101010101",
+			secp_ctx
+		);
+		let plain = msgs::SpliceInit {
+			channel_id: ChannelId::from_bytes([2; 32]),
+			funding_contribution_satoshis: -2000,
+			funding_feerate_per_kw: 2000,
+			locktime: 0,
+			funding_pubkey: pubkey_1,
+			require_confirmed_inputs: None,
+			request_funding: None,
+		};
+		let hashes = vec![PaymentHash([0x11; 32]), PaymentHash([0x22; 32])];
+		let payments = [
+			PaymentDetails::FromChannelBalance,
+			PaymentDetails::FromFutureHtlc { payment_hashes: hashes.clone() },
+			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: hashes },
+			PaymentDetails::Unknown { payment_type: 129, data: vec![0x33; 32] },
+		];
+		for confirmed in [None, Some(())] {
+			for payment_details in payments.clone() {
+				let request = RequestFunds {
+					requested_sats: 100_000,
+					funding_rate: blip36_eclair_splice_rate(),
+					payment_details,
+				};
+				let splice_init = msgs::SpliceInit {
+					require_confirmed_inputs: confirmed,
+					request_funding: Some(request.clone()),
+					..plain.clone()
+				};
+				let mut expected =
+					msgs::SpliceInit { require_confirmed_inputs: confirmed, ..plain.clone() }
+						.encode();
+				expected.extend_from_slice(&blip36_tlv_record(1339, &request.encode()));
+				assert_eq!(splice_init.encode(), expected);
+				blip36_assert_round_trip(&expected, &splice_init);
+			}
+		}
+
+		let tlv_5 = blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE);
+		blip36_assert_tlvs_dropped(&plain, &[tlv_5]);
+	}
+
+	#[test]
+	fn blip36_splice_ack_reads_provide_funding() {
+		// C2, turned round: liquidity ads' `will_fund` on `splice_ack`, at eclair's 1339.
+		use crate::ln::liquidity_ads::WillFund;
+		let secp_ctx = Secp256k1::new();
+		let (_, pubkey_1) = get_keys_from!(
+			"0101010101010101010101010101010101010101010101010101010101010101",
+			secp_ctx
+		);
+		let plain = msgs::SpliceAck {
+			channel_id: ChannelId::from_bytes([2; 32]),
+			funding_contribution_satoshis: 50_000,
+			funding_pubkey: pubkey_1,
+			require_confirmed_inputs: None,
+			provide_funding: None,
+		};
+		let will_fund = WillFund {
+			funding_rate: blip36_eclair_splice_rate(),
+			funding_script: ScriptBuf::from(vec![0x00, 0x14, 0xaa, 0xbb]),
+			signature: bitcoin::secp256k1::ecdsa::Signature::from_compact(&[0x01; 64]).unwrap(),
+		};
+		for confirmed in [None, Some(())] {
+			let splice_ack = msgs::SpliceAck {
+				require_confirmed_inputs: confirmed,
+				provide_funding: Some(will_fund.clone()),
+				..plain.clone()
+			};
+			let mut expected =
+				msgs::SpliceAck { require_confirmed_inputs: confirmed, ..plain.clone() }.encode();
+			expected.extend_from_slice(&blip36_tlv_record(1339, &will_fund.encode()));
+			assert_eq!(splice_ack.encode(), expected);
+			blip36_assert_round_trip(&expected, &splice_ack);
+		}
+
+		// Type 5 is not `will_fund` on `splice_ack` and is still dropped, opaque or well formed.
+		blip36_assert_tlvs_dropped(&plain, &[blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE)]);
+		blip36_assert_tlvs_dropped(&plain, &[blip36_tlv_record(5, &will_fund.encode())]);
+	}
+
+	#[test]
+	fn blip36_splice_messages_refuse_malformed_liquidity_ads() {
+		// A known type that doesn't parse fails the message (BOLT 1): a value that isn't the
+		// record, and the record followed by bytes its length still covers.
+		use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds, WillFund};
 		let secp_ctx = Secp256k1::new();
 		let (_, pubkey_1) = get_keys_from!(
 			"0101010101010101010101010101010101010101010101010101010101010101",
@@ -7240,65 +7404,263 @@ mod tests {
 		);
 		let splice_init = msgs::SpliceInit {
 			channel_id: ChannelId::from_bytes([2; 32]),
-			funding_contribution_satoshis: -2000,
+			funding_contribution_satoshis: 0,
 			funding_feerate_per_kw: 2000,
 			locktime: 0,
 			funding_pubkey: pubkey_1,
 			require_confirmed_inputs: None,
+			request_funding: None,
 		};
-		let tlv_5 = blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE);
-		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);
-		blip36_assert_tlvs_dropped(&splice_init, &[tlv_5.clone()]);
-		blip36_assert_tlvs_dropped(&splice_init, &[tlv_1339.clone()]);
-		blip36_assert_tlvs_dropped(&splice_init, &[tlv_5.clone(), tlv_1339.clone()]);
-
-		// The same after a TLV the codec does know (2, `require_confirmed_inputs`).
-		let splice_init = msgs::SpliceInit { require_confirmed_inputs: Some(()), ..splice_init };
-		blip36_assert_tlvs_dropped(&splice_init, &[tlv_5, tlv_1339]);
-	}
-
-	#[test]
-	fn blip36_splice_ack_drops_provide_funding_tlv() {
-		// C2. `provide_funding` (`will_fund`) on `splice_ack`, type 1339: dropped today.
-		let secp_ctx = Secp256k1::new();
-		let (_, pubkey_1) = get_keys_from!(
-			"0101010101010101010101010101010101010101010101010101010101010101",
-			secp_ctx
-		);
 		let splice_ack = msgs::SpliceAck {
 			channel_id: ChannelId::from_bytes([2; 32]),
 			funding_contribution_satoshis: 50_000,
 			funding_pubkey: pubkey_1,
 			require_confirmed_inputs: None,
+			provide_funding: None,
 		};
-		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);
-		blip36_assert_tlvs_dropped(&splice_ack, &[tlv_1339.clone()]);
+		let mut request = RequestFunds {
+			requested_sats: 100_000,
+			funding_rate: blip36_eclair_splice_rate(),
+			payment_details: PaymentDetails::FromChannelBalance,
+		}
+		.encode();
+		request.push(0);
+		let mut will_fund = WillFund {
+			funding_rate: blip36_eclair_splice_rate(),
+			funding_script: ScriptBuf::from(vec![0x00, 0x14, 0xaa, 0xbb]),
+			signature: bitcoin::secp256k1::ecdsa::Signature::from_compact(&[0x01; 64]).unwrap(),
+		}
+		.encode();
+		will_fund.push(0);
 
-		let splice_ack = msgs::SpliceAck { require_confirmed_inputs: Some(()), ..splice_ack };
-		blip36_assert_tlvs_dropped(&splice_ack, &[tlv_1339]);
+		let read_init = |value: &[u8]| -> Result<msgs::SpliceInit, msgs::DecodeError> {
+			let mut bytes = splice_init.encode();
+			bytes.extend_from_slice(&blip36_tlv_record(1339, value));
+			LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..])
+		};
+		let read_ack = |value: &[u8]| -> Result<msgs::SpliceAck, msgs::DecodeError> {
+			let mut bytes = splice_ack.encode();
+			bytes.extend_from_slice(&blip36_tlv_record(1339, value));
+			LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..])
+		};
+		// Too short to be the record.
+		assert_eq!(read_init(&BLIP36_OPAQUE_VALUE), Err(msgs::DecodeError::ShortRead));
+		assert_eq!(read_ack(&BLIP36_OPAQUE_VALUE), Err(msgs::DecodeError::ShortRead));
+		// The record, then a byte its length still covers.
+		assert_eq!(read_init(&request), Err(msgs::DecodeError::InvalidValue));
+		assert_eq!(read_ack(&will_fund), Err(msgs::DecodeError::InvalidValue));
 	}
 
 	#[test]
-	fn blip36_init_drops_option_will_fund_tlv() {
-		// C3. `option_will_fund` (the seller's rates) in `init`: type 5 in the liquidity-ads
-		// text, 1339 in eclair. Both are dropped today, each alone and both together.
-		let init = msgs::Init {
+	fn blip36_splice_messages_match_eclair() {
+		// eclair's d.1 and d.2 (`LightningMessageCodecsSpec.scala:431` and `:437`), whole
+		// messages with their types, read through the wire dispatch and written back byte for
+		// byte.
+		use crate::ln::liquidity_ads::{PaymentDetails, RequestFunds, WillFund};
+		use crate::ln::peer_handler::IgnoringMessageHandler;
+		use crate::ln::wire::{self, Encode};
+		let channel_id = ChannelId::from_bytes([0xaa; 32]);
+		let funding_pubkey = PublicKey::from_slice(
+			&<Vec<u8>>::from_hex(
+				"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+			)
+			.unwrap(),
+		)
+		.unwrap();
+		let message = |msg_type: u16, body: Vec<u8>| {
+			let mut bytes = msg_type.to_be_bytes().to_vec();
+			bytes.extend_from_slice(&body);
+			bytes
+		};
+
+		let d_1 = <Vec<u8>>::from_hex("0050aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000186a0000009c4000000640279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798fd053b1e00000000000186a0000186a0000186a00190009600000000000000000000").unwrap();
+		let splice_init = msgs::SpliceInit {
+			channel_id,
+			funding_contribution_satoshis: 100_000,
+			funding_feerate_per_kw: 2_500,
+			locktime: 100,
+			funding_pubkey,
+			require_confirmed_inputs: None,
+			request_funding: Some(RequestFunds {
+				requested_sats: 100_000,
+				funding_rate: blip36_eclair_splice_rate(),
+				payment_details: PaymentDetails::FromChannelBalance,
+			}),
+		};
+		assert_eq!(msgs::SpliceInit::TYPE, 0x0050);
+		blip36_assert_round_trip(&d_1[2..], &splice_init);
+		assert_eq!(message(msgs::SpliceInit::TYPE, splice_init.encode()), d_1);
+		match wire::read(&mut &d_1[..], &IgnoringMessageHandler {}).unwrap() {
+			wire::Message::SpliceInit(read) => assert_eq!(read, splice_init),
+			_ => panic!("d.1 is not read as splice_init"),
+		}
+
+		let d_2 = <Vec<u8>>::from_hex("0051aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000061a80279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798fd053b5a000186a0000186a00190009600000000000000000004deadbeef00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap();
+		let splice_ack = msgs::SpliceAck {
+			channel_id,
+			funding_contribution_satoshis: 25_000,
+			funding_pubkey,
+			require_confirmed_inputs: None,
+			provide_funding: Some(WillFund {
+				funding_rate: blip36_eclair_splice_rate(),
+				funding_script: ScriptBuf::from(<Vec<u8>>::from_hex("deadbeef").unwrap()),
+				signature: bitcoin::secp256k1::ecdsa::Signature::from_compact(&[0u8; 64]).unwrap(),
+			}),
+		};
+		assert_eq!(msgs::SpliceAck::TYPE, 0x0051);
+		blip36_assert_round_trip(&d_2[2..], &splice_ack);
+		assert_eq!(message(msgs::SpliceAck::TYPE, splice_ack.encode()), d_2);
+		match wire::read(&mut &d_2[..], &IgnoringMessageHandler {}).unwrap() {
+			wire::Message::SpliceAck(read) => assert_eq!(read, splice_ack),
+			_ => panic!("d.2 is not read as splice_ack"),
+		}
+	}
+
+	fn blip36_init_rates() -> crate::ln::liquidity_ads::WillFundRates {
+		use crate::ln::liquidity_ads::{FundingRate, PaymentType, PaymentTypes, WillFundRates};
+		WillFundRates {
+			funding_rates: vec![FundingRate {
+				min_funding_amount_sat: 100_000,
+				max_funding_amount_sat: 500_000,
+				funding_weight: 550,
+				funding_fee_basis: 100,
+				funding_fee_base_sat: 5_000,
+				channel_creation_fee_sat: 1_000,
+			}],
+			payment_types: PaymentTypes::new(&[PaymentType::FromChannelBalance]),
+		}
+	}
+
+	#[test]
+	fn blip36_init_reads_option_will_fund() {
+		// C3, turned round: liquidity ads' `option_will_fund` (the seller's rates) in `init`,
+		// type 5 in the spec and 1339 in eclair. Each is read into its own slot and written back
+		// as read, alone, both, or neither.
+		use crate::ln::liquidity_ads::InitWillFundRates;
+		let rates = blip36_init_rates();
+		let other =
+			crate::ln::liquidity_ads::WillFundRates { funding_rates: vec![], ..rates.clone() };
+		let plain = msgs::Init {
 			features: InitFeatures::from_le_bytes(vec![]),
 			networks: Some(vec![ChainHash::using_genesis_block(Network::Bitcoin)]),
 			remote_network_address: Some(SocketAddress::TcpIpV4 {
 				addr: [127, 0, 0, 1],
 				port: 1000,
 			}),
+			option_will_fund: Default::default(),
 		};
-		let tlv_5 = blip36_tlv_record(5, &BLIP36_OPAQUE_VALUE);
-		let tlv_1339 = blip36_tlv_record(1339, &BLIP36_OPAQUE_VALUE);
-		blip36_assert_tlvs_dropped(&init, &[tlv_5.clone()]);
-		blip36_assert_tlvs_dropped(&init, &[tlv_1339.clone()]);
-		blip36_assert_tlvs_dropped(&init, &[tlv_5.clone(), tlv_1339.clone()]);
+		let cases = [
+			(Some(rates.clone()), Some(rates.clone())),
+			(Some(rates.clone()), None),
+			(None, Some(rates.clone())),
+			(None, None),
+			(Some(rates.clone()), Some(other.clone())),
+		];
+		for (tlv_5, tlv_1339) in cases {
+			let init = msgs::Init {
+				option_will_fund: InitWillFundRates {
+					tlv_5: tlv_5.clone(),
+					tlv_1339: tlv_1339.clone(),
+				},
+				..plain.clone()
+			};
+			// The records follow the known ones, each with its own number.
+			let mut expected = plain.encode();
+			if let Some(rates) = &tlv_5 {
+				expected.extend_from_slice(&blip36_tlv_record(5, &rates.encode()));
+			}
+			if let Some(rates) = &tlv_1339 {
+				expected.extend_from_slice(&blip36_tlv_record(1339, &rates.encode()));
+			}
+			assert_eq!(init.encode(), expected);
+			let read: msgs::Init =
+				LengthReadable::read_from_fixed_length_buffer(&mut &expected[..]).unwrap();
+			assert_eq!(read, init);
+			assert_eq!(read.encode(), expected);
+			// TLV 5 wins; a disagreement is seen only when both are there and differ.
+			assert_eq!(read.option_will_fund.rates(), tlv_5.as_ref().or(tlv_1339.as_ref()));
+			let disagree = tlv_5.is_some() && tlv_1339.is_some() && tlv_5 != tlv_1339;
+			assert_eq!(read.option_will_fund.disagree(), disagree);
+		}
 
-		// The same with no known TLV before them.
-		let init = msgs::Init { networks: None, remote_network_address: None, ..init };
-		blip36_assert_tlvs_dropped(&init, &[tlv_5, tlv_1339]);
+		// What a seller sends: the same rates at both.
+		let both = InitWillFundRates::both(rates.clone());
+		assert_eq!(both, InitWillFundRates { tlv_5: Some(rates.clone()), tlv_1339: Some(rates) });
+		assert!(!both.disagree());
+	}
+
+	#[test]
+	fn blip36_init_refuses_malformed_option_will_fund() {
+		// A known type that doesn't parse fails the message (BOLT 1): a value that isn't rates,
+		// and rates followed by bytes the record's length still covers.
+		let plain = msgs::Init {
+			features: InitFeatures::from_le_bytes(vec![]),
+			networks: None,
+			remote_network_address: None,
+			option_will_fund: Default::default(),
+		};
+		let mut with_leftover = blip36_init_rates().encode();
+		with_leftover.push(0);
+		for tlv_type in [5, 1339] {
+			for value in [&BLIP36_OPAQUE_VALUE[..], &with_leftover[..]] {
+				let mut bytes = plain.encode();
+				bytes.extend_from_slice(&blip36_tlv_record(tlv_type, value));
+				let read: Result<msgs::Init, _> =
+					LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..]);
+				assert!(read.is_err(), "type {tlv_type}");
+			}
+		}
+	}
+
+	#[test]
+	fn blip36_init_reads_eclair_option_will_fund() {
+		// eclair's c.1 and c.2 (`LightningMessageCodecsSpec.scala:100-101`): `init` bodies with
+		// the rates at TLV 1339 only. eclair writes an empty legacy feature field where LDK
+		// copies the low feature bits into it, so the bytes we write again differ there only.
+		use crate::ln::liquidity_ads::{FundingRate, PaymentType};
+		let tlvs_1 = "fd053b190001000186a00007a1200226006400001388000003e8000101";
+		let tlvs_2 = "fd053b470002000186a00007a1200226006400001388000003e80007a120004c4b40044c004b00000000000005dc001b080000000000000000000700000000000000000000000000000001";
+		let rate_1 = FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 500_000,
+			funding_weight: 550,
+			funding_fee_basis: 100,
+			funding_fee_base_sat: 5_000,
+			channel_creation_fee_sat: 1_000,
+		};
+		let rate_2 = FundingRate {
+			min_funding_amount_sat: 500_000,
+			max_funding_amount_sat: 5_000_000,
+			funding_weight: 1100,
+			funding_fee_basis: 75,
+			funding_fee_base_sat: 0,
+			channel_creation_fee_sat: 1_500,
+		};
+		for (tlvs, funding_rates, types) in [
+			(tlvs_1, vec![rate_1], vec![PaymentType::FromChannelBalance]),
+			(
+				tlvs_2,
+				vec![rate_1, rate_2],
+				vec![
+					PaymentType::FromChannelBalance,
+					PaymentType::FromFutureHtlc,
+					PaymentType::FromChannelBalanceForFutureHtlc,
+				],
+			),
+		] {
+			let eclair = <Vec<u8>>::from_hex(&format!("00000002088a{tlvs}")).unwrap();
+			let read: msgs::Init =
+				LengthReadable::read_from_fixed_length_buffer(&mut &eclair[..]).unwrap();
+			assert_eq!(read.option_will_fund.tlv_5, None);
+			let rates = read.option_will_fund.tlv_1339.clone().unwrap();
+			assert_eq!(read.option_will_fund.rates(), Some(&rates));
+			assert_eq!(rates.funding_rates, funding_rates);
+			for payment_type in types {
+				assert!(rates.payment_types.supports(payment_type));
+			}
+			let ours = <Vec<u8>>::from_hex(&format!("0002088a0002088a{tlvs}")).unwrap();
+			assert_eq!(read.encode(), ours);
+		}
 	}
 
 	#[test]

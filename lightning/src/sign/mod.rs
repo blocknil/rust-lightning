@@ -51,6 +51,7 @@ use crate::ln::channel_keys::{
 	RevocationBasepoint, RevocationKey,
 };
 use crate::ln::inbound_payment::ExpandedKey;
+use crate::ln::liquidity_ads::{self, FundingRate};
 use crate::ln::msgs::{UnsignedChannelAnnouncement, UnsignedGossipMessage};
 use crate::ln::script::ShutdownScript;
 use crate::offers::invoice::UnsignedBolt12Invoice;
@@ -1003,6 +1004,19 @@ pub trait NodeSigner {
 	/// signature, including if the prefixed message would itself be the serialization of a signed
 	/// gossip message, as its signature could otherwise be replayed as a gossip message signature.
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()>;
+
+	/// Signs a sale of funds with the node's secret key: liquidity ads' `will_fund` signature over
+	/// `funding_rate` and `funding_script`, which the buyer checks against our node id.
+	///
+	/// It takes the rate and the script, never a digest, so the node key can't be used through it
+	/// to sign an arbitrary hash. Implementations build the digest with
+	/// [`liquidity_ads::purchase_digest`] (or sign with [`liquidity_ads::sign_purchase`]) and sign
+	/// with the key of [`Recipient::Node`].
+	///
+	/// Blocknil patch (liquidity ads 3/6, for bLIP-36).
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &FundingRate, funding_script: &Script,
+	) -> Result<Signature, ()>;
 }
 
 impl<T: NodeSigner + ?Sized, N: Deref<Target = T>> NodeSigner for N {
@@ -1038,6 +1052,11 @@ impl<T: NodeSigner + ?Sized, N: Deref<Target = T>> NodeSigner for N {
 	}
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		self.deref().sign_message(msg)
+	}
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &FundingRate, funding_script: &Script,
+	) -> Result<Signature, ()> {
+		self.deref().sign_liquidity_ads_purchase(funding_rate, funding_script)
 	}
 }
 
@@ -2431,6 +2450,17 @@ impl NodeSigner for KeysManager {
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		crate::util::message_signing::sign(msg, &self.node_secret)
 	}
+
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &FundingRate, funding_script: &Script,
+	) -> Result<Signature, ()> {
+		Ok(liquidity_ads::sign_purchase(
+			&self.secp_ctx,
+			&self.node_secret,
+			funding_rate,
+			funding_script,
+		))
+	}
 }
 
 impl OutputSpender for KeysManager {
@@ -2597,6 +2627,14 @@ impl NodeSigner for PhantomKeysManager {
 
 	fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		self.inner.sign_message(msg)
+	}
+
+	fn sign_liquidity_ads_purchase(
+		&self, funding_rate: &FundingRate, funding_script: &Script,
+	) -> Result<Signature, ()> {
+		// The node's own key, never the phantom one: the buyer checks the signature against the
+		// node id it is connected to.
+		self.inner.sign_liquidity_ads_purchase(funding_rate, funding_script)
 	}
 }
 
