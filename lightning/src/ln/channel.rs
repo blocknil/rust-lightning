@@ -3179,10 +3179,12 @@ struct PendingFunding {
 	/// computed once. The seller sets it when it accepts the request, the buyer when the
 	/// seller's `splice_ack` has passed its checks.
 	///
-	/// It has the life of [`Self::negotiation_contribution`] for the same round: it is dropped
-	/// in [`FundedChannel::reset_pending_splice_state`] if the round is abandoned, and when the
-	/// round ends with the exchange of `tx_signatures`, so that no later round (a replacement,
-	/// never a purchase) is taken for one. Not persisted, so it is gone after a restart.
+	/// It belongs to the round, as [`Self::negotiation_contribution`] does, but its life is not
+	/// quite the same. It is dropped in [`FundedChannel::reset_pending_splice_state`] whenever
+	/// that ends the round, including the reset at a close after our `tx_signatures` were
+	/// sent, where the contribution is kept to be reported. And it is dropped when the round
+	/// ends with the exchange of `tx_signatures`, so that no later round (a replacement, never
+	/// a purchase) is taken for one. Not persisted, so it is gone after a restart.
 	liquidity_purchase: Option<LiquidityPurchase>,
 }
 
@@ -8021,16 +8023,11 @@ where
 			signing_session.is_some_and(|session| session.has_received_commitment_signed());
 		// The request we accepted as the seller, and what our contribution adds for it. A
 		// buyer's purchase is not shown here.
-		let sold_request = pending_splice
+		let sold = pending_splice
 			.liquidity_purchase
 			.as_ref()
 			.filter(|purchase| !purchase.is_buyer())
-			.map(|purchase| purchase.request());
-		let sold = sold_request.and_then(|request| {
-			let contribution = pending_splice.negotiation_contribution.as_ref()?;
-			let adds = u64::try_from(contribution.net_value().to_sat()).ok()?;
-			Some((request.clone(), adds))
-		});
+			.map(|purchase| (purchase.request().clone(), purchase.seller_contribution_sats()));
 		Some(SpliceSigning { we_signed, they_signed, sold })
 	}
 
@@ -15892,7 +15889,33 @@ where
 						their_funding_sats, min_funding_sats,
 					)));
 				}
-				Some((request, will_fund))
+
+				// Blocknil patch (bLIP-36 G1): the record of the purchase, with its fee, built
+				// once, from the answer's amount as checked. Liquidity ads
+				// (`07-routing-gossip.md:1202-1204`): "When `request_funds` and `will_fund` have
+				// been exchanged, the buyer agrees to pay fees to the seller for the funding
+				// they provide". It is built from what is on the wire only, as the seller builds
+				// its own: our request, the feerate we sent in `splice_init`, and what
+				// `splice_ack` says the seller adds. It is built here, before the checks of the
+				// two contributions, so that those can take the fee into account; it stays a
+				// local until it is returned with the new funding, so an answer that fails a
+				// later check (the contributions, or `will_fund`'s signature) leaves no record.
+				// It moves no balance yet.
+				//
+				// It can't fail here: our request's amount was bound by the rate's range when
+				// the request was made (`with_funding_request`), and the amount added by it just
+				// above (`check_sold_funding`), and a rate's range is a `u32` of sats, far below
+				// what `LiquidityPurchase::new` refuses.
+				let liquidity_purchase = LiquidityPurchase::new(
+					true,
+					request.clone(),
+					their_funding_sats,
+					funding_negotiation_context.funding_feerate_sat_per_1000_weight,
+				)
+				.map_err(|()| {
+					not_met("the fee for the funds added can't be computed".to_owned())
+				})?;
+				Some((request, will_fund, liquidity_purchase))
 			},
 		};
 
@@ -15906,7 +15929,7 @@ where
 			)
 			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
 
-		let liquidity_purchase = if let Some((request, will_fund)) = purchase {
+		let liquidity_purchase = if let Some((request, will_fund, liquidity_purchase)) = purchase {
 			// The rate and the script are our own: the rate we requested, and the script of
 			// the funding output built from our key and the key in this message. The
 			// signature is the counterparty's, with its node key, over those two.
@@ -15927,22 +15950,7 @@ where
 				};
 				return Err(not_met(failed.to_owned()));
 			}
-
-			// Blocknil patch (bLIP-36 G1): every check of the answer has passed, so this is
-			// where we agree to the purchase, and its record, with its fee, is built once.
-			// Liquidity ads (`07-routing-gossip.md:1202-1204`): "When `request_funds` and
-			// `will_fund` have been exchanged, the buyer agrees to pay fees to the seller for
-			// the funding they provide". It is built from what is on the wire only, as the
-			// seller builds its own: our request, the feerate we sent in `splice_init`, and what
-			// `splice_ack` says the seller adds (positive, as checked above). It moves no
-			// balance yet.
-			let liquidity_purchase = LiquidityPurchase::new(
-				true,
-				request.clone(),
-				their_funding_contribution.unsigned_abs().to_sat(),
-				funding_negotiation_context.funding_feerate_sat_per_1000_weight,
-			)
-			.map_err(|()| not_met("the fee for the funds added can't be computed".to_owned()))?;
+			// Every check of the answer has passed: we agree to the purchase.
 			Some(liquidity_purchase)
 		} else {
 			None
