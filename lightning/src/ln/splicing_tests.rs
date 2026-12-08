@@ -30179,3 +30179,141 @@ fn blip36_g1_record_dropped_at_a_reset_that_keeps_the_pending_splice() {
 	assert!(initiator.node.list_channels()[0].splice_details.is_some());
 	assert_eq!(blip36_purchase_record(initiator, acceptor, channel_id), None);
 }
+
+#[test]
+fn blip36_g1_seller_record_at_splice_inits_feerate() {
+	// From G1's review (B1). The seller's record is at the feerate of `splice_init`, not at
+	// the one its contribution was built at. The wallet, adding nothing, asks at three times
+	// the floor (759 sat/kw); the provider's contribution is built at the floor (253). The
+	// mining part of the fee is 668 * 759 / 1000 = 507 sats on both sides, not 169.
+	use crate::ln::liquidity_ads::LiquidityPurchase;
+	blip36_buyer_network!(nodes, provider, wallet, channel_id, Blip36Buyer::Zero);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let request = blip36_request_funds();
+	let wallet_feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 * 3);
+	let (_wallet_contribution, splice_init) =
+		blip36_zero_buyer_splice_init_at(provider, wallet, channel_id, wallet_feerate);
+	assert_eq!(splice_init.funding_feerate_per_kw, 759);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	let provider_contribution = blip36_provider_contribution(
+		provider,
+		wallet,
+		channel_id,
+		Amount::from_sat(request.requested_sats),
+		blip36_floor_feerate(),
+	);
+	assert_eq!(provider_contribution.feerate(), blip36_floor_feerate());
+	let splice_ack = blip36_accept_funding_request(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		provider_contribution,
+	);
+	let added = u64::try_from(splice_ack.funding_contribution_satoshis).unwrap();
+	let seller = blip36_purchase_record(provider, wallet, channel_id).unwrap();
+	assert_eq!(seller, LiquidityPurchase::new(false, request.clone(), added, 759).unwrap());
+	assert_eq!(seller.fees().mining_sat(), 507);
+
+	wallet.node.handle_splice_ack(provider_id, &splice_ack);
+	let _ = wallet.node.get_and_clear_pending_msg_events();
+	let buyer = blip36_purchase_record(wallet, provider, channel_id).unwrap();
+	assert_eq!(buyer, LiquidityPurchase::new(true, request, added, 759).unwrap());
+	assert_eq!(buyer.fees(), seller.fees());
+}
+
+#[test]
+fn blip36_g1_seller_record_at_splice_acks_amount() {
+	// From G1's review (B2). The seller's record counts what `splice_ack` says it adds, not
+	// the value of its contribution as handed in. One coin of 70,000 sats and no change: the
+	// buyer pays its share of the fee, so the provider's own fee at the buyer's feerate is
+	// lower than its contribution set aside, and `splice_ack` carries 151 sats more than the
+	// contribution's value as handed in. With 80,000 sats requested, both amounts are under
+	// the request, so the fee differs between them.
+	use crate::ln::liquidity_ads::LiquidityPurchase;
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let wallet_id = wallet.node.get_our_node_id();
+	let coins = provide_utxo_reserves(&nodes, 1, Amount::from_sat(70_000));
+	let mut request = blip36_request_funds();
+	request.requested_sats = 80_000;
+	let (_, splice_init, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request.clone());
+	let funding_template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+	let coin = ConfirmedUtxo::new_p2wpkh(coins, 0).unwrap();
+	let contribution = funding_template
+		.splice_in_inputs(vec![coin], blip36_floor_feerate(), FeeRate::MAX)
+		.unwrap();
+	let as_handed_in = contribution.net_value().to_sat();
+	let splice_ack =
+		blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+	assert_eq!(splice_ack.funding_contribution_satoshis, as_handed_in + 151);
+	let added = u64::try_from(splice_ack.funding_contribution_satoshis).unwrap();
+	let feerate = splice_init.funding_feerate_per_kw;
+	let seller = blip36_purchase_record(provider, wallet, channel_id).unwrap();
+	assert_eq!(seller.seller_contribution_sats(), added);
+	assert_eq!(seller, LiquidityPurchase::new(false, request.clone(), added, feerate).unwrap());
+	let handed_in = u64::try_from(as_handed_in).unwrap();
+	let on_handed_in = LiquidityPurchase::new(false, request, handed_in, feerate).unwrap();
+	assert_ne!(seller.fees(), on_handed_in.fees());
+}
+
+#[test]
+fn blip36_g1_accept_refused_when_the_fee_cannot_be_computed() {
+	// From G1's review (A1). A request for more than 21 million bitcoin: its fee can't be
+	// computed, so the record can't be built and the accept is refused, the request left
+	// pending.
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let mut request = blip36_request_funds();
+	request.requested_sats = bitcoin::Amount::MAX_MONEY.to_sat() + 1;
+	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let reason = format!("Channel {channel_id} funding request's fee can't be computed");
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+	assert_eq!(blip36_purchase_record(provider, wallet, channel_id), None);
+}
+
+#[test]
+fn blip36_g1_no_buyer_record_when_will_fund_fails_after_it_is_built() {
+	// From G1's review (A2). The buyer builds its record once the answer's amount has passed
+	// its checks, before the checks of the contributions and of `will_fund`'s signature. An
+	// answer whose signature is invalid fails after that point: the wallet aborts and has no
+	// record, and the provider's goes with its round at the `tx_abort`.
+	blip36_buyer_network!(nodes, provider, wallet, channel_id, Blip36Buyer::FeeOnly);
+	let request = blip36_request_funds();
+	let adds = Amount::from_sat(request.requested_sats);
+	let mut handshake = blip36_purchase_answered(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request.requested_sats,
+		adds,
+	);
+	let script = handshake.new_funding_script();
+	let will_fund = blip36_provider_will_fund(wallet, blip36_funding_rate(), script);
+	handshake.splice_ack.provide_funding = Some(will_fund);
+	assert!(blip36_purchase_record(provider, wallet, channel_id).is_some());
+	assert_eq!(blip36_purchase_record(wallet, provider, channel_id), None);
+	blip36_assert_buyer_aborts_at_splice_ack(
+		provider,
+		wallet,
+		channel_id,
+		&handshake,
+		true,
+		"will_fund's signature is invalid",
+	);
+	assert_eq!(blip36_purchase_record(wallet, provider, channel_id), None);
+	assert_eq!(blip36_purchase_record(provider, wallet, channel_id), None);
+}
