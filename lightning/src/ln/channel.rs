@@ -51,8 +51,8 @@ use crate::ln::chan_utils::{
 };
 use crate::ln::channel_state::{
 	ChannelShutdownState, ConfirmedSpliceCandidate, CounterpartyForwardingInfo, InboundHTLCDetails,
-	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateDetails,
-	SpliceCandidateStatus, SpliceDetails, SpliceSigning,
+	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceBalanceFloor,
+	SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails, SpliceSigning,
 };
 use crate::ln::channelmanager::{
 	self, BlindedFailure, ChannelReadyOrder, FundingConfirmedMessage, HTLCFailureMsg,
@@ -3154,9 +3154,17 @@ struct PendingFunding {
 	/// It belongs to the round, as [`Self::negotiation_contribution`] does, but its life is not
 	/// quite the same. It is dropped in [`FundedChannel::reset_pending_splice_state`] whenever
 	/// that ends the round, including the reset at a close after our `tx_signatures` were
-	/// sent, where the contribution is kept to be reported. And it is dropped when the round
-	/// ends with the exchange of `tx_signatures`, so that no later round (a replacement, never
-	/// a purchase) is taken for one. Not persisted, so it is gone after a restart.
+	/// sent, where the contribution is kept to be reported. And when the round ends with the
+	/// exchange of `tx_signatures` it moves onto the round's [`NegotiatedCandidate`], so that no
+	/// later round (a replacement, never a purchase) is taken for one.
+	///
+	/// Blocknil patch (bLIP-36 G2): written with the round, and only while the round itself is
+	/// written (when it awaits signatures), so that it is there after a restart. It is kept here
+	/// and on the candidate until the splice locks, no further. bLIP-36 line 227 (a buyer paying
+	/// with `from_future_htlc`) "MUST persist the liquidity fees owed for this funding
+	/// transaction and the corresponding `payment_hash`es", for the `update_add_htlc`s that
+	/// arrive after the lock; that is met past the lock, in ldk-node (stage F's F13), not by
+	/// this record.
 	liquidity_purchase: Option<LiquidityPurchase>,
 }
 
@@ -3171,11 +3179,28 @@ struct NegotiatedCandidate {
 	/// candidate does as well: RBF rounds carry the contribution forward (possibly adjusted to a
 	/// new feerate) rather than dropping it, preserving the splice intention.
 	contribution: Option<FundingContribution>,
+
+	/// Blocknil patch (bLIP-36 G2): the purchase of funds made in the negotiation round that
+	/// produced this candidate, as its buyer or its seller, moved here from
+	/// [`PendingFunding::liquidity_purchase`] at the exchange of `tx_signatures`. It goes with
+	/// the candidate: when the splice locks and the pending splice is dropped, or when the
+	/// channel is. It is kept until the lock only: bLIP-36 line 227's "MUST persist the
+	/// liquidity fees owed for this funding transaction and the corresponding `payment_hash`es"
+	/// (for a buyer paying with `from_future_htlc`, whose `update_add_htlc`s arrive after the
+	/// lock) is met past the lock, in ldk-node (stage F's F13). The seller keeps it so that it
+	/// still knows, after a restart, that the candidate is a purchase (infra
+	/// `docs/notes/blip36-stage-g-design.md` §6 and §9).
+	liquidity_purchase: Option<LiquidityPurchase>,
 }
 
+// Blocknil patch (bLIP-36 G2): the purchase goes in an odd TLV, which a build without it
+// skips; it is written only when there is one, so a candidate without a purchase writes what it
+// did before. Its number is far above upstream's (which adds fields here one odd number at a
+// time), so that a field upstream adds later can't take it.
 impl_writeable_tlv_based!(NegotiatedCandidate, {
 	(1, funding, required),
 	(3, contribution, option),
+	(410411, liquidity_purchase, option),
 });
 
 #[derive(Debug)]
@@ -3243,6 +3268,11 @@ impl Writeable for PendingFundingWriteable<'_> {
 			.is_some()
 			.then(|| self.pending_funding.negotiation_contribution.as_ref())
 			.flatten();
+		// Blocknil patch (bLIP-36 G2): the round's purchase likewise, only with its round.
+		let liquidity_purchase = funding_negotiation
+			.is_some()
+			.then(|| self.pending_funding.liquidity_purchase.as_ref())
+			.flatten();
 		let candidates = &self.pending_funding.negotiated_candidates;
 		debug_assert!(
 			self.pending_funding.contributions_form_suffix(),
@@ -3261,8 +3291,13 @@ impl Writeable for PendingFundingWriteable<'_> {
 		// refuse the whole channel in that case, so no reader ever skips them when they matter.
 		let first_funding = Iterable(candidates.iter().take(1).map(|candidate| &candidate.funding));
 		let any_contribution = candidates.iter().any(|candidate| candidate.contribution.is_some());
-		let negotiated_candidates =
-			(candidates.len() > 1 || any_contribution).then(|| Iterable(candidates.iter()));
+		// Blocknil patch (bLIP-36 G2): a candidate's purchase is only in the bundle, so the
+		// bundle is also written when a candidate has one, or the purchase would be lost. A
+		// purchase has a contribution on both sides today, but this rule must not rely on it.
+		let any_purchase =
+			candidates.iter().any(|candidate| candidate.liquidity_purchase.is_some());
+		let negotiated_candidates = (candidates.len() > 1 || any_contribution || any_purchase)
+			.then(|| Iterable(candidates.iter()));
 		let is_rbf = candidates.len() + usize::from(funding_negotiation.is_some()) > 1;
 		let rbf_gate = is_rbf.then_some(());
 		write_tlv_fields!(writer, {
@@ -3274,6 +3309,9 @@ impl Writeable for PendingFundingWriteable<'_> {
 			(11, negotiated_candidates, option),
 			(13, negotiation_contribution, option),
 			(14, rbf_gate, option),
+			// Blocknil patch (bLIP-36 G2): odd, so a build without it skips it, and far above
+			// upstream's numbers, so a field upstream adds later can't take it.
+			(410411, liquidity_purchase, option),
 		});
 		Ok(())
 	}
@@ -3289,6 +3327,7 @@ impl Readable for PendingFunding {
 		let mut negotiated_candidates: Option<Vec<NegotiatedCandidate>> = None;
 		let mut negotiation_contribution: Option<FundingContribution> = None;
 		let mut rbf_gate: Option<()> = None;
+		let mut liquidity_purchase: Option<LiquidityPurchase> = None;
 
 		read_tlv_fields!(reader, {
 			(1, funding_negotiation, upgradable_option),
@@ -3299,6 +3338,7 @@ impl Readable for PendingFunding {
 			(11, negotiated_candidates, optional_vec),
 			(13, negotiation_contribution, option),
 			(14, rbf_gate, option),
+			(410411, liquidity_purchase, option),
 		});
 
 		// TLV 11 (the candidate list, each funding bundled with its contribution) is authoritative
@@ -3309,12 +3349,20 @@ impl Readable for PendingFunding {
 			legacy_negotiated_candidates
 				.unwrap_or_default()
 				.into_iter()
-				.map(|funding| NegotiatedCandidate { funding, contribution: None })
+				.map(|funding| NegotiatedCandidate {
+					funding,
+					contribution: None,
+					liquidity_purchase: None,
+				})
 				.collect()
 		});
 		// An in-flight contribution is only written alongside a surviving negotiation round, so a
 		// contribution without one is invalid.
 		if funding_negotiation.is_none() && negotiation_contribution.is_some() {
+			return Err(DecodeError::InvalidValue);
+		}
+		// Blocknil patch (bLIP-36 G2): the same holds for the round's purchase.
+		if funding_negotiation.is_none() && liquidity_purchase.is_some() {
 			return Err(DecodeError::InvalidValue);
 		}
 		// TLV 14 (the RBF gate) is written exactly when there is more than one negotiation round, so
@@ -3332,7 +3380,7 @@ impl Readable for PendingFunding {
 			sent_funding_txid,
 			received_funding_txid,
 			last_funding_feerate_sat_per_1000_weight,
-			liquidity_purchase: None,
+			liquidity_purchase,
 		})
 	}
 }
@@ -7950,7 +7998,8 @@ where
 		let they_signed =
 			signing_session.is_some_and(|session| session.has_received_commitment_signed());
 		// The request we accepted as the seller, and what our contribution adds for it. A
-		// buyer's purchase is not shown here.
+		// buyer's purchase is not shown here. It is read from the record written with the round
+		// (bLIP-36 G2), so it is shown after a restart too.
 		let sold = pending_splice
 			.liquidity_purchase
 			.as_ref()
@@ -7972,6 +8021,30 @@ where
 		let pending_splice = self.pending_splice.as_mut().expect("a pending splice");
 		assert!(pending_splice.funding_negotiation.is_some());
 		pending_splice.liquidity_purchase = Some(liquidity_purchase);
+	}
+
+	/// Blocknil patch (bLIP-36 G2): the purchase of each negotiated candidate, in their order,
+	/// for tests.
+	#[cfg(test)]
+	pub(crate) fn negotiated_candidate_liquidity_purchases(
+		&self,
+	) -> Vec<Option<&LiquidityPurchase>> {
+		self.negotiated_candidates()
+			.iter()
+			.map(|candidate| candidate.liquidity_purchase.as_ref())
+			.collect()
+	}
+
+	/// Blocknil patch (bLIP-36 G2): drops the purchase of the round under negotiation and of
+	/// every negotiated candidate, for tests that write a channel as a build without them would.
+	#[cfg(test)]
+	pub(crate) fn drop_liquidity_purchases(&mut self) {
+		if let Some(pending_splice) = self.pending_splice.as_mut() {
+			pending_splice.liquidity_purchase = None;
+			for candidate in pending_splice.negotiated_candidates.iter_mut() {
+				candidate.liquidity_purchase = None;
+			}
+		}
 	}
 
 	/// Returns details about any pending splice attempts for inclusion in
@@ -10406,14 +10479,17 @@ where
 				}
 
 				let contribution = pending_splice.negotiation_contribution.take();
-				// Blocknil patch (bLIP-36 G1): the round we bought or sold funds in, if this was
-				// one, ends here. A later round on this pending splice is a replacement, which
-				// is never a purchase, and must not be taken for one. (Stage G2 moves the
-				// record onto the candidate instead.)
-				pending_splice.liquidity_purchase = None;
-				pending_splice
-					.negotiated_candidates
-					.push(NegotiatedCandidate { funding, contribution });
+				// Blocknil patch (bLIP-36 G1, G2): the round we bought or sold funds in, if this
+				// was one, ends here, and its purchase moves onto the candidate it produced, as
+				// our contribution does, where it is kept, and written, until the splice locks.
+				// A later round on this pending splice is a replacement, which is never a
+				// purchase, and must not be taken for one.
+				let liquidity_purchase = pending_splice.liquidity_purchase.take();
+				pending_splice.negotiated_candidates.push(NegotiatedCandidate {
+					funding,
+					contribution,
+					liquidity_purchase,
+				});
 				debug_assert!(
 					pending_splice.contributions_form_suffix(),
 					"a round following one we contributed to must carry our contribution",
@@ -15942,6 +16018,30 @@ where
 		);
 
 		Ok((holder_balance_floor, counterparty_balance_floor))
+	}
+
+	/// Blocknil patch (LDK API, bLIP-36 stage G3): each side's balance as a splice of the
+	/// channel's current funding would count it, for [`ChannelDetails::splice_balance_floor`].
+	/// `None` when LDK can't compute it.
+	///
+	/// It is [`Self::get_holder_counterparty_balances_floor_incl_fee`] itself, the figure
+	/// [`Self::validate_splice_contributions`] holds each side's reserve against, so a buyer and
+	/// a seller deciding whether the buyer "has enough channel balance" (bLIP-36 lines 183, 219)
+	/// read the balance LDK checks, not one they work out. Called rather than taken from the
+	/// stats [`ChannelContext::get_available_balances_for_scope`] builds: those are the remote
+	/// commitment only, with no additional HTLC and no fee spike, so they are a different
+	/// number; this costs two more commitment-stats computations per call, arithmetic only.
+	///
+	/// [`ChannelDetails::splice_balance_floor`]: crate::ln::channel_state::ChannelDetails::splice_balance_floor
+	pub(super) fn splice_balance_floor(&self) -> Option<SpliceBalanceFloor> {
+		let (holder, counterparty) =
+			self.get_holder_counterparty_balances_floor_incl_fee(&self.funding).ok()?;
+		// Whole sats, as LDK rounds them down for its check; at most 21e14 sats, so the product
+		// fits.
+		Some(SpliceBalanceFloor {
+			holder_msat: holder.to_sat() * 1000,
+			counterparty_msat: counterparty.to_sat() * 1000,
+		})
 	}
 
 	/// Determines the maximum value that the holder can splice out of the channel, accounting
@@ -22740,5 +22840,47 @@ mod tests {
 		node_a_chan.set_batch_ready();
 		assert_eq!(node_a_chan.context.channel_state, ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY));
 		assert!(node_a_chan.check_get_channel_ready(0, &&logger).is_some());
+	}
+
+	#[test]
+	fn blip36_g2_purchase_written_without_its_round_is_refused() {
+		// bLIP-36 G2: a pending splice's purchase is written only with the round it belongs to.
+		// One read without a round can only come from a damaged or a wrong store, and is
+		// refused, as a contribution without a round is. The same stream without the purchase
+		// is read, so the refusal is the purchase's.
+		use crate::ln::channel::PendingFunding;
+		use crate::ln::liquidity_ads::{
+			FundingRate, LiquidityPurchase, PaymentDetails, RequestFunds,
+		};
+		use crate::ln::msgs::DecodeError;
+		use crate::util::ser::Readable;
+		let request = RequestFunds {
+			requested_sats: 50_000,
+			funding_rate: FundingRate {
+				min_funding_amount_sat: 0,
+				max_funding_amount_sat: 1_000_000,
+				funding_weight: 668,
+				funding_fee_basis: 50,
+				funding_fee_base_sat: 0,
+				channel_creation_fee_sat: 0,
+			},
+			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![] },
+		};
+		let record = LiquidityPurchase::new(false, request, 50_000, 253).unwrap();
+		let write = |record: Option<&LiquidityPurchase>| {
+			let mut bytes = Vec::new();
+			let mut write = |w: &mut Vec<u8>| -> Result<(), crate::io::Error> {
+				write_tlv_fields!(w, { (410411, record, option) });
+				Ok(())
+			};
+			write(&mut bytes).unwrap();
+			bytes
+		};
+		let pending = PendingFunding::read(&mut &write(None)[..]).unwrap();
+		assert!(pending.funding_negotiation.is_none() && pending.liquidity_purchase.is_none());
+		match PendingFunding::read(&mut &write(Some(&record))[..]) {
+			Err(DecodeError::InvalidValue) => {},
+			other => panic!("a purchase without a round was read: {:?}", other.map(|_| ())),
+		}
 	}
 }
