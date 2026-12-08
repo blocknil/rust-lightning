@@ -28206,10 +28206,9 @@ fn blip36_assert_tx_init_rbf_of_a_purchase_refused<'a, 'b, 'c, 'd>(
 	};
 	wallet.node.handle_tx_init_rbf(provider_id, &tx_init_rbf);
 	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
-	assert_eq!(
-		tx_abort_data(&tx_abort),
-		"Rejecting RBF attempt: The splice to replace is a purchase of funds, and tx_init_rbf has no request_funding"
-	);
+	// G5's refusal, which comes before 6/6's (by the buyer's own request): the wallet's
+	// candidate carries its purchase record.
+	assert_eq!(tx_abort_data(&tx_abort), blip36_g5_refusal(channel_id));
 	let events = wallet.node.get_and_clear_pending_events();
 	assert!(events.is_empty(), "{events:?}");
 	// The purchase is as it was at the wallet, which has left quiescence.
@@ -28407,7 +28406,8 @@ fn do_blip36_buyer_does_not_replace_its_purchase(buyer: Blip36Buyer) {
 
 	// Signed and not locked: a splice-in that would replace the purchase is refused.
 	let (is_replacement, contribution) = blip36_wallet_splice_in(&nodes[0], &nodes[1], channel_id);
-	assert!(is_replacement);
+	// G5: no RBF feerate is offered while a purchase is pending.
+	assert!(!is_replacement);
 	let reason = cannot_replace.clone();
 	blip36_assert_contribution_refused(&nodes[0], &nodes[1], channel_id, contribution, reason);
 
@@ -28447,7 +28447,8 @@ fn do_blip36_buyer_does_not_replace_its_purchase(buyer: Blip36Buyer) {
 	let (provider, wallet) = (&nodes[0], &nodes[1]);
 	assert_eq!(wallet.node.list_channels()[0].splice_details, details);
 	let (is_replacement, contribution) = blip36_wallet_splice_in(provider, wallet, channel_id);
-	assert!(is_replacement);
+	// G5: no RBF feerate is offered while a purchase is pending.
+	assert!(!is_replacement);
 	let reason = cannot_replace.clone();
 	blip36_assert_contribution_refused(provider, wallet, channel_id, contribution, reason);
 
@@ -28506,7 +28507,8 @@ fn blip36_buyer_with_a_purchase_not_locked_is_told_its_channel_is_closing() {
 
 	// The splice-in is built while the channel is open.
 	let (is_replacement, splice_in) = blip36_wallet_splice_in(provider, wallet, channel_id);
-	assert!(is_replacement);
+	// G5: no RBF feerate is offered while a purchase is pending.
+	assert!(!is_replacement);
 
 	wallet.node.close_channel(&channel_id, &provider_id).unwrap();
 	let _shutdown = get_event_msg!(wallet, MessageSendEvent::SendShutdown, provider_id);
@@ -29802,7 +29804,8 @@ fn blip36_purchase_the_wallet_signed_first_is_not_replaced() {
 	assert!(signed.wallet_splice_locked.is_none());
 
 	let (is_replacement, contribution) = blip36_wallet_splice_in(provider, wallet, channel_id);
-	assert!(is_replacement);
+	// G5: no RBF feerate is offered while a purchase is pending.
+	assert!(!is_replacement);
 	let reason = NegotiationFailureReason::CannotInitiateRbf;
 	blip36_assert_contribution_refused(provider, wallet, channel_id, contribution, reason);
 	blip36_assert_tx_init_rbf_of_a_purchase_refused(provider, wallet, channel_id, &handshake);
@@ -29832,7 +29835,12 @@ fn blip36_seller_shows_nothing_sold_in_a_replacement_of_its_purchase() {
 	// replace its purchase: `tx_init_rbf` at twice the feerate, the shared input, the new
 	// funding output, `tx_complete`. The provider carries its part into the new round. A
 	// replacement is never a purchase: while it is being signed the provider shows nothing
-	// sold in it. (Stage G has the seller refuse such a replacement.)
+	// sold in it.
+	//
+	// G5 has the seller refuse such a replacement while its candidate carries the purchase
+	// record (`blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase`). Here the provider's
+	// records are dropped, as a build before G2 kept none, so that the replacement is
+	// accepted and what the provider shows for it can be checked.
 	use Blip36SpliceStage::{BeingSigned, Negotiated};
 	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
 	let provider_id = provider.node.get_our_node_id();
@@ -29850,6 +29858,7 @@ fn blip36_seller_shows_nothing_sold_in_a_replacement_of_its_purchase() {
 	assert!(signed.provider_splice_locked.is_none());
 	assert_eq!(blip36_being_signed(provider), None);
 	assert_eq!(blip36_splice_stage(provider, purchase_txid), Negotiated);
+	blip36_g2_drop_records(provider, wallet, channel_id);
 
 	// The channel becomes quiescent for the wallet, and the wallet asks to replace the
 	// splice, paying 400 sats of fee from its balance.
@@ -31096,4 +31105,497 @@ fn do_blip36_g2_record_moves_onto_the_candidate(buyer: Blip36Buyer, signs_first:
 	// The seller's side.
 	assert_eq!(blip36_purchase_record(provider, wallet, channel_id), None);
 	assert_eq!(blip36_candidate_records(provider, wallet, channel_id), vec![Some(seller_record)]);
+}
+
+// bLIP-36 stage G, step G5: a replacement (RBF) of a purchase splice is refused, on either side,
+// while the round being signed or any negotiated candidate carries a purchase record (infra
+// `docs/notes/blip36-stage-g-design.md` §9). A replacement round has no liquidity fee and records
+// no purchase, so a replaced type-130 purchase would confirm without its fee. Liquidity ads
+// (lightning/bolts#1153, `02-peer-protocol.md:481-485`): the recipient of `tx_init_rbf` MUST fail
+// it when the previous transaction had `request_funding` and it has none, and MAY send `tx_abort`
+// for any reason; we refuse it with the request too.
+//
+// Every test here runs on channels that would replace a splice if nothing else stopped them:
+// opened with confirmations (not zero-conf) and both splice depths at their default of 6, as
+// `blip36_g5_assert_channel_can_rbf` checks, so upstream's rule that a zero-conf channel never
+// replaces a splice does not hide the check. They use type 128, the only type sold before G4
+// moves the fee; G4b runs them again with type 130.
+
+/// The node's channel is one on which upstream's rules allow a replacement: it is not
+/// zero-conf, and neither splice depth is 0 (`FundedChannel::is_rbf_compatible`).
+#[cfg(test)]
+fn blip36_g5_assert_channel_can_rbf<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>) {
+	let details = &node.node.list_channels()[0];
+	assert!(details.confirmations_required.unwrap() > 0);
+	let config = details.config.unwrap();
+	assert_eq!(config.inbound_splice_min_depth, 6);
+	assert_eq!(config.outbound_splice_min_depth, 6);
+}
+
+/// The reason in the `tx_abort` that refuses a replacement of a purchase.
+#[cfg(test)]
+fn blip36_g5_refusal(channel_id: ChannelId) -> String {
+	format!(
+		"Rejecting RBF attempt: Channel {} has a pending splice that purchases funds, which is never replaced",
+		channel_id,
+	)
+}
+
+/// `sender` makes the channel quiescent and sends `receiver` a `tx_init_rbf` written by hand, at
+/// twice `splice_init`'s feerate, with `contribution` as its part. With `request`, the
+/// `tx_init_rbf` carries liquidity ads' `request_funding` on the wire, in TLV 1339 as
+/// `splice_init` does; LDK reads no such field in `tx_init_rbf`, so it is skipped as an unknown
+/// odd TLV, which is checked here. Returns `receiver`'s answer, its only message.
+#[cfg(test)]
+fn blip36_g5_send_tx_init_rbf<'a, 'b, 'c, 'd>(
+	sender: &'a Node<'b, 'c, 'd>, receiver: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	splice_init: &msgs::SpliceInit, contribution: i64,
+	request: Option<crate::ln::liquidity_ads::RequestFunds>,
+) -> MessageSendEvent {
+	use crate::util::ser::{BigSize, LengthReadable};
+	let sender_id = sender.node.get_our_node_id();
+	let receiver_id = receiver.node.get_our_node_id();
+	sender.node.maybe_propose_quiescence(&receiver_id, &channel_id).unwrap();
+	let stfu_sender = get_event_msg!(sender, MessageSendEvent::SendStfu, receiver_id);
+	receiver.node.handle_stfu(sender_id, &stfu_sender);
+	let stfu_receiver = get_event_msg!(receiver, MessageSendEvent::SendStfu, sender_id);
+	sender.node.handle_stfu(receiver_id, &stfu_receiver);
+	assert!(sender.node.get_and_clear_pending_msg_events().is_empty());
+
+	let tx_init_rbf = msgs::TxInitRbf {
+		channel_id,
+		locktime: splice_init.locktime,
+		feerate_sat_per_1000_weight: splice_init.funding_feerate_per_kw * 2,
+		funding_output_contribution: Some(contribution),
+	};
+	let tx_init_rbf = match request {
+		None => tx_init_rbf,
+		Some(request) => {
+			let mut bytes = tx_init_rbf.encode();
+			let request_bytes = request.encode();
+			bytes.extend_from_slice(&BigSize(1339).encode());
+			bytes.extend_from_slice(&BigSize(request_bytes.len() as u64).encode());
+			bytes.extend_from_slice(&request_bytes);
+			let read: msgs::TxInitRbf =
+				LengthReadable::read_from_fixed_length_buffer(&mut &bytes[..]).unwrap();
+			assert_eq!(read, tx_init_rbf);
+			read
+		},
+	};
+	receiver.node.handle_tx_init_rbf(sender_id, &tx_init_rbf);
+	let mut msg_events = receiver.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	msg_events.remove(0)
+}
+
+/// After [`blip36_g5_send_tx_init_rbf`], `receiver`'s answer is the `tx_abort` that refuses a
+/// replacement of a purchase. `receiver` has no event, has left quiescence and its splice is as
+/// it was. The `tx_abort` reaches `sender`, which had no round for it to end; its quiescence is
+/// ended here.
+#[cfg(test)]
+fn blip36_g5_assert_refused<'a, 'b, 'c, 'd>(
+	sender: &'a Node<'b, 'c, 'd>, receiver: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	answer: MessageSendEvent, details: &Option<SpliceDetails>,
+) {
+	let receiver_id = receiver.node.get_our_node_id();
+	let tx_abort = match answer {
+		MessageSendEvent::SendTxAbort { msg, .. } => msg,
+		msg_event => panic!("Expected tx_abort, got {msg_event:?}"),
+	};
+	assert_eq!(tx_abort_data(&tx_abort), blip36_g5_refusal(channel_id));
+	let events = receiver.node.get_and_clear_pending_events();
+	assert!(events.is_empty(), "{events:?}");
+	assert_eq!(&receiver.node.list_channels()[0].splice_details, details);
+	assert_eq!(blip36_quiescence(receiver, sender, &channel_id), ChannelQuiescence::NotQuiescent);
+	sender.node.handle_tx_abort(receiver_id, &tx_abort);
+	assert!(sender.node.get_and_clear_pending_msg_events().is_empty());
+	sender.node.exit_quiescence(&receiver_id, &channel_id).unwrap();
+}
+
+#[test]
+fn blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase() {
+	// The provider sold funds in a splice that is signed and not locked; the wallet asks to
+	// replace it, without `request_funding` (liquidity ads: MUST fail) and with it (MAY send
+	// `tx_abort` for any reason). The provider refuses with `tx_abort` in both cases. Before G5
+	// it accepted (`tx_ack_rbf`): nothing on the seller's side said the candidate was a
+	// purchase. Its candidate and record are kept, and the purchase locks. Again with both
+	// nodes restarted after the signatures: the record is read from the stored candidate (G2).
+	for reload in [false, true] {
+		for with_request in [false, true] {
+			do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload, with_request);
+		}
+	}
+}
+
+#[cfg(test)]
+fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload: bool, with_request: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g2_network(&nodes);
+	let prev_funding_txid = blip36_funding_txid(&nodes[0]);
+	let provider_balance_before = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
+
+	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
+	assert!(signed.provider_splice_locked.is_none() && signed.wallet_splice_locked.is_none());
+	let seller_record = blip36_candidate_records(&nodes[0], &nodes[1], channel_id);
+	assert!(seller_record[0].as_ref().is_some_and(|record| !record.is_buyer()));
+	assert_eq!(seller_record[0].as_ref().unwrap().request().payment_details.payment_type(), 128);
+	if reload {
+		blip36_g2_restart_both!(
+			nodes,
+			channel_id,
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload,
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload
+		);
+		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+		reconnect_args.send_announcement_sigs = (true, true);
+		reconnect_nodes(reconnect_args);
+		assert_eq!(blip36_candidate_records(&nodes[0], &nodes[1], channel_id), seller_record);
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	blip36_g5_assert_channel_can_rbf(provider);
+	blip36_g5_assert_channel_can_rbf(wallet);
+	let details = provider.node.list_channels()[0].splice_details.clone();
+	assert!(details.is_some());
+
+	// The wallet asks to replace the purchase, paying 400 sats of fee from its balance.
+	let request = with_request.then(|| handshake.splice_init.request_funding.clone().unwrap());
+	let answer = blip36_g5_send_tx_init_rbf(
+		wallet,
+		provider,
+		channel_id,
+		&handshake.splice_init,
+		-400,
+		request,
+	);
+	blip36_g5_assert_refused(wallet, provider, channel_id, answer, &details);
+	assert_eq!(blip36_candidate_records(provider, wallet, channel_id), seller_record);
+	assert_eq!(blip36_purchase_record(provider, wallet, channel_id), None);
+
+	// The purchase locks, with the provider's coin in it.
+	mine_transaction(provider, &signed.splice_tx);
+	mine_transaction(wallet, &signed.splice_tx);
+	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
+	assert!(locked.stfu.is_none());
+	assert_eq!(blip36_funding_txid(provider), signed.splice_tx.compute_txid());
+	assert_ne!(blip36_funding_txid(provider), prev_funding_txid);
+	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
+	assert_eq!(
+		blip36_balance_msat(provider, wallet, channel_id),
+		provider_balance_before + provider_added * 1_000
+	);
+	assert!(blip36_candidate_records(provider, wallet, channel_id).is_empty());
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase() {
+	// The converse: the provider (the seller) asks to replace the purchase, with and without
+	// `request_funding`, and the wallet (the buyer) refuses with G5's `tx_abort`. Before G5 the
+	// buyer refused too, by its own request (bLIP-36 6/6), with another reason; G5's check comes
+	// first. The purchase then locks. Again with both nodes restarted after the signatures. The
+	// provider can't start this itself: `blip36_g5_seller_contribution_waits_for_the_lock`.
+	for reload in [false, true] {
+		for with_request in [false, true] {
+			do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload, with_request);
+		}
+	}
+}
+
+#[cfg(test)]
+fn do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload: bool, with_request: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g2_network(&nodes);
+	let wallet_balance_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
+
+	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let wallet_fee = handshake.wallet_contribution.estimated_fee().to_sat();
+	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
+	let buyer_record = blip36_candidate_records(&nodes[1], &nodes[0], channel_id);
+	assert!(buyer_record[0].as_ref().is_some_and(|record| record.is_buyer()));
+	if reload {
+		blip36_g2_restart_both!(
+			nodes,
+			channel_id,
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload,
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload
+		);
+		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+		reconnect_args.send_announcement_sigs = (true, true);
+		reconnect_nodes(reconnect_args);
+		assert_eq!(blip36_candidate_records(&nodes[1], &nodes[0], channel_id), buyer_record);
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	blip36_g5_assert_channel_can_rbf(provider);
+	blip36_g5_assert_channel_can_rbf(wallet);
+	let details = wallet.node.list_channels()[0].splice_details.clone();
+	assert!(details.is_some());
+
+	let request = with_request.then(|| handshake.splice_init.request_funding.clone().unwrap());
+	let contribution = handshake.splice_ack.funding_contribution_satoshis;
+	let answer = blip36_g5_send_tx_init_rbf(
+		provider,
+		wallet,
+		channel_id,
+		&handshake.splice_init,
+		contribution,
+		request,
+	);
+	blip36_g5_assert_refused(provider, wallet, channel_id, answer, &details);
+	assert_eq!(blip36_candidate_records(wallet, provider, channel_id), buyer_record);
+
+	mine_transaction(provider, &signed.splice_tx);
+	mine_transaction(wallet, &signed.splice_tx);
+	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
+	assert!(locked.stfu.is_none());
+	assert_eq!(blip36_funding_txid(wallet), signed.splice_tx.compute_txid());
+	assert_eq!(
+		blip36_balance_msat(wallet, provider, channel_id),
+		wallet_balance_before - wallet_fee * 1_000
+	);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g5_seller_contribution_waits_for_the_lock() {
+	// While its purchase is signed and not locked, the provider's `splice_channel` offers no
+	// RBF feerate (nor the wallet's). A splice-in the provider hands in that shares an output
+	// with the purchase is refused (it could only replace it). One that does not, at a
+	// feerate high enough to replace the purchase, is kept as it was handed in, shown as
+	// waiting for the lock, and nothing goes out for it (no `stfu`). Before G5 the template
+	// offered an RBF feerate and both splice-ins went at once to replace the purchase. Once
+	// the purchase locks, the splice-in goes: the provider's `stfu`, then a `splice_init` (a
+	// new splice, not a `tx_init_rbf`). Again with both nodes restarted after the signatures.
+	do_blip36_g5_seller_contribution_waits_for_the_lock(false);
+	do_blip36_g5_seller_contribution_waits_for_the_lock(true);
+}
+
+#[cfg(test)]
+fn do_blip36_g5_seller_contribution_waits_for_the_lock(reload: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g2_network(&nodes);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+
+	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
+	// The provider's coin in the purchase is spent: its wallet offers only its other coin.
+	let (purchase_coins, _) = handshake.provider_contribution.clone().unwrap().into_tx_parts();
+	for coin in purchase_coins {
+		nodes[0].wallet_source.remove_utxo(coin.utxo.outpoint);
+	}
+	if reload {
+		blip36_g2_restart_both!(
+			nodes,
+			channel_id,
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload,
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload
+		);
+		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+		reconnect_args.send_announcement_sigs = (true, true);
+		reconnect_nodes(reconnect_args);
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	blip36_g5_assert_channel_can_rbf(provider);
+	blip36_g5_assert_channel_can_rbf(wallet);
+	assert!(blip36_candidate_records(provider, wallet, channel_id)[0].is_some());
+
+	// No RBF feerate is offered on either side.
+	let wallet_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	assert_eq!(wallet_template.min_rbf_feerate(), None);
+	assert!(wallet_template.prior_contribution().is_none());
+	let template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+	assert_eq!(template.min_rbf_feerate(), None);
+	assert!(template.prior_contribution().is_none());
+
+	// A splice-in that shares an output with the purchase (its change pays to the test
+	// wallet's one change script, as the purchase's change does) could only replace the
+	// purchase, never follow it, so it is refused and its coin given back. Before G5 it was
+	// raised to the RBF feerate and taken, to replace the purchase.
+	let coins = WalletSync::new(Arc::clone(&provider.wallet_source), provider.logger);
+	let value = Amount::from_sat(20_000);
+	let feerate = blip36_floor_feerate();
+	let conflicting =
+		template.clone().splice_in_sync(value, feerate, FeeRate::MAX, &coins).unwrap();
+	let reason = NegotiationFailureReason::CannotInitiateRbf;
+	blip36_assert_contribution_refused(wallet, provider, channel_id, conflicting, reason);
+
+	// The provider's splice-in that spends its other coin whole, with no change, waits for
+	// the lock. It is at a feerate that would replace the purchase, were a replacement
+	// allowed: before G5 it went at once (`stfu`, then `tx_init_rbf`). It is built from a new
+	// coin source: the one above no longer offers the coin it selected.
+	let coins = WalletSync::new(Arc::clone(&provider.wallet_source), provider.logger);
+	let feerate = FeeRate::from_sat_per_kwu(2 * FEERATE_FLOOR_SATS_PER_KW as u64);
+	let value = Amount::from_sat(59_400);
+	let contribution = template.splice_in_sync(value, feerate, FeeRate::MAX, &coins).unwrap();
+	let (_, change) = contribution.clone().into_tx_parts();
+	assert!(change.is_empty(), "{change:?}");
+	provider.node.funding_contributed(&channel_id, &wallet_id, contribution.clone(), None).unwrap();
+	blip36_assert_starts_nothing(provider);
+	let details = provider.node.list_channels()[0].splice_details.clone().unwrap();
+	let queued = details.candidates.last().unwrap();
+	assert_eq!(queued.status, SpliceCandidateStatus::WaitingOnLock);
+	assert_eq!(queued.contribution.as_ref(), Some(&contribution));
+	assert!(blip36_candidate_records(provider, wallet, channel_id)[0].is_some());
+
+	// The purchase locks, and the splice-in goes, as a new splice.
+	mine_transaction(provider, &signed.splice_tx);
+	mine_transaction(wallet, &signed.splice_tx);
+	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
+	assert_eq!(blip36_funding_txid(provider), signed.splice_tx.compute_txid());
+	let stfu_provider = match locked.stfu {
+		Some(MessageSendEvent::SendStfu { node_id, msg }) => {
+			assert_eq!(node_id, wallet_id);
+			msg
+		},
+		stfu => panic!("Expected the provider's stfu, got {stfu:?}"),
+	};
+	assert!(stfu_provider.initiator);
+	wallet.node.handle_stfu(provider_id, &stfu_provider);
+	let stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	provider.node.handle_stfu(wallet_id, &stfu_wallet);
+	let splice_init = get_event_msg!(provider, MessageSendEvent::SendSpliceInit, wallet_id);
+	assert_eq!(splice_init.funding_feerate_per_kw as u64, feerate.to_sat_per_kwu());
+	assert!(splice_init.funding_contribution_satoshis > 0);
+	assert!(splice_init.request_funding.is_none());
+}
+
+#[test]
+fn blip36_g5_no_rbf_feerate_while_a_purchase_round_is_being_signed() {
+	// The round arm of the check: a round being signed that carries a purchase record is not
+	// replaced either. No real purchase reaches a state where a template is asked for while its
+	// round is being signed (both sides contribute to a purchase, and `splice_channel` refuses
+	// while a contribution of ours is negotiated), so the record is set by hand on a round the
+	// provider does not contribute to: the wallet's splice-in. Without it, the provider's
+	// template offers an RBF feerate; with it, none.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g2_network(&nodes);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let wallet_id = wallet.node.get_our_node_id();
+	blip36_g5_assert_channel_can_rbf(provider);
+
+	let handshake = blip36_g2_splice_in_awaiting_signatures(&nodes, channel_id);
+	let template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+	assert!(template.min_rbf_feerate().is_some());
+
+	let record = crate::ln::liquidity_ads::LiquidityPurchase::new(
+		false,
+		blip36_request_funds(),
+		50_000,
+		handshake.splice_init.funding_feerate_per_kw,
+	)
+	.unwrap();
+	{
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let channel =
+			get_channel_ref!(provider, wallet, per_peer_lock, peer_state_lock, channel_id);
+		channel.as_funded_mut().unwrap().set_liquidity_purchase(record);
+	}
+	let template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+	assert_eq!(template.min_rbf_feerate(), None);
+	assert!(template.prior_contribution().is_none());
+	// The wallet's event asking it to sign its splice-in is not used.
+	let _ = get_event!(wallet, Event::FundingTransactionReadyForSigning);
+}
+
+#[test]
+fn blip36_g5_splice_without_a_purchase_is_still_replaced() {
+	// G5 refuses a replacement of a purchase only. A splice that buys nothing (the wallet's
+	// splice-in), signed and not locked, is replaced as before: both templates offer an RBF
+	// feerate, and the provider accepts the wallet's `tx_init_rbf` with `tx_ack_rbf`. Again
+	// with both nodes restarted after the signatures.
+	do_blip36_g5_splice_without_a_purchase_is_still_replaced(false);
+	do_blip36_g5_splice_without_a_purchase_is_still_replaced(true);
+}
+
+#[cfg(test)]
+fn do_blip36_g5_splice_without_a_purchase_is_still_replaced(reload: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g2_network(&nodes);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+
+	let handshake = blip36_g2_splice_in_awaiting_signatures(&nodes, channel_id);
+	let _signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
+	if reload {
+		blip36_g2_restart_both!(
+			nodes,
+			channel_id,
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload,
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload
+		);
+		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+		reconnect_args.send_announcement_sigs = (true, true);
+		reconnect_nodes(reconnect_args);
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	blip36_g5_assert_channel_can_rbf(provider);
+	blip36_g5_assert_channel_can_rbf(wallet);
+	for (node, peer) in [(provider, wallet), (wallet, provider)] {
+		assert_eq!(blip36_candidate_records(node, peer, channel_id), vec![None]);
+	}
+	let wallet_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	assert!(wallet_template.min_rbf_feerate().is_some());
+	let provider_template = provider.node.splice_channel(&channel_id, &wallet_id).unwrap();
+	assert!(provider_template.min_rbf_feerate().is_some());
+
+	let contribution = handshake.wallet_contribution.net_value().to_sat();
+	let answer = blip36_g5_send_tx_init_rbf(
+		wallet,
+		provider,
+		channel_id,
+		&handshake.splice_init,
+		contribution,
+		None,
+	);
+	match answer {
+		MessageSendEvent::SendTxAckRbf { node_id, .. } => assert_eq!(node_id, wallet_id),
+		msg_event => panic!("Expected tx_ack_rbf, got {msg_event:?}"),
+	}
+	// The provider is in the replacement round; it is not used further.
+	let _ = provider.node.get_and_clear_pending_events();
 }

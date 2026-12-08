@@ -14038,7 +14038,8 @@ where
 		})?;
 
 		let (min_rbf_feerate, prior_contribution) = if self.is_rbf_compatible().is_err() {
-			// Channel can never RBF (e.g., zero-conf).
+			// Channel can never RBF (e.g., zero-conf), or not while a purchase of funds is
+			// pending (bLIP-36 G5).
 			(None, None)
 		} else if self.pending_splice.as_ref().is_some_and(|pending_splice| {
 			pending_splice.has_confirmed_candidate()
@@ -14092,7 +14093,8 @@ where
 		))
 	}
 
-	/// Returns whether this channel can ever RBF, independent of splice state.
+	/// Returns whether this channel can RBF: never on a zero-conf channel or one with a zero-conf
+	/// splice setting, and not while a purchase of funds is pending (bLIP-36 G5, below).
 	fn is_rbf_compatible(&self) -> Result<(), String> {
 		// Only the channel's own minimum depth decides this, not any override applied to the
 		// current funding scope, which may reflect the depth a completed splice required.
@@ -14109,6 +14111,33 @@ where
 				"Channel {} has a zero-conf splice setting, cannot RBF",
 				self.context.channel_id(),
 			));
+		}
+		// Blocknil patch (bLIP-36 G5): a splice that buys funds is never replaced, on either
+		// side, while the round being signed or any negotiated candidate carries its purchase
+		// record. A replacement round builds its funding from the channel's current funding and
+		// the two contributions with no liquidity fee, and records no purchase (see
+		// `tx_init_rbf`), so a replaced type-130 purchase would confirm without its fee.
+		// Liquidity ads (lightning/bolts#1153, `02-peer-protocol.md:481-485`): the recipient of
+		// `tx_init_rbf` "MUST fail the negotiation" when `request_funding` was in the previous
+		// transaction and not in `tx_init_rbf`, and "MAY send `tx_abort` for any reason"; we
+		// refuse it with the request too, as replacing a purchase is not built. Every decision
+		// about a replacement asks this: the receipt of `tx_init_rbf`, our own start
+		// (`can_initiate_rbf`), a queued contribution (`queued_contribution_can_rbf`, which then
+		// waits for the lock), and the template of `splice_channel` (no RBF feerate). The
+		// record is stored with the round and its candidate (G2), so this holds after a
+		// restart. Infra `docs/notes/blip36-stage-g-design.md` §9.
+		if let Some(pending_splice) = self.pending_splice.as_ref() {
+			let purchase_pending = pending_splice.liquidity_purchase.is_some()
+				|| pending_splice
+					.negotiated_candidates
+					.iter()
+					.any(|candidate| candidate.liquidity_purchase.is_some());
+			if purchase_pending {
+				return Err(format!(
+					"Channel {} has a pending splice that purchases funds, which is never replaced",
+					self.context.channel_id(),
+				));
+			}
 		}
 		Ok(())
 	}
@@ -14316,9 +14345,10 @@ where
 		// and not locked, no other contribution is taken. It could only replace that splice
 		// (or wait for it), and liquidity ads has the sender of `tx_init_rbf` carry
 		// `request_funding` when the transaction it replaces had one: "MUST fail the
-		// negotiation" is the recipient's side of that rule. Replacing a purchase with its
-		// request is stage G; until then the purchase is left to lock. The refusal releases
-		// what the contribution reserved, like the others here.
+		// negotiation" is the recipient's side of that rule. Replacing a purchase is not built
+		// (bLIP-36 G5 refuses it on either side, in `is_rbf_compatible`), so the purchase is
+		// left to lock. The refusal releases what the contribution reserved, like the others
+		// here.
 		//
 		// The reason is the one a caller acts on. This comes after the refusal of a fee-only
 		// contribution, so one handed in while the peer is disconnected still hears
@@ -15627,16 +15657,10 @@ where
 			msg.feerate_sat_per_1000_weight,
 			our_funding_inputs,
 			our_funding_outputs,
-			// Blocknil patch (bLIP-36 2/6): a replacement is never marked as a purchase, also
-			// when the splice it replaces was one. Liquidity ads has the recipient of
-			// `tx_init_rbf` fail it when it carries no `request_funding` and the previous
-			// transaction had one. The buyer of the previous transaction makes that check
-			// when it validates `tx_init_rbf`: its own contribution carries the request. The
-			// seller of it does not, as the purchase is not kept with its candidate: a
-			// buyer's replacement of a purchase is stopped only by the rule that a channel
-			// with a zero-conf splice setting never replaces a splice, which a seller's
-			// channels have. Stage G closes it: G2 keeps the purchase with the candidate, G5
-			// makes the check.
+			// Blocknil patch (bLIP-36 2/6): a replacement is never marked as a purchase. A
+			// replacement of a purchase never gets here: `validate_tx_init_rbf` refuses it on
+			// either side through `is_rbf_compatible` (bLIP-36 G5), which reads the purchase
+			// record of the candidates (G2).
 			false,
 			false,
 		);
