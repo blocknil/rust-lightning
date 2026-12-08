@@ -8087,7 +8087,9 @@ where
 	}
 
 	/// Blocknil patch (bLIP-36 G1): sets the purchase of the round under negotiation, for tests
-	/// of a reset in a state no purchase reaches yet (a round with a negotiated candidate).
+	/// of states no purchase reaches: a reset of a round with a negotiated candidate (G1), and a
+	/// purchase round we contribute nothing to, for the refusal of a replacement while the
+	/// round is being signed (G5, `is_rbf_compatible`).
 	#[cfg(test)]
 	pub(crate) fn set_liquidity_purchase(&mut self, liquidity_purchase: LiquidityPurchase) {
 		let pending_splice = self.pending_splice.as_mut().expect("a pending splice");
@@ -14246,7 +14248,8 @@ where
 			Some(pending_splice) => pending_splice,
 			None => return false,
 		};
-		// A zero-conf channel can never RBF, and a candidate that has confirmed, or for which
+		// A zero-conf channel can never RBF, a pending purchase of funds is never replaced
+		// (bLIP-36 G5, `is_rbf_compatible`), and a candidate that has confirmed, or for which
 		// `splice_locked` was exchanged in either direction, can no longer be replaced.
 		if self.is_rbf_compatible().is_err() {
 			return false;
@@ -15571,6 +15574,10 @@ where
 		// carries the request. A `tx_init_rbf` cannot carry a request yet, so every
 		// replacement of a purchase is failed: it would drop the purchase's terms and take
 		// our contribution into a round that was never checked as a purchase.
+		//
+		// Since bLIP-36 G5, `is_rbf_compatible` above refuses first whenever the purchase
+		// record is there. This check is the buyer's fallback for a candidate without one: a
+		// candidate signed and stored before the record was stored with it (G2).
 		if self
 			.pending_splice
 			.as_ref()
