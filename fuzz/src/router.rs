@@ -258,6 +258,7 @@ pub fn do_test<Out: test_logger::Output>(data: &[u8], out: Out) {
 							pending_outbound_htlcs: Vec::new(),
 							current_dust_exposure_msat: None,
 							splice_details: None,
+							pending_splice_signing: None,
 						});
 					}
 					Some(&$first_hops_vec[..])

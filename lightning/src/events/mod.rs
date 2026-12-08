@@ -252,9 +252,39 @@ pub enum NegotiationFailureReason {
 	/// once that splice has locked or failed), or still queued when the counterparty started a
 	/// splice or a replacement of one itself.
 	///
+	/// Blocknil patch (bLIP-36 6/6): also the reason for any contribution handed in while a
+	/// splice of ours that carries a request for funds
+	/// ([`FundingContribution::with_funding_request`]) is negotiated and not locked: that
+	/// splice is not replaced. Build a new contribution once it has locked. Three refusals
+	/// keep their own reason then: [`ContributionInvalid`] for a contribution built with
+	/// [`FundingTemplate::nothing`] that carries no request for funds; [`PeerDisconnected`]
+	/// for one built with [`FundingTemplate::fee_only`] or [`FundingTemplate::nothing`] that
+	/// is handed in while the peer is disconnected; and [`ChannelClosing`] on a channel that
+	/// is shutting down.
+	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`ContributionInvalid`]: Self::ContributionInvalid
+	/// [`PeerDisconnected`]: Self::PeerDisconnected
+	/// [`ChannelClosing`]: Self::ChannelClosing
 	CannotInitiateRbf,
+	/// Blocknil patch (bLIP-36 6/6): the contribution carried a request for the counterparty
+	/// to add funds ([`FundingContribution::with_funding_request`]), and the counterparty's
+	/// `splice_ack` did not meet it: it carried no `will_fund`, a `will_fund` for another rate
+	/// or another funding output, an invalid signature, or an amount below the least the
+	/// request named or outside the rate's range. Also the reason when the counterparty
+	/// answers with `will_fund` and nothing was requested.
+	///
+	/// The negotiation was aborted before anything was added to the transaction, and the
+	/// channel is usable. The counterparty refused nothing: it answered wrongly, so the same
+	/// request is unlikely to do better.
+	///
+	/// [`FundingContribution::with_funding_request`]: crate::ln::funding::FundingContribution::with_funding_request
+	FundingRequestNotMet {
+		/// A developer-readable message saying which check failed.
+		msg: String,
+	},
 }
 
 impl NegotiationFailureReason {
@@ -273,7 +303,8 @@ impl NegotiationFailureReason {
 			| Self::NegotiationError { .. }
 			| Self::LocallyCanceled
 			| Self::ChannelClosing
-			| Self::CannotInitiateRbf => false,
+			| Self::CannotInitiateRbf
+			| Self::FundingRequestNotMet { .. } => false,
 		}
 	}
 }
@@ -293,6 +324,7 @@ impl core::fmt::Display for NegotiationFailureReason {
 			Self::ChannelClosing => f.write_str("channel is closing"),
 			Self::FeeRateTooLow => f.write_str("feerate too low for RBF"),
 			Self::CannotInitiateRbf => f.write_str("cannot initiate RBF"),
+			Self::FundingRequestNotMet { msg } => write!(f, "funding request not met: {}", msg),
 		}
 	}
 }
@@ -311,6 +343,9 @@ impl_writeable_tlv_based_enum_upgradable!(NegotiationFailureReason,
 	(13, ChannelClosing) => {},
 	(15, FeeRateTooLow) => {},
 	(17, CannotInitiateRbf) => {},
+	(19, FundingRequestNotMet) => {
+		(1, msg, required),
+	},
 );
 
 /// Some information provided on receipt of payment depends on whether the payment received is a
@@ -1932,6 +1967,10 @@ pub enum Event {
 		/// funds out with outputs of its own (a splice-out inside a purchase). That is allowed,
 		/// with the reserves checked as for any splice; whether to sell to such a request is
 		/// the caller's decision.
+		///
+		/// Blocknil patch (bLIP-36 4/6): the value is zero for a counterparty that pays with
+		/// `from_future_htlc` (type 128) and adds nothing, not even its share of the on-chain
+		/// fee. Accepting such a request, we pay the on-chain fee of the whole transaction.
 		their_funding_contribution_satoshis: i64,
 		/// The feerate the counterparty set for the splice transaction, per 1000 weight units.
 		funding_feerate_per_kw: u32,

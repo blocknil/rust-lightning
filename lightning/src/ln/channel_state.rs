@@ -18,6 +18,7 @@ use crate::chain::chaininterface::{FeeEstimator, LowerBoundedFeeEstimator};
 use crate::chain::transaction::OutPoint;
 use crate::ln::channel::Channel;
 use crate::ln::funding::FundingContribution;
+use crate::ln::liquidity_ads::RequestFunds;
 use crate::ln::types::ChannelId;
 use crate::sign::SignerProvider;
 use crate::types::features::{ChannelTypeFeatures, InitFeatures};
@@ -509,6 +510,14 @@ pub struct ChannelDetails {
 	/// See [`SpliceDetails`] for what is included. This will be `None` for objects serialized with
 	/// LDK versions prior to 0.3.
 	pub splice_details: Option<SpliceDetails>,
+	/// Blocknil patch (LDK API): what [`Self::splice_details`] does not say about the splice
+	/// or RBF round whose signatures are being exchanged: who has signed, and the funds we
+	/// sold in it. `Some` exactly while [`Self::splice_details`] lists a candidate in
+	/// [`SpliceCandidateStatus::AwaitingSignatures`], which gives the round's txid, its
+	/// initiator, the channel's new value and our contribution. See [`SpliceSigning`].
+	///
+	/// `None` for objects serialized before this field was added.
+	pub pending_splice_signing: Option<SpliceSigning>,
 }
 
 impl ChannelDetails {
@@ -633,6 +642,9 @@ impl ChannelDetails {
 			splice_details: channel
 				.as_funded()
 				.and_then(|chan| chan.pending_splice_details(best_block_height)),
+			pending_splice_signing: channel
+				.as_funded()
+				.and_then(|chan| chan.pending_splice_signing()),
 		}
 	}
 }
@@ -676,6 +688,7 @@ impl_writeable_tlv_based!(ChannelDetails, {
 	(47, funding_redeem_script, option),
 	(49, current_dust_exposure_msat, option),
 	(51, splice_details, option),
+	(53, pending_splice_signing, option),
 	(_unused, user_channel_id, (static_value,
 		_user_channel_id_low.unwrap_or(0) as u128 | ((_user_channel_id_high.unwrap_or(0) as u128) << 64)
 	)),
@@ -746,6 +759,62 @@ impl_writeable_tlv_based!(SpliceDetails, {
 	(1, candidates, required_vec),
 	(3, confirmed_candidate, option),
 	(5, received_splice_locked_txid, option),
+});
+
+/// Blocknil patch (LDK API): the state of the splice or RBF round whose signatures are being
+/// exchanged that [`SpliceDetails`] does not carry, as reported in
+/// [`ChannelDetails::pending_splice_signing`].
+///
+/// The rest is read from [`ChannelDetails::splice_details`]:
+///
+/// - The round being signed is the candidate in [`SpliceCandidateStatus::AwaitingSignatures`],
+///   which gives its `txid`, `is_initiator` and `new_channel_value_satoshis`; the candidate's
+///   [`contribution`] is ours, and carries the request for funds if we are buying
+///   ([`FundingContribution::funding_request`]).
+/// - What the seller adds, for the buyer: `new_channel_value_satoshis`, less
+///   [`ChannelDetails::channel_value_satoshis`], less our contribution's
+///   [`FundingContribution::net_value`]. With the request's rate and the round's feerate it
+///   gives the fee the buyer owes. All three are kept across a restart.
+/// - A round leaves "being signed" in one of two ways. At the exchange of `tx_signatures` it
+///   becomes a candidate in [`SpliceCandidateStatus::Negotiated`] with the same txid, until it
+///   locks and is the channel's funding ([`ChannelDetails::funding_txo`]). If it is given up
+///   instead (a `tx_abort` from either side, a cancellation, or a reconnection that does not
+///   resume it), it is not among the candidates at all.
+///
+/// [`contribution`]: SpliceCandidateDetails::contribution
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpliceSigning {
+	/// Whether our signatures for the transaction's inputs are held, not whether anything was
+	/// sent: they are held once [`ChannelManager::funding_transaction_signed`] has been called
+	/// for this round (with no witness, if no input is ours), or at once if nothing asks us to
+	/// sign. Our `commitment_signed` and `tx_signatures` follow when they can be sent, which
+	/// may be later (a signer that answers asynchronously, a monitor update in progress, the
+	/// order of `tx_signatures`).
+	///
+	/// After a restart this is read from what was persisted, and `false` does not mean that
+	/// nothing left the node: our `commitment_signed` can have been sent before the
+	/// [`ChannelManager`] was written.
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	/// [`ChannelManager::funding_transaction_signed`]: crate::ln::channelmanager::ChannelManager::funding_transaction_signed
+	pub we_signed: bool,
+	/// Whether the counterparty's `commitment_signed` for the round has been processed. One
+	/// that arrives before we have signed is only set aside, in memory, and is processed when
+	/// we sign.
+	pub they_signed: bool,
+	/// If we are the seller of funds in this round (we accepted a request for funds): the
+	/// request, and the amount in satoshis we add to the channel for it.
+	///
+	/// It is kept in memory only: `None` after a restart, and always `None` for the buyer and
+	/// for a round in which nothing is sold. A seller keeps its own record of what it sold
+	/// and uses this to confirm it.
+	pub sold: Option<(RequestFunds, u64)>,
+}
+
+impl_writeable_tlv_based!(SpliceSigning, {
+	(1, we_signed, required),
+	(3, they_signed, required),
+	(5, sold, option),
 });
 
 /// A single splice or RBF round on a channel, as reported in [`SpliceDetails::candidates`].
@@ -1047,6 +1116,9 @@ mod tests {
 				}),
 				received_splice_locked_txid: None,
 			}),
+			// No round is being signed in this arrangement. The field's round trip is checked
+			// on the details of a channel that is signing a splice, in the splicing tests.
+			pending_splice_signing: None,
 		};
 		let mut buffer = Vec::new();
 		channel_details.write(&mut buffer).unwrap();

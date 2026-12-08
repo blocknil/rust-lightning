@@ -145,6 +145,9 @@ pub(crate) enum AbortReason {
 	ManualIntervention,
 	/// The contribution is not valid given the current balances of the channel.
 	InvalidContribution(String),
+	/// Blocknil patch (bLIP-36 6/6): we requested funds from the counterparty and its answer
+	/// did not meet the request, or it answered a request we did not make.
+	FundingRequestNotMet(String),
 	/// A RBF is not available at this time.
 	RbfUnavailable(String),
 	/// Internal error
@@ -217,6 +220,9 @@ impl Display for AbortReason {
 			AbortReason::InvalidContribution(text) => {
 				f.write_fmt(format_args!("Invalid contribution: {}", text))
 			},
+			AbortReason::FundingRequestNotMet(text) => {
+				f.write_fmt(format_args!("Funding request not met: {}", text))
+			},
 			AbortReason::RbfUnavailable(text) => {
 				f.write_fmt(format_args!("Rejecting RBF attempt: {}", text))
 			},
@@ -285,11 +291,27 @@ impl_writeable_tlv_based!(ConstructedTransaction, {
 /// The percent tolerance given to the remote when estimating if they paid enough fees.
 const REMOTE_FEE_TOLERANCE_PERCENT: u64 = 95;
 
+/// Blocknil patch (bLIP-36 4/6): the percent of `feerate × weight` that the fee of the whole
+/// transaction must reach when the counterparty was allowed to add nothing to it. See
+/// [`InteractiveTxConstructorArgs::whole_transaction_fee_rule`].
+const WHOLE_TRANSACTION_FEE_PERCENT: u128 = 50;
+
+/// Blocknil patch (bLIP-36 4/6): whether a transaction of `tx_weight` that pays `total_fee_sat`
+/// pays at least [`WHOLE_TRANSACTION_FEE_PERCENT`] of the fee the agreed feerate asks for its
+/// weight. Computed exactly, with no rounding on either side.
+fn whole_transaction_fee_is_enough(
+	total_fee_sat: u64, feerate_sat_per_kw: u32, tx_weight: u64,
+) -> bool {
+	total_fee_sat as u128 * 1000 * 100
+		>= feerate_sat_per_kw as u128 * tx_weight as u128 * WHOLE_TRANSACTION_FEE_PERCENT
+}
+
 impl ConstructedTransaction {
 	fn new(context: NegotiationContext) -> Result<Self, AbortReason> {
 		let remote_inputs_value = context.remote_inputs_value();
 		let remote_outputs_value = context.remote_outputs_value();
 		let remote_weight_contributed = context.remote_weight_contributed();
+		let total_inputs_value = context.total_inputs_value();
 
 		let expected_witness_weight = context.inputs.iter().fold(0u64, |value, (_, input)| {
 			value
@@ -338,14 +360,57 @@ impl ConstructedTransaction {
 			return Err(AbortReason::OutputsValueExceedsInputsValue);
 		}
 
-		// - the peer's paid feerate does not meet or exceed the agreed feerate (based on the minimum fee).
-		let remote_fees_contributed = remote_inputs_value.saturating_sub(remote_outputs_value);
-		let required_remote_contribution_fee = fee_for_weight(
-			(context.feerate_sat_per_kw as u64 * REMOTE_FEE_TOLERANCE_PERCENT / 100) as u32,
-			remote_weight_contributed,
-		);
-		if remote_fees_contributed < required_remote_contribution_fee {
-			return Err(AbortReason::InsufficientFees);
+		// The weight of the transaction as it will be mined, with the witnesses expected.
+		let tx_weight = tx
+			.tx
+			.weight()
+			.to_wu()
+			.saturating_add(SEGWIT_MARKER_FLAG_WEIGHT)
+			.saturating_add(expected_witness_weight);
+
+		if context.whole_transaction_fee_rule {
+			// Blocknil patch (bLIP-36 4/6): the counterparty was allowed to add nothing (a
+			// buyer of liquidity that pays from the payment to come), so it can't be held to
+			// paying for its own weight. A BOLT 2 rule is set aside for it: in interactive
+			// transaction construction, the receiver of `tx_complete` MUST fail the
+			// negotiation if "the peer's paid feerate does not meet or exceed the agreed
+			// feerate (based on the minimum fee)", the check in the other branch below.
+			// bLIP-36 asks for that: for this payment type the seller "SHOULD allow the sender
+			// to contribute nothing to the funding transaction if combined with bLIP 33"
+			// (its rule for `open_channel2`, which it applies to splices). We don't implement
+			// bLIP 33 and give the allowance without it (stage F design, F5).
+			//
+			// What is checked in place of that rule is the transaction: its fee is at least
+			// half of what the agreed feerate asks for its weight. That is eclair's rule for
+			// this payment type as we read it, taken by the owner's decision (stage F design,
+			// Q5); it is not verified against eclair's source here. We pay for the
+			// counterparty's weight ourselves, so this fails only if we didn't. The weight is
+			// the whole one, witnesses included. The rule above still holds: the
+			// counterparty's inputs cover its outputs, so it adds no output of its own for us
+			// to pay for.
+			//
+			// This rule and "the counterparty may add no input but the shared one" stay
+			// together: it does not ask the counterparty to pay for weight it adds, so it is
+			// sound only while the counterparty can add none.
+			let total_outputs_value = tx
+				.tx
+				.output
+				.iter()
+				.fold(0u64, |acc, txout| acc.saturating_add(txout.value.to_sat()));
+			let total_fee = total_inputs_value.saturating_sub(total_outputs_value);
+			if !whole_transaction_fee_is_enough(total_fee, context.feerate_sat_per_kw, tx_weight) {
+				return Err(AbortReason::InsufficientFees);
+			}
+		} else {
+			// - the peer's paid feerate does not meet or exceed the agreed feerate (based on the minimum fee).
+			let remote_fees_contributed = remote_inputs_value.saturating_sub(remote_outputs_value);
+			let required_remote_contribution_fee = fee_for_weight(
+				(context.feerate_sat_per_kw as u64 * REMOTE_FEE_TOLERANCE_PERCENT / 100) as u32,
+				remote_weight_contributed,
+			);
+			if remote_fees_contributed < required_remote_contribution_fee {
+				return Err(AbortReason::InsufficientFees);
+			}
 		}
 
 		// - there are more than 252 inputs
@@ -364,12 +429,6 @@ impl ConstructedTransaction {
 			return Err(AbortReason::MissingFundingOutput);
 		}
 
-		let tx_weight = tx
-			.tx
-			.weight()
-			.to_wu()
-			.saturating_add(SEGWIT_MARKER_FLAG_WEIGHT)
-			.saturating_add(expected_witness_weight);
 		if tx_weight > MAX_STANDARD_TX_WEIGHT as u64 {
 			return Err(AbortReason::TransactionTooLarge);
 		}
@@ -966,6 +1025,9 @@ struct NegotiationContext {
 	/// Whether the counterparty may add the shared input and no other. See
 	/// [`InteractiveTxConstructorArgs::counterparty_adds_shared_input_only`].
 	counterparty_adds_shared_input_only: bool,
+	/// Whether the fee is checked on the whole transaction and not on the counterparty's part.
+	/// See [`InteractiveTxConstructorArgs::whole_transaction_fee_rule`].
+	whole_transaction_fee_rule: bool,
 }
 
 fn estimate_input_satisfaction_weight(prev_output: &TxOut) -> Weight {
@@ -999,8 +1061,14 @@ impl NegotiationContext {
 		holder_node_id: PublicKey, counterparty_node_id: PublicKey, holder_is_initiator: bool,
 		shared_funding_input: Option<SharedOwnedInput>, shared_funding_output: SharedOwnedOutput,
 		tx_locktime: AbsoluteLockTime, feerate_sat_per_kw: u32,
-		counterparty_adds_shared_input_only: bool,
+		counterparty_adds_shared_input_only: bool, whole_transaction_fee_rule: bool,
 	) -> Self {
+		// Blocknil patch (bLIP-36 4/6): the whole-transaction fee rule does not ask the
+		// counterparty to pay for the weight it adds, so it is only used where the counterparty
+		// may add no input of its own (and its outputs are held to its inputs' value). A change
+		// that lets the counterparty add inputs must keep the two tied, or give that weight a
+		// fee rule of its own.
+		debug_assert!(!whole_transaction_fee_rule || counterparty_adds_shared_input_only);
 		NegotiationContext {
 			holder_node_id,
 			counterparty_node_id,
@@ -1015,6 +1083,7 @@ impl NegotiationContext {
 			tx_locktime,
 			feerate_sat_per_kw,
 			counterparty_adds_shared_input_only,
+			whole_transaction_fee_rule,
 		}
 	}
 
@@ -1605,7 +1674,7 @@ impl StateMachine {
 		holder_node_id: PublicKey, counterparty_node_id: PublicKey, feerate_sat_per_kw: u32,
 		is_initiator: bool, tx_locktime: AbsoluteLockTime,
 		shared_funding_input: Option<SharedOwnedInput>, shared_funding_output: SharedOwnedOutput,
-		counterparty_adds_shared_input_only: bool,
+		counterparty_adds_shared_input_only: bool, whole_transaction_fee_rule: bool,
 	) -> Self {
 		let context = NegotiationContext::new(
 			holder_node_id,
@@ -1616,6 +1685,7 @@ impl StateMachine {
 			tx_locktime,
 			feerate_sat_per_kw,
 			counterparty_adds_shared_input_only,
+			whole_transaction_fee_rule,
 		);
 		if is_initiator {
 			Self::ReceivedChangeMsg(ReceivedChangeMsg(context))
@@ -2069,6 +2139,14 @@ pub(super) struct InteractiveTxConstructorArgs<'a, ES: EntropySource> {
 	/// negotiation with [`AbortReason::CounterpartyInputNotAllowed`]. Set by a seller of
 	/// liquidity for the splice it sells funds in.
 	pub counterparty_adds_shared_input_only: bool,
+	/// Blocknil patch (bLIP-36 4/6): whether the fee is checked on the whole transaction (it is
+	/// at least half of what the agreed feerate asks for the transaction's weight) and not on
+	/// the counterparty's part of it (its fee is at least 95% of what its own weight asks).
+	/// Set by a seller of liquidity for a splice whose buyer was allowed to add exactly
+	/// nothing, and whose weight the seller therefore pays for. Only with
+	/// [`Self::counterparty_adds_shared_input_only`]: the rule does not ask the counterparty to
+	/// pay for weight it adds, so the counterparty must not be able to add any.
+	pub whole_transaction_fee_rule: bool,
 }
 
 impl InteractiveTxConstructor {
@@ -2089,6 +2167,7 @@ impl InteractiveTxConstructor {
 			shared_funding_output,
 			outputs_to_contribute,
 			counterparty_adds_shared_input_only,
+			whole_transaction_fee_rule,
 		} = args;
 
 		let state_machine = StateMachine::new(
@@ -2100,6 +2179,7 @@ impl InteractiveTxConstructor {
 			shared_funding_input.clone(),
 			shared_funding_output.clone(),
 			counterparty_adds_shared_input_only,
+			whole_transaction_fee_rule,
 		);
 
 		let mut inputs_to_contribute: Vec<(SerialId, InputOwned)> = inputs_to_contribute
@@ -2379,9 +2459,11 @@ mod tests {
 	};
 
 	use super::{
-		get_output_weight, ConstructedTransaction, InteractiveTxSigningSession, TxInMetadata,
-		P2TR_INPUT_WEIGHT_LOWER_BOUND, P2WPKH_INPUT_WEIGHT_LOWER_BOUND,
-		P2WSH_INPUT_WEIGHT_LOWER_BOUND, REMOTE_FEE_TOLERANCE_PERCENT, TX_COMMON_FIELDS_WEIGHT,
+		get_output_weight, whole_transaction_fee_is_enough, ConstructedTransaction,
+		InteractiveTxSigningSession, TxInMetadata, EMPTY_SCRIPT_SIG_WEIGHT,
+		FUNDING_TRANSACTION_WITNESS_WEIGHT, P2TR_INPUT_WEIGHT_LOWER_BOUND,
+		P2WPKH_INPUT_WEIGHT_LOWER_BOUND, P2WSH_INPUT_WEIGHT_LOWER_BOUND,
+		REMOTE_FEE_TOLERANCE_PERCENT, SEGWIT_MARKER_FLAG_WEIGHT, TX_COMMON_FIELDS_WEIGHT,
 	};
 
 	const TEST_FEERATE_SATS_PER_KW: u32 = FEERATE_FLOOR_SATS_PER_KW * 10;
@@ -2443,7 +2525,7 @@ mod tests {
 
 	fn do_test_interactive_tx_constructor(session: TestSession) {
 		let entropy_source = TestEntropySource(AtomicCounter::new());
-		let _ = do_test_interactive_tx_constructor_internal(session, &&entropy_source);
+		let _ = do_test_interactive_tx_constructor_internal(session, &&entropy_source, false);
 	}
 
 	/// Runs `session` like [`do_test_interactive_tx_constructor`] and returns the signing sessions
@@ -2453,17 +2535,26 @@ mod tests {
 		session: TestSession,
 	) -> Option<(InteractiveTxSigningSession, InteractiveTxSigningSession)> {
 		let entropy_source = TestEntropySource(AtomicCounter::new());
-		do_test_interactive_tx_constructor_internal(session, &&entropy_source)
+		do_test_interactive_tx_constructor_internal(session, &&entropy_source, false)
+	}
+
+	/// Runs `session` like [`do_test_interactive_tx_constructor_returning_sessions`], with node B
+	/// checking the fee of the whole transaction in place of node A's part of it.
+	fn do_test_interactive_tx_constructor_with_whole_transaction_fee_rule(
+		session: TestSession,
+	) -> Option<(InteractiveTxSigningSession, InteractiveTxSigningSession)> {
+		let entropy_source = TestEntropySource(AtomicCounter::new());
+		do_test_interactive_tx_constructor_internal(session, &&entropy_source, true)
 	}
 
 	fn do_test_interactive_tx_constructor_with_entropy_source<ES: EntropySource>(
 		session: TestSession, entropy_source: ES,
 	) {
-		let _ = do_test_interactive_tx_constructor_internal(session, &entropy_source);
+		let _ = do_test_interactive_tx_constructor_internal(session, &entropy_source, false);
 	}
 
 	fn do_test_interactive_tx_constructor_internal<ES: EntropySource>(
-		session: TestSession, entropy_source: &ES,
+		session: TestSession, entropy_source: &ES, b_whole_transaction_fee_rule: bool,
 	) -> Option<(InteractiveTxSigningSession, InteractiveTxSigningSession)> {
 		let channel_id = ChannelId(entropy_source.get_secure_random_bytes());
 		let funding_tx_locktime = AbsoluteLockTime::from_height(1337).unwrap();
@@ -2504,6 +2595,7 @@ mod tests {
 				),
 				outputs_to_contribute: session.outputs_a,
 				counterparty_adds_shared_input_only: false,
+				whole_transaction_fee_rule: false,
 			});
 		let mut constructor_a = Some(constructor_a);
 		let mut constructor_b =
@@ -2533,7 +2625,9 @@ mod tests {
 					session.shared_output_b.1,
 				),
 				outputs_to_contribute: session.outputs_b,
-				counterparty_adds_shared_input_only: false,
+				// The two go together: see `NegotiationContext::new`.
+				counterparty_adds_shared_input_only: b_whole_transaction_fee_rule,
+				whole_transaction_fee_rule: b_whole_transaction_fee_rule,
 			}));
 		let mut message_send_b = None;
 
@@ -3412,6 +3506,105 @@ mod tests {
 				Some((AbortReason::InsufficientFees, ErrorCulprit::NodeA)),
 			));
 		assert!(sessions.is_none());
+	}
+
+	/// A purchase's splice whose buyer adds nothing and whose seller pays `seller_fee` in all,
+	/// with the seller checking the fee of the whole transaction.
+	fn blip36_zero_buyer_session(
+		description: &'static str, seller_fee: u64,
+		expect_error: Option<(AbortReason, ErrorCulprit)>,
+	) -> Option<(InteractiveTxSigningSession, InteractiveTxSigningSession)> {
+		let mut session = blip36_purchase_session(description, 0, 0, expect_error);
+		let change = BLIP36_SELLER_INPUT - BLIP36_SELLER_ADDED - seller_fee;
+		session.outputs_b = generate_outputs(&[TestOutput::P2WPKH(change)]);
+		do_test_interactive_tx_constructor_with_whole_transaction_fee_rule(session)
+	}
+
+	#[test]
+	fn blip36_whole_transaction_fee_rule_boundaries() {
+		// The rule itself: the fee is at least half of feerate × weight, exactly. At 2,000 sats
+		// per 1000 weight, 1,000 weight units ask for 2,000 sats, and half of that is 1,000.
+		assert!(whole_transaction_fee_is_enough(1_000, 2_000, 1_000));
+		// One sat under.
+		assert!(!whole_transaction_fee_is_enough(999, 2_000, 1_000));
+		// One weight unit over asks for a fraction of a sat more, which 1,000 sats don't pay.
+		assert!(!whole_transaction_fee_is_enough(1_000, 2_000, 1_001));
+		// One weight unit under, 999 sats is exactly half.
+		assert!(whole_transaction_fee_is_enough(999, 2_000, 999));
+		assert!(!whole_transaction_fee_is_enough(998, 2_000, 999));
+		// One unit of feerate over.
+		assert!(!whole_transaction_fee_is_enough(1_000, 2_001, 1_000));
+		// No fee pays for no weight only.
+		assert!(whole_transaction_fee_is_enough(0, 2_000, 0));
+		assert!(!whole_transaction_fee_is_enough(0, 1, 1));
+		// The largest values don't overflow.
+		assert!(!whole_transaction_fee_is_enough(u64::MAX, u32::MAX, u64::MAX));
+		assert!(whole_transaction_fee_is_enough(u64::MAX, u32::MAX, 1_000));
+	}
+
+	#[test]
+	fn blip36_zero_buyer_whole_transaction_fee_rule() {
+		// A seller that lets its buyer add nothing checks the transaction's fee, which it pays
+		// itself, where it would have failed the buyer for not paying its part (T6 above).
+		let seller_input = generate_inputs(&[TestOutput::P2WPKH(BLIP36_SELLER_INPUT)]);
+		let seller_witness_weight =
+			seller_input[0].utxo.satisfaction_weight - EMPTY_SCRIPT_SIG_WEIGHT;
+		let (buyer_session, seller_session) =
+			blip36_zero_buyer_session("bLIP-36 F5: a zero buyer, the seller pays", 1_500, None)
+				.unwrap();
+		assert_eq!(buyer_session.local_inputs_count(), 0);
+		assert_eq!(seller_session.remote_inputs_count(), 0);
+
+		// The weight the rule is applied to: the whole transaction's, with the witnesses of the
+		// shared input and of the seller's input.
+		let tx = seller_session.unsigned_tx().tx();
+		assert_eq!((tx.input.len(), tx.output.len()), (2, 2));
+		#[cfg(feature = "grind_signatures")]
+		let shared_witness_weight = FUNDING_TRANSACTION_WITNESS_WEIGHT - 1;
+		#[cfg(not(feature = "grind_signatures"))]
+		let shared_witness_weight = FUNDING_TRANSACTION_WITNESS_WEIGHT;
+		let tx_weight = tx.weight().to_wu()
+			+ SEGWIT_MARKER_FLAG_WEIGHT
+			+ shared_witness_weight
+			+ seller_witness_weight;
+		// Half of feerate × weight, rounded up: the least fee that passes.
+		let least_fee = (TEST_FEERATE_SATS_PER_KW as u64 * tx_weight * 50).div_ceil(100_000);
+		assert!(whole_transaction_fee_is_enough(least_fee, TEST_FEERATE_SATS_PER_KW, tx_weight));
+		assert!(!whole_transaction_fee_is_enough(
+			least_fee - 1,
+			TEST_FEERATE_SATS_PER_KW,
+			tx_weight
+		));
+		// The full fee is about twice that, so 1,500 sats above passed with room.
+		assert!(least_fee > 300 && least_fee < 1_500, "{}", least_fee);
+
+		// At the boundary the negotiation completes; one sat under, the seller aborts it. (A
+		// seller builds no such transaction: this is the rule holding if it ever did.)
+		assert!(blip36_zero_buyer_session("bLIP-36 F5: at half the fee", least_fee, None).is_some());
+		assert!(blip36_zero_buyer_session(
+			"bLIP-36 F5: one sat under half the fee",
+			least_fee - 1,
+			Some((AbortReason::InsufficientFees, ErrorCulprit::NodeA)),
+		)
+		.is_none());
+	}
+
+	#[test]
+	fn blip36_zero_buyer_cannot_add_an_output() {
+		// The fee rule changes for a buyer that adds nothing; the value rule doesn't. Its inputs
+		// (its part of the shared input) still cover its outputs (its part of the shared output
+		// and any output of its own), so it can't add an output, and with it weight that the
+		// seller would pay for: an output is worth at least its dust limit.
+		let mut session = blip36_purchase_session(
+			"bLIP-36 F5: a zero buyer adds an output",
+			0,
+			0,
+			Some((AbortReason::OutputsValueExceedsInputsValue, ErrorCulprit::NodeA)),
+		);
+		session.outputs_a = generate_outputs(&[TestOutput::P2WPKH(1_000)]);
+		assert!(
+			do_test_interactive_tx_constructor_with_whole_transaction_fee_rule(session).is_none()
+		);
 	}
 
 	#[test]

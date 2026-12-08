@@ -5244,6 +5244,17 @@ impl<
 	/// contribution and is tied to it: once the attempt is no longer pending, a contribution built
 	/// from the template is rejected by [`ChannelManager::funding_contributed`] as stale, even if
 	/// it kept none of the attempt's inputs and outputs, and a fresh template must be obtained.
+	///
+	/// Blocknil patch (bLIP-36 6/6): a template to replace a pending splice is handed out
+	/// also when that splice asked for funds, and a replacement of it is refused until the
+	/// purchase locks. A contribution that adds or removes funds is built from the template
+	/// and refused by [`ChannelManager::funding_contributed`]. [`FundingTemplate::fee_only`]
+	/// and [`FundingTemplate::nothing`] are refused earlier, by the template itself as by any
+	/// template for a replacement, with [`FundingContributionError::InvalidSpliceValue`].
+	///
+	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`FundingContributionError::InvalidSpliceValue`]: crate::ln::funding::FundingContributionError::InvalidSpliceValue
 	#[rustfmt::skip]
 	pub fn splice_channel(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
@@ -7220,7 +7231,24 @@ impl<
 	/// [`PeerDisconnected`] if the peer disconnects, and with [`CannotInitiateRbf`] if the
 	/// counterparty starts a splice or a replacement of one.
 	///
+	/// Blocknil patch (bLIP-36 5/6): a contribution that asks the counterparty to add funds
+	/// ([`FundingContribution::with_funding_request`]) is built from a fee-only one or from
+	/// [`FundingTemplate::nothing`], and so follows the same rules. One built with
+	/// [`FundingTemplate::nothing`] that carries no such request is refused with
+	/// [`NegotiationFailed`] and [`ContributionInvalid`]: the counterparty would answer it
+	/// with a disconnect.
+	///
+	/// Blocknil patch (bLIP-36 6/6): while a splice of ours that asked for funds is pending
+	/// (negotiated, and not locked by both sides), every other contribution is refused with
+	/// [`NegotiationFailed`]: a replacement of a purchase must carry its request, which is
+	/// not built yet. The reason is [`CannotInitiateRbf`]; a fee-only contribution handed in
+	/// while the peer is disconnected still gets [`PeerDisconnected`], and a channel that is
+	/// shutting down [`ChannelClosing`]. Build a new contribution once the purchase has
+	/// locked.
+	///
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`FundingContribution::with_funding_request`]: crate::ln::funding::FundingContribution::with_funding_request
 	/// [`PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected
 	///
 	/// When an error is returned, the contribution has been rejected without emitting an
@@ -7391,6 +7419,20 @@ impl<
 	/// counterparty's feerate can turn nearly all of our change into fee. So build the
 	/// contribution with the highest feerate you would pay, and check the event's
 	/// `funding_feerate_per_kw` before accepting.
+	///
+	/// **A buyer that adds nothing is covered.** Blocknil patch (bLIP-36 4/6): a counterparty
+	/// that pays with type 128 may state a contribution of exactly zero (bLIP-36: the seller
+	/// "SHOULD allow the sender to contribute nothing"). It then pays no part of the on-chain
+	/// fee, and we pay for the whole transaction at its feerate: the fee `contribution` was
+	/// built with, taken at the counterparty's feerate, where for a counterparty that pays its
+	/// share we pay for our own inputs and outputs only. The difference is about 600 weight
+	/// units' fee. It comes out of our change when `contribution` has a change output. With
+	/// no change output, or one that the fee leaves under the dust limit, what `contribution`
+	/// holds beyond its fee goes to the amount sold, so there the difference comes out of the
+	/// amount sold: a covered counterparty is sold that much less than one that pays its
+	/// share. The amount is checked against the rate's range again at the counterparty's
+	/// feerate, and the accept is refused if it falls outside. The bound above on the feerate
+	/// applies to the difference as well.
 	///
 	/// **The amount sold is the caller's too.** What `splice_ack` says we fund is the
 	/// contribution's value at the counterparty's feerate. It is held to the rate's range but
@@ -14647,8 +14689,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	}
 
 	/// Handle incoming splice request ack, transition channel to splice-pending (unless some check fails).
+	/// `contribution_failed` is set when the message made us abort the round we started: our
+	/// contribution was reported as failed and the round's state is gone, so the caller
+	/// persists.
 	fn internal_splice_ack(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::SpliceAck,
+		contribution_failed: &mut bool,
 	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
@@ -14665,13 +14711,31 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			)),
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
-					let splice_ack_res = funded_channel.splice_ack(
-						msg,
-						&self.entropy_source,
-						&self.get_our_node_id(),
-						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
-						&self.logger,
-					);
+					let user_channel_id = funded_channel.context.get_user_id();
+					// Blocknil patch (Fix F7): an answer that makes us abort ends the round we
+					// started, and the contribution that failed with it is reported here.
+					let splice_ack_res = funded_channel
+						.splice_ack(
+							msg,
+							&self.entropy_source,
+							&self.get_our_node_id(),
+							self.config
+								.read()
+								.unwrap()
+								.channel_handshake_limits
+								.min_funding_satoshis,
+							&self.logger,
+						)
+						.map_err(|err| {
+							let (err, failed) = self.report_interactive_tx_msg_err(
+								err,
+								msg.channel_id,
+								counterparty_node_id,
+								user_channel_id,
+							);
+							*contribution_failed = failed;
+							err
+						});
 					let tx_msg_opt =
 						try_channel_entry!(self, peer_state, splice_ack_res, chan_entry);
 					if let Some(tx_msg) = tx_msg_opt {
@@ -14692,8 +14756,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		}
 	}
 
+	/// `contribution_failed` is set when the message made us abort the round we started: our
+	/// contribution was reported as failed and the round's state is gone, so the caller
+	/// persists.
 	fn internal_tx_ack_rbf(
 		&self, counterparty_node_id: &PublicKey, msg: &msgs::TxAckRbf,
+		contribution_failed: &mut bool,
 	) -> Result<(), MsgHandleErrInternal> {
 		let per_peer_state = self.per_peer_state.read().unwrap();
 		let peer_state_mutex = per_peer_state.get(counterparty_node_id).ok_or_else(|| {
@@ -14710,13 +14778,31 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			)),
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
-					let tx_ack_rbf_res = funded_channel.tx_ack_rbf(
-						msg,
-						&self.entropy_source,
-						&self.get_our_node_id(),
-						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
-						&self.logger,
-					);
+					let user_channel_id = funded_channel.context.get_user_id();
+					// Blocknil patch (Fix F7): an answer that makes us abort ends the round we
+					// started, and the contribution that failed with it is reported here.
+					let tx_ack_rbf_res = funded_channel
+						.tx_ack_rbf(
+							msg,
+							&self.entropy_source,
+							&self.get_our_node_id(),
+							self.config
+								.read()
+								.unwrap()
+								.channel_handshake_limits
+								.min_funding_satoshis,
+							&self.logger,
+						)
+						.map_err(|err| {
+							let (err, failed) = self.report_interactive_tx_msg_err(
+								err,
+								msg.channel_id,
+								counterparty_node_id,
+								user_channel_id,
+							);
+							*contribution_failed = failed;
+							err
+						});
 					let tx_msg_opt =
 						try_channel_entry!(self, peer_state, tx_ack_rbf_res, chan_entry);
 					if let Some(tx_msg) = tx_msg_opt {
@@ -18136,9 +18222,15 @@ impl<
 
 	fn handle_splice_ack(&self, counterparty_node_id: PublicKey, msg: &msgs::SpliceAck) {
 		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
-			let res = self.internal_splice_ack(&counterparty_node_id, msg);
+			let mut contribution_failed = false;
+			let res =
+				self.internal_splice_ack(&counterparty_node_id, msg, &mut contribution_failed);
 			let persist = match &res {
 				Err(e) if e.closes_channel() => NotifyOption::DoPersist,
+				// Blocknil patch (Fix F7): an answer that made us abort ended our round and
+				// raised the events for its contribution. Both are persisted, as they were
+				// when the counterparty's echo of our `tx_abort` ended the round.
+				Err(_) if contribution_failed => NotifyOption::DoPersist,
 				Err(_) => NotifyOption::SkipPersistHandleEvents,
 				Ok(()) => NotifyOption::SkipPersistHandleEvents,
 			};
@@ -18498,9 +18590,15 @@ impl<
 
 	fn handle_tx_ack_rbf(&self, counterparty_node_id: PublicKey, msg: &msgs::TxAckRbf) {
 		let _persistence_guard = PersistenceNotifierGuard::optionally_notify(self, || {
-			let res = self.internal_tx_ack_rbf(&counterparty_node_id, msg);
+			let mut contribution_failed = false;
+			let res =
+				self.internal_tx_ack_rbf(&counterparty_node_id, msg, &mut contribution_failed);
 			let persist = match &res {
 				Err(e) if e.closes_channel() => NotifyOption::DoPersist,
+				// Blocknil patch (Fix F7): an answer that made us abort ended our round and
+				// raised the events for its contribution. Both are persisted, as they were
+				// when the counterparty's echo of our `tx_abort` ended the round.
+				Err(_) if contribution_failed => NotifyOption::DoPersist,
 				Err(_) => NotifyOption::SkipPersistHandleEvents,
 				Ok(()) => NotifyOption::SkipPersistHandleEvents,
 			};
