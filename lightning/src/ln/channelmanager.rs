@@ -16821,8 +16821,8 @@ impl<
 	/// that fails when it is read again is not in the sum, nor is one refused by this bound;
 	/// one that passes the bound and is then failed by the code that receives an HTLC is,
 	/// which can only refuse more. No HTLC gets this failure for its own amount, since its
-	/// channel bounds it. This is a difference from handling the HTLC that is not among the
-	/// cases put to the owner.
+	/// channel bounds it. This difference from handling the HTLC is approved by the owner with
+	/// the divergence below (2026-12-08; stage F design, section 10, W).
 	///
 	/// An offer is for a payment to us, and in that an offered forward differs from handling
 	/// the HTLC in three cases: an HTLC that we would in fact forward, hold for
