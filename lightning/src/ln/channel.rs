@@ -13975,6 +13975,22 @@ where
 			});
 		}
 
+		// Blocknil patch (bLIP-36 5/6): a contribution that adds nothing at all, not even a
+		// share of the fee, is a buyer's that pays for the funds it asks for from a payment to
+		// come (bLIP-36: such a buyer may "contribute nothing"). Without that request the
+		// counterparty answers it with a warning and a disconnect, so it is refused here.
+		if contribution.adds_nothing() && contribution.funding_request().is_none() {
+			log_info!(
+				logger,
+				"Channel {} refusing a funding contribution that adds nothing and requests no funds",
+				self.context.channel_id(),
+			);
+			return Err(QuiescentError::FailSplice(
+				SpliceFundingFailed::from_contribution(contribution),
+				NegotiationFailureReason::ContributionInvalid,
+			));
+		}
+
 		// A contribution that only pays our share of the fee is a decision to pay for one splice,
 		// started now. Anything that would keep it for later would spend that fee later, on
 		// something its caller did not decide, so it is refused instead:
@@ -14168,6 +14184,10 @@ where
 		let funding_feerate_per_kw = context.funding_feerate_sat_per_1000_weight;
 		let funding_contribution_satoshis = context.our_funding_contribution.to_sat();
 		let locktime = context.funding_tx_locktime.to_consensus_u32();
+		// Blocknil patch (bLIP-36 5/6): the contribution's request to the counterparty to add
+		// funds goes out with `splice_init` (bLIP-36: `request_funding` in a splice). The
+		// request stays with the contribution, which is kept for the round.
+		let request_funding = contribution.funding_request().cloned();
 
 		let funding_negotiation =
 			FundingNegotiation::AwaitingAck { context, new_holder_funding_key: funding_pubkey };
@@ -14187,8 +14207,7 @@ where
 			locktime,
 			funding_pubkey,
 			require_confirmed_inputs: None,
-			// We don't buy inbound liquidity in a splice yet.
-			request_funding: None,
+			request_funding,
 		}
 	}
 
