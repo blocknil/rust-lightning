@@ -5351,8 +5351,15 @@ impl<
 	/// it kept none of the attempt's inputs and outputs, and a fresh template must be obtained.
 	///
 	/// Blocknil patch (bLIP-36 6/6): a template to replace a pending splice is handed out
-	/// also when that splice asked for funds; a contribution built from it is then refused by
-	/// [`ChannelManager::funding_contributed`] until the purchase locks.
+	/// also when that splice asked for funds, and a replacement of it is refused until the
+	/// purchase locks. A contribution that adds or removes funds is built from the template
+	/// and refused by [`ChannelManager::funding_contributed`]. [`FundingTemplate::fee_only`]
+	/// and [`FundingTemplate::nothing`] are refused earlier, by the template itself as by any
+	/// template for a replacement, with [`FundingContributionError::InvalidSpliceValue`].
+	///
+	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
+	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`FundingContributionError::InvalidSpliceValue`]: crate::ln::funding::FundingContributionError::InvalidSpliceValue
 	#[rustfmt::skip]
 	pub fn splice_channel(
 		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
