@@ -20911,6 +20911,54 @@ fn test_splice_balance_floor_same_on_both_nodes() {
 	}
 }
 
+#[test]
+fn test_splice_balance_floor_none_when_not_computable() {
+	// G3. The figure is `None` when LDK can't compute it: here the funder can pay the fee of the
+	// current commitment but not of one with one more HTLC, which the floor counts. And `None`
+	// for a channel that isn't funded yet.
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+
+	// Node 0 funds 100,000 sats and pushes 90,000 to node 1.
+	const NODE_0_BALANCE_SAT: u64 = 10_000;
+	let channel_id =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 90_000_000).2;
+	let channel_type = nodes[0].node.list_channels()[0].channel_type.clone().unwrap();
+	assert_eq!(channel_type, ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies());
+	assert!(nodes[0].node.list_channels()[0].splice_balance_floor.is_some());
+
+	// The lowest feerate at which node 0 can't pay for a commitment with one more HTLC; at it,
+	// it can still pay for the current one, so the channel's balances are not overdrawn.
+	let after_anchors_sat = NODE_0_BALANCE_SAT - ANCHOR_OUTPUT_VALUE_SATOSHI * 2;
+	let mut feerate = FEERATE_FLOOR_SATS_PER_KW;
+	while chan_utils::commit_tx_fee_sat(feerate, 1, &channel_type) <= after_anchors_sat {
+		feerate += 1;
+	}
+	assert!(chan_utils::commit_tx_fee_sat(feerate, 0, &channel_type) <= after_anchors_sat);
+	for (node, peer) in [(&nodes[0], &nodes[1]), (&nodes[1], &nodes[0])] {
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(node, peer, per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().feerate_per_kw = feerate;
+	}
+	for node in &nodes[0..2] {
+		let details = node.node.list_channels()[0].clone();
+		assert_eq!(details.feerate_sat_per_1000_weight, Some(feerate));
+		assert_eq!(details.splice_balance_floor, None);
+	}
+
+	// A channel not funded yet: opened and accepted, no funding transaction.
+	exchange_open_accept_chan(&nodes[2], &nodes[3], 100_000, 0);
+	let _ = get_event!(nodes[2], Event::FundingGenerationReady);
+	for node in &nodes[2..4] {
+		let details = node.node.list_channels();
+		assert_eq!(details.len(), 1);
+		assert_eq!(details[0].splice_balance_floor, None);
+	}
+}
+
 /// The reserve the liquidity tests' G3 edge test puts the buyer under.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
