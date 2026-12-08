@@ -543,8 +543,11 @@ pub fn fees(
 /// records differ only in [`Self::is_buyer`]. Only [`Self::new`] builds one, and it computes
 /// [`Self::fees`] with [`fees`], so a record's fee always matches its inputs.
 ///
-/// Blocknil patch (bLIP-36 stage G, step G1; infra `docs/notes/blip36-stage-g-design.md` §5).
-/// Kept with the round under negotiation and never written: nothing moves a balance on it yet.
+/// Blocknil patch (bLIP-36 stage G, steps G1 and G2; infra `docs/notes/blip36-stage-g-design.md`
+/// §5 and §6). Kept with the round under negotiation, then with the splice candidate the round
+/// produced, and written with them: bLIP-36 (line 227) has the buyer "MUST persist the liquidity
+/// fees owed for this funding transaction", and the seller needs it after a restart to refuse a
+/// replacement of the purchase (G5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiquidityPurchase {
 	is_buyer: bool,
@@ -632,6 +635,54 @@ impl LiquidityPurchase {
 			},
 			PaymentDetails::FromFutureHtlc { .. } | PaymentDetails::Unknown { .. } => 0,
 		}
+	}
+}
+
+/// Blocknil patch (bLIP-36 G2): a purchase is written as a TLV stream of its fields, the fee
+/// included: the fee is the one agreed when the round was, and it is never computed again
+/// to stand in for it.
+impl Writeable for LiquidityPurchase {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		write_tlv_fields!(w, {
+			(0, self.is_buyer, required),
+			(2, self.request, required),
+			(4, self.seller_contribution_sats, required),
+			(6, self.funding_feerate_per_kw, required),
+			(8, self.fees.mining_sat, required),
+			(10, self.fees.service_sat, required),
+		});
+		Ok(())
+	}
+}
+
+/// Blocknil patch (bLIP-36 G2): read back through [`LiquidityPurchase::new`], so that a record
+/// read is one `new` accepts, and refused if the fee written is not the one `new` computes from
+/// the fields written. The two can differ only if what was written was damaged, or if `fees`
+/// changed, which its frozen formula forbids (`fees_fixed_table`); in either case the record
+/// can't be trusted, and a channel that holds it is not read.
+impl Readable for LiquidityPurchase {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		_init_and_read_len_prefixed_tlv_fields!(r, {
+			(0, is_buyer, required),
+			(2, request, required),
+			(4, seller_contribution_sats, required),
+			(6, funding_feerate_per_kw, required),
+			(8, mining_sat, required),
+			(10, service_sat, required),
+		});
+		let purchase = Self::new(
+			is_buyer.0.unwrap(),
+			request.0.unwrap(),
+			seller_contribution_sats.0.unwrap(),
+			funding_feerate_per_kw.0.unwrap(),
+		)
+		.map_err(|()| DecodeError::InvalidValue)?;
+		let written =
+			Fees { mining_sat: mining_sat.0.unwrap(), service_sat: service_sat.0.unwrap() };
+		if purchase.fees != written {
+			return Err(DecodeError::InvalidValue);
+		}
+		Ok(purchase)
 	}
 }
 
@@ -1398,5 +1449,48 @@ mod tests {
 			assert_eq!(buyer.fee_shift_msat(), -seller_gets_msat, "type {}", payment_type);
 			assert_eq!(seller.fee_shift_msat(), seller_gets_msat, "type {}", payment_type);
 		}
+	}
+
+	#[test]
+	fn liquidity_purchase_round_trips_and_refuses_a_fee_not_its_own() {
+		// G2: a record is written with its fee and read back equal, for both sides and every
+		// payment type. A record whose written fee is not the one its fields give, or whose
+		// fields `new` refuses, is not read.
+		let types = [
+			PaymentDetails::FromChannelBalance,
+			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: hashes() },
+			PaymentDetails::FromFutureHtlc { payment_hashes: hashes() },
+		];
+		for payment_details in types {
+			for is_buyer in [true, false] {
+				let request = purchase_request(payment_details.clone());
+				let purchase = LiquidityPurchase::new(is_buyer, request, 200_000, 253).unwrap();
+				assert_round_trip(&purchase.encode(), &purchase);
+			}
+		}
+		let request = purchase_request(PaymentDetails::FromFutureHtlc { payment_hashes: hashes() });
+		let purchase = LiquidityPurchase::new(false, request.clone(), 200_000, 253).unwrap();
+		let write = |mining_sat: u64, service_sat: u64, seller_contribution_sats: u64| {
+			let mut bytes = Vec::new();
+			let mut write_fields = |w: &mut Vec<u8>| -> Result<(), io::Error> {
+				write_tlv_fields!(w, {
+					(0, false, required),
+					(2, request, required),
+					(4, seller_contribution_sats, required),
+					(6, 253u32, required),
+					(8, mining_sat, required),
+					(10, service_sat, required),
+				});
+				Ok(())
+			};
+			write_fields(&mut bytes).unwrap();
+			bytes
+		};
+		assert_eq!(write(169, 500, 200_000), purchase.encode());
+		for bytes in [write(169, 501, 200_000), write(170, 500, 200_000)] {
+			assert_eq!(read_fails::<LiquidityPurchase>(&bytes), DecodeError::InvalidValue);
+		}
+		let too_much = write(169, 500, MAX_MONEY_SAT + 1);
+		assert_eq!(read_fails::<LiquidityPurchase>(&too_much), DecodeError::InvalidValue);
 	}
 }
