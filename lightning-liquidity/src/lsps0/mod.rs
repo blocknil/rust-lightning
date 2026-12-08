@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod event;
+pub mod extension;
 pub mod msgs;
 pub mod ser;
 pub mod service;
