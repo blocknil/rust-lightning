@@ -67,6 +67,7 @@ use crate::ln::interactivetxs::{
 	AbortReason, HandleTxCompleteValue, InteractiveTxConstructor, InteractiveTxConstructorArgs,
 	InteractiveTxMessageSend, InteractiveTxSigningSession, SharedOwnedInput, SharedOwnedOutput,
 };
+use crate::ln::liquidity_ads::{FundingRate, RequestFunds, WillFund, WillFundRates};
 use crate::ln::msgs;
 use crate::ln::msgs::{ClosingSigned, ClosingSignedFeeRange, DecodeError, OnionErrorPacket};
 use crate::ln::onion_utils::{
@@ -3324,6 +3325,7 @@ impl FundingNegotiation {
 		holder_node_id: &PublicKey, our_funding_contribution: SignedAmount,
 		prev_funding_input: SharedOwnedInput, locktime: u32, feerate_sat_per_1000_weight: u32,
 		our_funding_inputs: Vec<ConfirmedUtxo>, our_funding_outputs: Vec<TxOut>,
+		is_liquidity_purchase: bool,
 	) -> FundingNegotiation {
 		let funding_negotiation_context = FundingNegotiationContext {
 			is_initiator: false,
@@ -3333,6 +3335,7 @@ impl FundingNegotiation {
 			shared_funding_input: Some(prev_funding_input),
 			our_funding_inputs,
 			our_funding_outputs,
+			is_liquidity_purchase,
 		};
 
 		let (interactive_tx_constructor, first_message) = funding_negotiation_context
@@ -7373,6 +7376,10 @@ pub(super) struct FundingNegotiationContext {
 	/// The funding outputs we will be contributing to the channel.
 	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
 	pub our_funding_outputs: Vec<TxOut>,
+	/// Blocknil patch (bLIP-36 2/6): whether this round is a purchase of liquidity: the
+	/// initiator asked for funds with liquidity ads' `request_funding` and the acceptor sells
+	/// them. Not persisted with the round.
+	pub is_liquidity_purchase: bool,
 }
 
 impl FundingNegotiationContext {
@@ -7412,6 +7419,10 @@ impl FundingNegotiationContext {
 				funding.value_to_self_msat / 1000,
 			),
 			outputs_to_contribute: self.our_funding_outputs,
+			// Blocknil patch (bLIP-36 2/6): as the seller in a purchase we take no input of
+			// the buyer's but the shared one, the rule `accept_funding_request` applies to the
+			// buyer's stated contribution, enforced here on what the buyer then adds.
+			counterparty_adds_shared_input_only: self.is_liquidity_purchase && !self.is_initiator,
 		};
 		if self.is_initiator {
 			InteractiveTxConstructor::new_for_outbound(constructor_args)
@@ -7472,12 +7483,29 @@ pub(super) struct PendingFundingRequest {
 	/// earlier request on the channel (one dropped at a disconnect, or one whose event is
 	/// replayed after a restart) can't be taken as the answer to this one. Random, not a
 	/// counter: nothing here is persisted, and a counter would start again after a restart.
-	#[allow(dead_code)] // Read by the answer, which is not built yet.
 	request_id: [u8; 32],
 	/// The message, kept whole: the answer carries on from it as `splice_init` handling does for
 	/// a splice with no request.
-	#[allow(dead_code)] // Read by the answer, which is not built yet.
 	splice_init: msgs::SpliceInit,
+}
+
+impl PendingFundingRequest {
+	/// What the counterparty asked for.
+	fn request(&self) -> &RequestFunds {
+		self.splice_init
+			.request_funding
+			.as_ref()
+			.expect("only a splice_init with a request is kept")
+	}
+}
+
+/// Blocknil patch (bLIP-36 2/6): why [`FundedChannel::accept_funding_request`] refused. The
+/// request, if there is one, is left as it was.
+pub(super) struct FundingRequestRefusal {
+	/// What was wrong, for the caller.
+	pub reason: String,
+	/// The contribution the caller handed in, unused, so what it reserved can be released.
+	pub contribution: FundingContribution,
 }
 
 /// What [`FundedChannel::splice_init`] did with a `splice_init` it accepted.
@@ -14503,6 +14531,48 @@ where
 		let our_funding_contribution = queued_net_value.unwrap_or(SignedAmount::ZERO);
 		let their_funding_contribution = SignedAmount::from_sat(msg.funding_contribution_satoshis);
 
+		let splice_funding = self
+			.validate_splice_contributions(
+				our_funding_contribution,
+				their_funding_contribution,
+				msg.funding_pubkey,
+				self.holder_pubkeys_for_splice(),
+				min_funding_satoshis,
+			)
+			.map_err(|e| {
+				self.quiescent_negotiation_err(ChannelError::Abort(
+					AbortReason::InvalidContribution(e),
+				))
+			})?;
+
+		// Adjust for the feerate and clone so we can store it for future RBF re-use.
+		let adjusted_contribution = if queued_net_value.is_some() {
+			let adjusted_contribution = self
+				.take_queued_funding_contribution()
+				.expect("queued_funding_contribution was Some")
+				.for_acceptor_at_feerate(feerate, holder_balance.unwrap())
+				.expect("feerate compatibility already checked");
+			Some(adjusted_contribution)
+		} else {
+			None
+		};
+
+		// A splice with no funding request, or on a node that doesn't sell liquidity.
+		let provide_funding = None;
+		Ok(SpliceInitResponse::Ack(self.start_splice_as_acceptor(
+			msg,
+			splice_funding,
+			our_funding_contribution,
+			adjusted_contribution,
+			provide_funding,
+			entropy_source,
+			holder_node_id,
+			logger,
+		)))
+	}
+
+	/// Our funding pubkeys for a splice of the current funding.
+	fn holder_pubkeys_for_splice(&self) -> ChannelPublicKeys {
 		// Rotate the pubkeys using the prev_funding_txid as a tweak
 		let prev_funding_txid = self.funding.get_funding_txid();
 		let funding_pubkey = match prev_funding_txid {
@@ -14517,34 +14587,25 @@ where
 		};
 		let mut holder_pubkeys = self.funding.get_holder_pubkeys().clone();
 		holder_pubkeys.funding_pubkey = funding_pubkey;
+		holder_pubkeys
+	}
 
-		let splice_funding = self
-			.validate_splice_contributions(
-				our_funding_contribution,
-				their_funding_contribution,
-				msg.funding_pubkey,
-				holder_pubkeys,
-				min_funding_satoshis,
-			)
-			.map_err(|e| {
-				self.quiescent_negotiation_err(ChannelError::Abort(
-					AbortReason::InvalidContribution(e),
-				))
-			})?;
-
-		// Adjust for the feerate and clone so we can store it for future RBF re-use.
-		let (adjusted_contribution, our_funding_inputs, our_funding_outputs) =
-			if queued_net_value.is_some() {
-				let adjusted_contribution = self
-					.take_queued_funding_contribution()
-					.expect("queued_funding_contribution was Some")
-					.for_acceptor_at_feerate(feerate, holder_balance.unwrap())
-					.expect("feerate compatibility already checked");
-				let (inputs, outputs) = adjusted_contribution.clone().into_tx_parts();
-				(Some(adjusted_contribution), inputs, outputs)
-			} else {
-				(None, Default::default(), Default::default())
-			};
+	/// Starts the negotiation of a splice the counterparty initiated with `msg`, once its and
+	/// our contributions are validated into `splice_funding`, and returns our `splice_ack`.
+	///
+	/// `contribution` is our part of the round, already adjusted to the initiator's feerate,
+	/// with `our_funding_contribution` its net value (zero with no part of ours).
+	/// `provide_funding` is set when the round is a purchase of the funds we add.
+	fn start_splice_as_acceptor<ES: EntropySource, L: Logger>(
+		&mut self, msg: &msgs::SpliceInit, splice_funding: FundingScope,
+		our_funding_contribution: SignedAmount, contribution: Option<FundingContribution>,
+		provide_funding: Option<WillFund>, entropy_source: &ES, holder_node_id: &PublicKey,
+		logger: &L,
+	) -> msgs::SpliceAck {
+		let (our_funding_inputs, our_funding_outputs) = contribution
+			.as_ref()
+			.map(|contribution| contribution.clone().into_tx_parts())
+			.unwrap_or_default();
 
 		log_info!(
 			logger,
@@ -14567,24 +14628,269 @@ where
 			msg.funding_feerate_per_kw,
 			our_funding_inputs,
 			our_funding_outputs,
+			provide_funding.is_some(),
 		);
 		self.pending_splice = Some(PendingFunding {
 			funding_negotiation: Some(funding_negotiation),
-			negotiation_contribution: adjusted_contribution,
+			negotiation_contribution: contribution,
 			negotiated_candidates: Vec::new(),
 			received_funding_txid: None,
 			sent_funding_txid: None,
 			last_funding_feerate_sat_per_1000_weight: None,
 		});
 
-		Ok(SpliceInitResponse::Ack(msgs::SpliceAck {
+		msgs::SpliceAck {
 			channel_id: self.context.channel_id,
 			funding_contribution_satoshis: our_funding_contribution.to_sat(),
 			funding_pubkey: new_funding_pubkey,
 			require_confirmed_inputs: None,
-			// A splice with no funding request, or on a node that doesn't sell liquidity.
-			provide_funding: None,
-		}))
+			provide_funding,
+		}
+	}
+
+	/// Blocknil patch (bLIP-36 2/6): accepts the funding request named by `request_id`, selling
+	/// the counterparty the funds `contribution` adds: starts the splice the counterparty
+	/// asked for with `contribution` as our part and returns our `splice_ack`, which carries
+	/// liquidity ads' `will_fund` signed by `sign_purchase`.
+	///
+	/// Liquidity ads: a seller rejects a rate it doesn't offer and a payment type it doesn't
+	/// support; otherwise its answer carries `will_fund` with the rate received, the funding
+	/// script and its signature, and funds more than zero. `our_rates` are the rates we
+	/// advertise.
+	///
+	/// Every refusal leaves the channel as it was, the request still waiting for an answer.
+	pub(super) fn accept_funding_request<ES: EntropySource, L: Logger, S>(
+		&mut self, request_id: &[u8; 32], contribution: FundingContribution,
+		our_rates: Option<&WillFundRates>, sign_purchase: S, entropy_source: &ES,
+		holder_node_id: &PublicKey, min_funding_satoshis: u64, logger: &L,
+	) -> Result<msgs::SpliceAck, FundingRequestRefusal>
+	where
+		S: FnOnce(&FundingRate, &bitcoin::Script) -> Result<Signature, ()>,
+	{
+		// 1. The request this answer is for is the one waiting. It isn't if there is none (it
+		// was never made, or was dropped at a disconnect or a restart, as for an event replayed
+		// after one), or if the one waiting is a later request on the same channel.
+		let pending_request_id =
+			self.pending_funding_request.as_ref().map(|request| &request.request_id);
+		if pending_request_id != Some(request_id) {
+			let reason = if pending_request_id.is_none() {
+				format!("Channel {} has no funding request pending", self.context.channel_id())
+			} else {
+				format!(
+					"Channel {} has another funding request pending than the one accepted",
+					self.context.channel_id(),
+				)
+			};
+			return Err(FundingRequestRefusal { reason, contribution });
+		}
+
+		// The request is taken out for the checks, which include the ones made when its
+		// `splice_init` arrived, and put back if any of them refuses.
+		let pending_request = self.pending_funding_request.take().expect("checked above");
+		let result = self.start_purchase_splice(
+			&pending_request,
+			contribution,
+			our_rates,
+			sign_purchase,
+			entropy_source,
+			holder_node_id,
+			min_funding_satoshis,
+			logger,
+		);
+		if result.is_err() {
+			self.pending_funding_request = Some(pending_request);
+		}
+		result
+	}
+
+	/// The checks of [`Self::accept_funding_request`] past the first, and the start of the
+	/// splice. Nothing is changed before the last check has passed.
+	fn start_purchase_splice<ES: EntropySource, L: Logger, S>(
+		&mut self, pending_request: &PendingFundingRequest, contribution: FundingContribution,
+		our_rates: Option<&WillFundRates>, sign_purchase: S, entropy_source: &ES,
+		holder_node_id: &PublicKey, min_funding_satoshis: u64, logger: &L,
+	) -> Result<msgs::SpliceAck, FundingRequestRefusal>
+	where
+		S: FnOnce(&FundingRate, &bitcoin::Script) -> Result<Signature, ()>,
+	{
+		debug_assert!(contribution.is_splice());
+		macro_rules! refuse {
+			($($arg: tt)*) => {
+				return Err(FundingRequestRefusal { reason: format!($($arg)*), contribution })
+			};
+		}
+		let channel_id = self.context.channel_id();
+		let msg = &pending_request.splice_init;
+		let request = pending_request.request();
+		let rate = &request.funding_rate;
+
+		// The checks made when `splice_init` arrived, made again now: the channel may have
+		// changed while the request waited.
+		if let Err(e) = self.validate_splice_init(msg) {
+			refuse!("Channel {} can no longer be spliced: {:?}", channel_id, e);
+		}
+
+		// 2. Liquidity ads: a seller MUST reject a rate it doesn't offer. Compared field for
+		// field with the rates we advertise.
+		let our_rates = match our_rates {
+			Some(our_rates) if our_rates.funding_rates.contains(rate) => our_rates,
+			_ => refuse!("Channel {} funding request names a rate we don't offer", channel_id),
+		};
+
+		// 3. Liquidity ads: a seller MUST reject a payment type it doesn't support: one we
+		// don't advertise, or one we don't know.
+		let supported = request
+			.payment_details
+			.known_payment_type()
+			.is_some_and(|payment_type| our_rates.payment_types.supports(payment_type));
+		if !supported {
+			refuse!(
+				"Channel {} funding request names a payment type ({}) we don't offer",
+				channel_id,
+				request.payment_details.payment_type(),
+			);
+		}
+
+		// 4. Liquidity ads: a seller that is paid for its funds MUST fund more than zero. And
+		// the amount is one the rate is offered for. The sign is checked before any amount is
+		// converted. This is the value of the contribution as handed in; its value at the
+		// buyer's feerate, which is what `splice_ack` carries, is held to the same below.
+		if let Err(reason) = Self::check_sold_funding(channel_id, contribution.net_value(), rate) {
+			refuse!("{}", reason);
+		}
+
+		// 5. A buyer that adds value to the channel itself is refused. A buyer who adds value
+		// adds an input, and an input that isn't ours makes this a splice we wait
+		// confirmations for, while the payment the funds are bought for times out.
+		//
+		// A MUST not met: bLIP-36 has the seller answer a valid request with
+		// `provide_funding` (line 163, through line 187), whatever the buyer adds. Kept until
+		// stage G (Esra, 2026-12-08, stage F design §10 R): a buyer with coins to add can pay
+		// with payment type 130 then.
+		if msg.funding_contribution_satoshis > 0 {
+			refuse!(
+				"Channel {} funding request comes with a contribution of the buyer's own ({} sats)",
+				channel_id,
+				msg.funding_contribution_satoshis,
+			);
+		}
+
+		// 6. The buyer's feerate is one the contribution accepts: at least the feerate it was
+		// built at, the seller's floor, and not so far above its maximum that our fee would
+		// pass what the contribution set aside.
+		let feerate = FeeRate::from_sat_per_kwu(msg.funding_feerate_per_kw as u64);
+		let holder_balance = match self.get_next_splice_out_maximum(&self.funding) {
+			Ok(holder_balance) => holder_balance,
+			Err(e) => refuse!("Channel {} cannot be spliced at this time: {}", channel_id, e),
+		};
+		let our_funding_contribution =
+			match contribution.net_value_for_acceptor_at_feerate(feerate, holder_balance) {
+				Ok(net_value) => net_value,
+				Err(FeeRateAdjustmentError::FeeRateTooLow { min_feerate, .. }) => refuse!(
+					"Channel {} funding request's feerate ({}) is below the contribution's ({})",
+					channel_id,
+					feerate,
+					min_feerate,
+				),
+				Err(e) => refuse!(
+					"Channel {} funding request's feerate ({}) does not suit the contribution: {}",
+					channel_id,
+					feerate,
+					e,
+				),
+			};
+		// 4 again, for the value at the buyer's feerate: what we tell the buyer we fund.
+		if let Err(reason) = Self::check_sold_funding(channel_id, our_funding_contribution, rate) {
+			refuse!("{}", reason);
+		}
+
+		// 7. As for any splice: a contribution of ours that is queued would be left behind a
+		// round that includes another; the contribution was built for the channel's current
+		// funding; and the two contributions leave both sides their reserves.
+		if self.quiescent_action.is_some() {
+			refuse!("Channel {} has a contribution of ours waiting to be negotiated", channel_id,);
+		}
+		let funding_outpoint = self
+			.funding
+			.get_funding_txo()
+			.expect("funding_txo should be set")
+			.into_bitcoin_outpoint();
+		// No splice is pending (checked with `splice_init`'s checks above), so the
+		// contribution may record nothing as committed to another attempt.
+		if contribution.is_stale(funding_outpoint, &[], &[]) {
+			refuse!(
+				"Channel {} contribution was not built for the channel's current funding",
+				channel_id,
+			);
+		}
+		let splice_funding = match self.validate_splice_contributions(
+			our_funding_contribution,
+			SignedAmount::from_sat(msg.funding_contribution_satoshis),
+			msg.funding_pubkey,
+			self.holder_pubkeys_for_splice(),
+			min_funding_satoshis,
+		) {
+			Ok(splice_funding) => splice_funding,
+			Err(e) => refuse!("Channel {} cannot be spliced as requested: {}", channel_id, e),
+		};
+
+		// Liquidity ads: `will_fund` carries the rate received, the script of the new funding
+		// output, and our signature over both. The signer is given the rate and the script,
+		// never a digest. A signer that can't sign now refuses; there is no waiting for it.
+		let funding_script = splice_funding.get_funding_redeemscript().to_p2wsh();
+		let signature = match sign_purchase(rate, funding_script.as_script()) {
+			Ok(signature) => signature,
+			Err(()) => refuse!("Channel {} funding purchase could not be signed", channel_id),
+		};
+		let provide_funding = WillFund { funding_rate: *rate, funding_script, signature };
+
+		// From here nothing fails.
+		let contribution = contribution
+			.for_acceptor_at_feerate(feerate, holder_balance)
+			.expect("feerate compatibility already checked");
+		debug_assert_eq!(contribution.net_value(), our_funding_contribution);
+		log_info!(
+			logger,
+			"Accepting funding request for channel {}: selling {} sats of {} requested",
+			channel_id,
+			our_funding_contribution.to_sat(),
+			request.requested_sats,
+		);
+		Ok(self.start_splice_as_acceptor(
+			msg,
+			splice_funding,
+			our_funding_contribution,
+			Some(contribution),
+			Some(provide_funding),
+			entropy_source,
+			holder_node_id,
+			logger,
+		))
+	}
+
+	/// Liquidity ads' rule for the funds a seller is paid for, and the rate's own range:
+	/// `value` is above zero and within the rate's minimum and maximum funding amounts.
+	fn check_sold_funding(
+		channel_id: ChannelId, value: SignedAmount, rate: &FundingRate,
+	) -> Result<(), String> {
+		// The sign first: only a positive value is converted.
+		if value <= SignedAmount::ZERO {
+			return Err(format!(
+				"Channel {} contribution sells no funds: its value is {} sats",
+				channel_id,
+				value.to_sat(),
+			));
+		}
+		let value_sat = value.unsigned_abs().to_sat();
+		if value_sat < rate.min_funding_amount_sat as u64
+			|| value_sat > rate.max_funding_amount_sat as u64
+		{
+			return Err(format!(
+				"Channel {} contribution of {} sats is outside the rate's range of {} to {} sats",
+				channel_id, value_sat, rate.min_funding_amount_sat, rate.max_funding_amount_sat,
+			));
+		}
+		Ok(())
 	}
 
 	/// Checks during handling tx_init_rbf for an existing splice
@@ -14793,6 +15099,7 @@ where
 			msg.feerate_sat_per_1000_weight,
 			our_funding_inputs,
 			our_funding_outputs,
+			false,
 		);
 		let pending_splice = self.pending_splice.as_mut().expect("pending_splice should exist");
 		pending_splice.funding_negotiation = Some(funding_negotiation);
@@ -15952,6 +16259,7 @@ where
 						shared_funding_input: Some(prev_funding_input),
 						our_funding_inputs,
 						our_funding_outputs,
+						is_liquidity_purchase: false,
 					};
 
 					if self.pending_splice.is_some() {
@@ -16898,6 +17206,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			shared_funding_input: None,
 			our_funding_inputs: funding_inputs,
 			our_funding_outputs: Vec::new(),
+			is_liquidity_purchase: false,
 		};
 		let chan = Self {
 			funding,
@@ -17052,6 +17361,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			shared_funding_input: None,
 			our_funding_inputs: our_funding_inputs.clone(),
 			our_funding_outputs: Vec::new(),
+			is_liquidity_purchase: false,
 		};
 		let shared_funding_output = TxOut {
 			value: Amount::from_sat(funding.get_value_satoshis()),
@@ -17070,6 +17380,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 				shared_funding_input: None,
 				shared_funding_output: SharedOwnedOutput::new(shared_funding_output, our_funding_contribution_sats),
 				outputs_to_contribute: funding_negotiation_context.our_funding_outputs.clone(),
+				counterparty_adds_shared_input_only: false,
 			}
 		));
 

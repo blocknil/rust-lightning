@@ -7369,6 +7369,139 @@ impl<
 		result
 	}
 
+	/// Accepts a counterparty's request to add funds to the splice it started, for a fee
+	/// (liquidity ads, as bLIP-36 uses it on a splice): answers the request an
+	/// [`Event::SpliceFundingRequested`] reported with `splice_ack`, carrying our signed
+	/// `will_fund`, and starts the splice with `contribution` as our part.
+	///
+	/// `request_id` is the event's. `contribution` is built from a [`FundingTemplate`] obtained
+	/// with [`ChannelManager::splice_channel`] after the event, as for a splice of our own; its
+	/// feerate is the lowest we accept from the counterparty for this splice. From here the
+	/// splice goes on as any other: [`Event::FundingTransactionReadyForSigning`] follows, and a
+	/// failure is reported with [`Event::SpliceNegotiationFailed`].
+	///
+	/// What the counterparty pays is not checked or collected here: with payment type 128 the
+	/// fee is taken from the payments relayed once the funds are added, which is the caller's
+	/// to do. The caller also decides whether the request is one to accept at all (the amount,
+	/// the feerate's ceiling, the payments it names).
+	///
+	/// **A seller keeps the channel open.** Liquidity ads: the seller "MUST keep the channel
+	/// open for at least a month to honor the liquidity purchase". Nothing here enforces it: a
+	/// node that accepts a request must not close the channel on its own for a month after.
+	///
+	/// # Errors
+	///
+	/// Returns [`APIError::ChannelUnavailable`] when no funded channel with the given
+	/// `channel_id` exists with the given `counterparty_node_id`.
+	///
+	/// Returns [`APIError::APIMisuseError`] when the request is refused, in this order:
+	/// 1. no request is pending on the channel, or the one pending is not `request_id`'s: the
+	///    request was dropped at a disconnect or a restart (its event may be replayed after
+	///    one), or the counterparty has made another since;
+	/// 2. the request's rate is not one of the rates set with
+	///    [`ChannelManager::set_will_fund_rates`], field for field;
+	/// 3. its payment type is not among those rates' payment types, or is not known;
+	/// 4. the contribution's value is not above zero, or is outside the rate's minimum and
+	///    maximum funding amounts;
+	/// 5. the counterparty adds value of its own to the splice (it may add the shared input
+	///    only; an input of its own sent later aborts the splice);
+	/// 6. the counterparty's feerate is below the contribution's, or so far above its maximum
+	///    that our fee would pass the contribution's estimate;
+	/// 7. as for any splice: a contribution of ours is queued, the contribution was built for
+	///    another funding of the channel, or the two contributions break a reserve.
+	/// Also when the channel can no longer be spliced, or the node signer fails.
+	///
+	/// A refusal changes nothing: the request stays pending, to be accepted with another
+	/// contribution or rejected, until the counterparty is disconnected for the lack of an
+	/// answer. What the refused contribution holds is reported in an [`Event::DiscardFunding`],
+	/// as for [`ChannelManager::funding_contributed`].
+	///
+	/// Blocknil patch (bLIP-36 2/6).
+	pub fn accept_splice_funding_request(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, request_id: &[u8; 32],
+		contribution: FundingContribution,
+	) -> Result<(), APIError> {
+		let mut result = Ok(());
+		PersistenceNotifierGuard::optionally_notify(self, || {
+			// As in `funding_contributed`: the event is the only signal the caller gets to
+			// release what the contribution reserved, so the manager is persisted with it.
+			let push_discard_funding = |contribution: FundingContribution| -> NotifyOption {
+				let funding_info = contribution.unique_contributions().map(|(inputs, outputs)| {
+					FundingInfo::Contribution {
+						inputs,
+						outputs: outputs
+							.into_iter()
+							.map(|output| output.script_pubkey.clone())
+							.collect(),
+					}
+				});
+				if let Some(funding_info) = funding_info {
+					self.pending_events.lock().unwrap().push_back((
+						events::Event::DiscardFunding { channel_id: *channel_id, funding_info },
+						None,
+					));
+					NotifyOption::DoPersist
+				} else {
+					NotifyOption::SkipPersistNoEvents
+				}
+			};
+
+			let our_rates = self.will_fund_rates.read().unwrap().clone();
+			let per_peer_state = self.per_peer_state.read().unwrap();
+			let peer_state_mutex = match per_peer_state.get(counterparty_node_id) {
+				Some(peer_state_mutex) => peer_state_mutex,
+				None => {
+					result = Err(APIError::no_such_peer(counterparty_node_id));
+					return push_discard_funding(contribution);
+				},
+			};
+			let mut peer_state_lock = peer_state_mutex.lock().unwrap();
+			let peer_state = &mut *peer_state_lock;
+			let chan = match peer_state
+				.channel_by_id
+				.get_mut(channel_id)
+				.and_then(|channel| channel.as_funded_mut())
+			{
+				Some(chan) => chan,
+				None => {
+					result =
+						Err(APIError::no_such_channel_for_peer(channel_id, counterparty_node_id));
+					return push_discard_funding(contribution);
+				},
+			};
+
+			let logger = WithChannelContext::from(&self.logger, chan.context(), None);
+			match chan.accept_funding_request(
+				request_id,
+				contribution,
+				our_rates.as_ref(),
+				|funding_rate, funding_script| {
+					self.node_signer.sign_liquidity_ads_purchase(funding_rate, funding_script)
+				},
+				&self.entropy_source,
+				&self.get_our_node_id(),
+				self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
+				&&logger,
+			) {
+				Ok(splice_ack_msg) => {
+					peer_state.pending_msg_events.push(MessageSendEvent::SendSpliceAck {
+						node_id: *counterparty_node_id,
+						msg: splice_ack_msg,
+					});
+					// As when `splice_ack` answers `splice_init` at once: a round that is
+					// only being negotiated is not stored.
+					NotifyOption::SkipPersistHandleEvents
+				},
+				Err(refusal) => {
+					result = Err(APIError::APIMisuseError { err: refusal.reason });
+					push_discard_funding(refusal.contribution)
+				},
+			}
+		});
+
+		result
+	}
+
 	/// Handles a signed funding transaction generated by interactive transaction construction and
 	/// provided by the client. Should only be called in response to a [`FundingTransactionReadyForSigning`]
 	/// event.
