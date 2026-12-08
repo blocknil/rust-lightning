@@ -7426,6 +7426,14 @@ impl<
 	/// contribution with the highest feerate you would pay, and check the event's
 	/// `funding_feerate_per_kw` before accepting.
 	///
+	/// **A buyer that adds nothing is covered.** Blocknil patch (bLIP-36 4/6): a counterparty
+	/// that pays with type 128 may state a contribution of exactly zero (bLIP-36: the seller
+	/// "SHOULD allow the sender to contribute nothing"). It then pays no part of the on-chain
+	/// fee, and we pay for the whole transaction at its feerate: the fee `contribution` was
+	/// built with, taken at the counterparty's feerate, where for a counterparty that pays its
+	/// share we pay for our own inputs and outputs only. The difference is about 600 weight
+	/// units' fee, out of our change; the bound above on the feerate applies to it as well.
+	///
 	/// **The amount sold is the caller's too.** What `splice_ack` says we fund is the
 	/// contribution's value at the counterparty's feerate. It is held to the rate's range but
 	/// not compared with the amount requested: liquidity ads lets a seller fund less or more.

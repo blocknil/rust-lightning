@@ -472,6 +472,54 @@ impl FundingTemplate {
 		builder.build()
 	}
 
+	/// Creates a [`FundingContribution`] that adds nothing at all to a splice we start: no
+	/// input, no output, and no part of the on-chain fee.
+	///
+	/// Blocknil patch (bLIP-36 4/6): this is the contribution of a buyer of liquidity that
+	/// pays with `from_future_htlc` (type 128) and has no balance to pay its share of the fee
+	/// from, or would be left with less than its dust limit. bLIP-36: the seller "SHOULD allow
+	/// the sender to contribute nothing". The seller then pays for the whole transaction. A
+	/// counterparty that is not selling to us on those terms refuses a splice we contribute
+	/// nothing to, with a warning and a disconnect, so use it only for such a purchase; a buyer
+	/// that can pay its share uses [`FundingTemplate::fee_only`].
+	///
+	/// `feerate` is the feerate we propose for the splice transaction. It is also the
+	/// contribution's maximum: this contribution is never part of a splice someone else starts.
+	///
+	/// Like a fee-only contribution it is for one splice, started now: never queued behind a
+	/// pending splice, never merged into a splice the counterparty starts, never kept across a
+	/// disconnect, never used to replace a pending splice. It fails instead, as described for
+	/// [`FundingTemplate::fee_only`].
+	///
+	/// # Errors
+	///
+	/// Returns [`FundingContributionError::InvalidSpliceValue`] if this template is not for a
+	/// splice, if it is for an RBF attempt ([`FundingTemplate::min_rbf_feerate`] is set), or if
+	/// `feerate` is below the minimum relay feerate.
+	pub fn nothing(
+		self, feerate: FeeRate,
+	) -> Result<FundingContribution, FundingContributionError> {
+		let shared_input = match self.shared_input {
+			Some(shared_input) if self.min_rbf_feerate.is_none() => shared_input,
+			_ => return Err(FundingContributionError::InvalidSpliceValue),
+		};
+		if feerate < FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64) {
+			return Err(FundingContributionError::InvalidSpliceValue);
+		}
+		Ok(FundingContribution {
+			estimated_fee: Amount::ZERO,
+			inputs: Vec::new(),
+			outputs: Vec::new(),
+			change_output: None,
+			feerate,
+			max_feerate: feerate,
+			is_splice: true,
+			input_mode: None,
+			pending_components: None,
+			originating_funding_outpoint: shared_input.outpoint,
+		})
+	}
+
 	/// Creates a [`FundingContribution`] for an RBF (Replace-By-Fee) attempt on a pending splice.
 	///
 	/// This requires [`FundingTemplate::prior_contribution`] to be available. `feerate` overrides
@@ -1447,7 +1495,8 @@ impl FundingContribution {
 	}
 
 	/// Whether this contribution adds no input and no output of ours, and so only pays our share
-	/// of the fee from our channel balance (see [`FundingTemplate::fee_only`]).
+	/// of the fee from our channel balance (see [`FundingTemplate::fee_only`]), or pays nothing
+	/// at all (see [`FundingTemplate::nothing`]).
 	pub(super) fn is_fee_only(&self) -> bool {
 		self.is_splice
 			&& self.inputs.is_empty()

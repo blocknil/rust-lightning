@@ -3366,7 +3366,7 @@ impl FundingNegotiation {
 		holder_node_id: &PublicKey, our_funding_contribution: SignedAmount,
 		prev_funding_input: SharedOwnedInput, locktime: u32, feerate_sat_per_1000_weight: u32,
 		our_funding_inputs: Vec<ConfirmedUtxo>, our_funding_outputs: Vec<TxOut>,
-		is_liquidity_purchase: bool,
+		is_liquidity_purchase: bool, buyer_adds_nothing: bool,
 	) -> FundingNegotiation {
 		let funding_negotiation_context = FundingNegotiationContext {
 			is_initiator: false,
@@ -3377,6 +3377,7 @@ impl FundingNegotiation {
 			our_funding_inputs,
 			our_funding_outputs,
 			is_liquidity_purchase,
+			buyer_adds_nothing,
 		};
 
 		let (interactive_tx_constructor, first_message) = funding_negotiation_context
@@ -7465,6 +7466,10 @@ pub(super) struct FundingNegotiationContext {
 	/// initiator asked for funds with liquidity ads' `request_funding` and the acceptor sells
 	/// them. Not persisted with the round.
 	pub is_liquidity_purchase: bool,
+	/// Blocknil patch (bLIP-36 4/6): whether this round is a purchase whose buyer, the
+	/// initiator, contributes exactly nothing: no input, no output, and no part of the fee.
+	/// Only set with [`Self::is_liquidity_purchase`]. Not persisted with the round.
+	pub buyer_adds_nothing: bool,
 }
 
 impl FundingNegotiationContext {
@@ -7508,6 +7513,13 @@ impl FundingNegotiationContext {
 			// the buyer's but the shared one, the rule `accept_funding_request` applies to the
 			// buyer's stated contribution, enforced here on what the buyer then adds.
 			counterparty_adds_shared_input_only: self.is_liquidity_purchase && !self.is_initiator,
+			// Blocknil patch (bLIP-36 4/6): as the seller to a buyer that adds nothing we pay
+			// for the whole transaction, and check the whole transaction's fee in place of
+			// the buyer's share of it. A buyer that pays anything stays under the usual rule,
+			// so it pays its whole share: none can pay one sat and leave the rest to us.
+			whole_transaction_fee_rule: self.is_liquidity_purchase
+				&& self.buyer_adds_nothing
+				&& !self.is_initiator,
 		};
 		if self.is_initiator {
 			InteractiveTxConstructor::new_for_outbound(constructor_args)
@@ -14434,7 +14446,12 @@ where
 	}
 
 	/// Checks during handling splice_init
-	pub fn validate_splice_init(&self, msg: &msgs::SpliceInit) -> Result<(), ChannelError> {
+	///
+	/// `sells_liquidity` says whether we sell liquidity (we have rates set), which decides
+	/// whether an initiator may contribute nothing: see below.
+	pub fn validate_splice_init(
+		&self, msg: &msgs::SpliceInit, sells_liquidity: bool,
+	) -> Result<(), ChannelError> {
 		// - If it has received shutdown:
 		//   MUST send a warning and close the connection or send an error
 		//   and fail the channel.
@@ -14465,8 +14482,18 @@ where
 			)));
 		}
 
+		// Blocknil patch (bLIP-36 4/6): an initiator that contributes nothing is refused, with
+		// one exception: a buyer of liquidity that pays with type 128 (`from_future_htlc`),
+		// asking a node that sells. bLIP-36 (line 161, and line 187 for a splice): the seller
+		// "SHOULD allow the sender to contribute nothing", as such a buyer may have no balance
+		// to pay a fee from; it pays from the payment the funds are bought for. Any other zero
+		// (no request, a node that doesn't sell, another payment type) is refused as before.
+		let buys_with_future_htlc = sells_liquidity
+			&& msg.request_funding.as_ref().is_some_and(|request| {
+				matches!(request.payment_details, PaymentDetails::FromFutureHtlc { .. })
+			});
 		let their_funding_contribution = SignedAmount::from_sat(msg.funding_contribution_satoshis);
-		if their_funding_contribution == SignedAmount::ZERO {
+		if their_funding_contribution == SignedAmount::ZERO && !buys_with_future_htlc {
 			return Err(ChannelError::WarnAndDisconnect(format!(
 				"Channel {} cannot be spliced; they are the initiator, and their contribution is zero",
 				self.context.channel_id(),
@@ -14609,7 +14636,8 @@ where
 		&mut self, msg: &msgs::SpliceInit, sells_liquidity: bool, entropy_source: &ES,
 		holder_node_id: &PublicKey, min_funding_satoshis: u64, logger: &L,
 	) -> Result<SpliceInitResponse, InteractiveTxMsgError> {
-		self.validate_splice_init(msg).map_err(|e| self.quiescent_negotiation_err(e))?;
+		self.validate_splice_init(msg, sells_liquidity)
+			.map_err(|e| self.quiescent_negotiation_err(e))?;
 
 		// Blocknil patch (bLIP-36 1/6): a request to add funds is recorded, not answered.
 		// Liquidity ads ("When receiving `request_funds`") has the seller reject the request or
@@ -14747,6 +14775,9 @@ where
 			our_funding_inputs,
 			our_funding_outputs,
 			provide_funding.is_some(),
+			// Blocknil patch (bLIP-36 4/6): only a buyer of liquidity gets here with a
+			// contribution of zero (see `validate_splice_init`).
+			provide_funding.is_some() && msg.funding_contribution_satoshis == 0,
 		);
 		self.pending_splice = Some(PendingFunding {
 			funding_negotiation: Some(funding_negotiation),
@@ -14880,8 +14911,8 @@ where
 		let rate = &request.funding_rate;
 
 		// The checks made when `splice_init` arrived, made again now: the channel may have
-		// changed while the request waited.
-		if let Err(e) = self.validate_splice_init(msg) {
+		// changed while the request waited. A request is only kept by a node that sells.
+		if let Err(e) = self.validate_splice_init(msg, true) {
 			refuse!("Channel {} can no longer be spliced: {:?}", channel_id, e);
 		}
 
@@ -14951,8 +14982,21 @@ where
 			Ok(holder_balance) => holder_balance,
 			Err(e) => refuse!("Channel {} cannot be spliced at this time: {}", channel_id, e),
 		};
+		// Blocknil patch (bLIP-36 4/6): we cover a buyer that adds nothing. A contribution's
+		// fee is estimated as an initiator's (its own inputs and outputs, and the common
+		// fields, the shared input and the shared output), and as the acceptor we would pay
+		// for our own inputs and outputs only, the buyer paying the rest. A buyer whose
+		// contribution is exactly zero pays nothing, so there we keep the initiator's fee: the
+		// transaction is at the feerate agreed, and the difference comes out of our change, or
+		// the accept is refused. A buyer that contributes anything else pays its whole share.
+		let buyer_adds_nothing = msg.funding_contribution_satoshis == 0;
+		let net_value_at_feerate = if buyer_adds_nothing {
+			contribution.net_value_for_initiator_at_feerate(feerate, holder_balance)
+		} else {
+			contribution.net_value_for_acceptor_at_feerate(feerate, holder_balance)
+		};
 		let our_funding_contribution =
-			match contribution.net_value_for_acceptor_at_feerate(feerate, holder_balance) {
+			match net_value_at_feerate {
 				Ok(net_value) => net_value,
 				Err(FeeRateAdjustmentError::FeeRateTooLow { min_feerate, .. }) => refuse!(
 					"Channel {} funding request's feerate ({}) is below the contribution's ({})",
@@ -15027,9 +15071,12 @@ where
 		let provide_funding = WillFund { funding_rate: *rate, funding_script, signature };
 
 		// From here nothing fails.
-		let contribution = contribution
-			.for_acceptor_at_feerate(feerate, holder_balance)
-			.expect("feerate compatibility already checked");
+		let contribution = if buyer_adds_nothing {
+			contribution.for_initiator_at_feerate(feerate, holder_balance)
+		} else {
+			contribution.for_acceptor_at_feerate(feerate, holder_balance)
+		}
+		.expect("feerate compatibility already checked");
 		debug_assert_eq!(contribution.net_value(), our_funding_contribution);
 		log_info!(
 			logger,
@@ -15289,6 +15336,7 @@ where
 			// channel with a zero-conf splice setting never replaces a splice, which a seller's
 			// channels have. Stage G closes it: G2 keeps the purchase with the candidate, G5
 			// makes the check.
+			false,
 			false,
 		);
 		let pending_splice = self.pending_splice.as_mut().expect("pending_splice should exist");
@@ -16450,6 +16498,7 @@ where
 						our_funding_inputs,
 						our_funding_outputs,
 						is_liquidity_purchase: false,
+						buyer_adds_nothing: false,
 					};
 
 					if self.pending_splice.is_some() {
@@ -17408,6 +17457,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			our_funding_inputs: funding_inputs,
 			our_funding_outputs: Vec::new(),
 			is_liquidity_purchase: false,
+			buyer_adds_nothing: false,
 		};
 		let chan = Self {
 			funding,
@@ -17563,6 +17613,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 			our_funding_inputs: our_funding_inputs.clone(),
 			our_funding_outputs: Vec::new(),
 			is_liquidity_purchase: false,
+			buyer_adds_nothing: false,
 		};
 		let shared_funding_output = TxOut {
 			value: Amount::from_sat(funding.get_value_satoshis()),
@@ -17582,6 +17633,7 @@ impl<SP: SignerProvider> PendingV2Channel<SP> {
 				shared_funding_output: SharedOwnedOutput::new(shared_funding_output, our_funding_contribution_sats),
 				outputs_to_contribute: funding_negotiation_context.our_funding_outputs.clone(),
 				counterparty_adds_shared_input_only: false,
+				whole_transaction_fee_rule: false,
 			}
 		));
 
