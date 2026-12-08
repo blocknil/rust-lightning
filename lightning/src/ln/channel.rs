@@ -3003,9 +3003,10 @@ impl FundingScope {
 			))?;
 
 		// Blocknil patch (bLIP-36 G4a): the liquidity fee of a purchase paid from the buyer's
-		// channel balance (bLIP-36 types 0 and 130) moves from the buyer's balance to the
-		// seller's in the new funding's commitments, as liquidity ads' `from_channel_balance`
-		// has it: the fee is "added to the seller's channel balance during the funding flow"
+		// channel balance (type 0, liquidity ads' own `from_channel_balance`, and type 130,
+		// bLIP-36's `from_channel_balance_for_future_htlc`) moves from the buyer's balance to the
+		// seller's in the new funding's commitments, as liquidity ads has it for type 0: the
+		// fee is "added to the seller's channel balance during the funding flow"
 		// (bolts#1153, 07-routing-gossip.md), here for a splice paid "from its channel
 		// balance" (bLIP-36 lines 78-81). It is the fee `liquidity_ads::fees()` computed, and
 		// the purchase record carries it as `fee_shift_msat`: negative for the buyer, positive
@@ -8213,6 +8214,25 @@ where
 			},
 			_ => None,
 		}
+	}
+
+	/// Blocknil patch (bLIP-36 G4a): [`Self::validate_splice_contributions`] on the channel's
+	/// keys and no minimum, for tests of a combination no purchase reaches: no contribution from
+	/// either side with a fee moving to us.
+	#[cfg(test)]
+	pub(crate) fn validate_splice_contributions_for_test(
+		&self, our_funding_contribution: SignedAmount, their_funding_contribution: SignedAmount,
+		fee_shift_msat: i64,
+	) -> Result<(), String> {
+		self.validate_splice_contributions(
+			our_funding_contribution,
+			their_funding_contribution,
+			*self.funding.counterparty_funding_pubkey(),
+			self.funding.get_holder_pubkeys().clone(),
+			0,
+			fee_shift_msat,
+		)
+		.map(|_| ())
 	}
 
 	/// Blocknil patch (bLIP-36 G1): sets the purchase of the round under negotiation, for tests
