@@ -80,6 +80,7 @@ impl TryFrom<LSPSMessage> for LSPS0Message {
 	fn try_from(message: LSPSMessage) -> Result<Self, Self::Error> {
 		match message {
 			LSPSMessage::Invalid(_) => Err(()),
+			LSPSMessage::MethodNotFound(_) => Err(()),
 			LSPSMessage::LSPS0(message) => Ok(message),
 			LSPSMessage::LSPS1(_) => Err(()),
 			LSPSMessage::LSPS2(_) => Err(()),
