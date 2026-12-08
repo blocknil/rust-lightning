@@ -20834,6 +20834,380 @@ fn test_liquidity_ads_can_buy_at_ldk_boundary() {
 	do_test_liquidity_ads_can_buy_at_ldk_boundary(false, false);
 }
 
+// bLIP-36 stage G, step G3: `ChannelDetails::splice_balance_floor`, each side's balance as a
+// splice of the channel's current funding would count it, read by `can_buy` on both sides.
+
+#[test]
+fn test_splice_balance_floor_same_on_both_nodes() {
+	// G3. With HTLCs committed both ways, each node's figure for itself is the other node's
+	// figure for it. The two nodes' dust limits differ, so two of the HTLCs are dust on one
+	// commitment and not on the other, and the funder's floor is the commitment with the larger
+	// fee. Checked against the figure worked out from the amounts.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
+	config.channel_config.max_dust_htlc_exposure =
+		crate::util::config::MaxDustHTLCExposure::FixedLimitMsat(50_000_000);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	// Node 0 opens and funds the channel; node 1's dust limit is 5,000 sats, node 0's 354.
+	const NODE_1_DUST_LIMIT_SAT: u64 = 5_000;
+	let _channel_id = open_liquidity_ads_channel(&nodes, NODE_1_DUST_LIMIT_SAT);
+	const NODE_1_BALANCE_SAT: u64 = 40_000;
+	send_payment(&nodes[0], &[&nodes[1]], NODE_1_BALANCE_SAT * 1000);
+
+	// Each figure is the other's before any HTLC is pending, too.
+	let floor_0 = nodes[0].node.list_channels()[0].splice_balance_floor.unwrap();
+	let floor_1 = nodes[1].node.list_channels()[0].splice_balance_floor.unwrap();
+	assert_eq!(floor_0.holder_msat, floor_1.counterparty_msat);
+	assert_eq!(floor_0.counterparty_msat, floor_1.holder_msat);
+	assert_eq!(floor_1.holder_msat, NODE_1_BALANCE_SAT * 1000);
+
+	// HTLCs committed both ways and not resolved: two from each node, one of each pair dust on
+	// node 1's commitment (under 5,000 sats) and not on node 0's (over 354).
+	let htlcs_0_to_1_sat = [8_000, 1_000];
+	let htlcs_1_to_0_sat = [6_000, 1_200];
+	let mut preimages = Vec::new();
+	for amount_sat in htlcs_0_to_1_sat {
+		preimages.push((0, route_payment(&nodes[0], &[&nodes[1]], amount_sat * 1000).0));
+	}
+	for amount_sat in htlcs_1_to_0_sat {
+		preimages.push((1, route_payment(&nodes[1], &[&nodes[0]], amount_sat * 1000).0));
+	}
+
+	let details_0 = nodes[0].node.list_channels()[0].clone();
+	let details_1 = nodes[1].node.list_channels()[0].clone();
+	assert_eq!(details_0.pending_outbound_htlcs.len(), 2);
+	assert_eq!(details_0.pending_inbound_htlcs.len(), 2);
+	let floor_0 = details_0.splice_balance_floor.unwrap();
+	let floor_1 = details_1.splice_balance_floor.unwrap();
+	assert_eq!(floor_0.holder_msat, floor_1.counterparty_msat);
+	assert_eq!(floor_0.counterparty_msat, floor_1.holder_msat);
+
+	// Node 1, which doesn't pay the commitment fee: its balance less what it offered.
+	let node_1_sat = NODE_1_BALANCE_SAT - htlcs_1_to_0_sat.iter().sum::<u64>();
+	assert_eq!(floor_1.holder_msat, node_1_sat * 1000);
+	// Node 0, the funder: also less the anchors and the fee of a commitment with one more HTLC.
+	// Its own commitment, with all four HTLCs over its dust limit, has the larger fee; node 1's
+	// has two.
+	let channel_type = details_0.channel_type.clone().unwrap();
+	assert_eq!(channel_type, ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies());
+	let feerate = details_0.feerate_sat_per_1000_weight.unwrap();
+	let node_0_sat = LIQUIDITY_ADS_CHANNEL_VALUE_SAT
+		- NODE_1_BALANCE_SAT
+		- htlcs_0_to_1_sat.iter().sum::<u64>()
+		- ANCHOR_OUTPUT_VALUE_SATOSHI * 2;
+	let fee_4_htlcs_sat = chan_utils::commit_tx_fee_sat(feerate, 4 + 1, &channel_type);
+	let fee_2_htlcs_sat = chan_utils::commit_tx_fee_sat(feerate, 2 + 1, &channel_type);
+	assert!(fee_4_htlcs_sat > fee_2_htlcs_sat);
+	assert_eq!(floor_0.holder_msat, (node_0_sat - fee_4_htlcs_sat) * 1000);
+
+	// The HTLCs resolve.
+	for (from, preimage) in preimages {
+		claim_payment(&nodes[from], &[&nodes[1 - from]], preimage);
+	}
+}
+
+#[test]
+fn test_splice_balance_floor_none_when_not_computable() {
+	// G3. The figure is `None` when LDK can't compute it: here the funder can pay the fee of the
+	// current commitment but not of one with one more HTLC, which the floor counts. And `None`
+	// for a channel that isn't funded yet.
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+
+	// Node 0 funds 100,000 sats and pushes 90,000 to node 1.
+	const NODE_0_BALANCE_SAT: u64 = 10_000;
+	let channel_id =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 90_000_000).2;
+	let channel_type = nodes[0].node.list_channels()[0].channel_type.clone().unwrap();
+	assert_eq!(channel_type, ChannelTypeFeatures::anchors_zero_htlc_fee_and_dependencies());
+	assert!(nodes[0].node.list_channels()[0].splice_balance_floor.is_some());
+
+	// The lowest feerate at which node 0 can't pay for a commitment with one more HTLC; at it,
+	// it can still pay for the current one, so the channel's balances are not overdrawn.
+	let after_anchors_sat = NODE_0_BALANCE_SAT - ANCHOR_OUTPUT_VALUE_SATOSHI * 2;
+	let mut feerate = FEERATE_FLOOR_SATS_PER_KW;
+	while chan_utils::commit_tx_fee_sat(feerate, 1, &channel_type) <= after_anchors_sat {
+		feerate += 1;
+	}
+	assert!(chan_utils::commit_tx_fee_sat(feerate, 0, &channel_type) <= after_anchors_sat);
+	for (node, peer) in [(&nodes[0], &nodes[1]), (&nodes[1], &nodes[0])] {
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan = get_channel_ref!(node, peer, per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().feerate_per_kw = feerate;
+	}
+	for node in &nodes[0..2] {
+		let details = node.node.list_channels()[0].clone();
+		assert_eq!(details.feerate_sat_per_1000_weight, Some(feerate));
+		assert_eq!(details.splice_balance_floor, None);
+	}
+
+	// A channel not funded yet: opened and accepted, no funding transaction.
+	exchange_open_accept_chan(&nodes[2], &nodes[3], 100_000, 0);
+	let _ = get_event!(nodes[2], Event::FundingGenerationReady);
+	for node in &nodes[2..4] {
+		let details = node.node.list_channels();
+		assert_eq!(details.len(), 1);
+		assert_eq!(details[0].splice_balance_floor, None);
+	}
+}
+
+/// The reserve the liquidity tests' G3 edge test puts the buyer under.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum G3ReserveBranch {
+	/// Zero: the reserve a provider gives a wallet.
+	Zero,
+	/// The buyer's dust limit, above 1% of the channel's value after the splice.
+	DustLimit,
+	/// 1% of the channel's value after the splice.
+	OnePercent,
+}
+
+/// Where a fee-only purchase was refused, if it was.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+enum G3Outcome {
+	/// The wallet's own LDK refused its fee-only contribution before any `splice_init`.
+	RefusedByWallet,
+	/// The seller's LDK refused to accept the request, for the reason given.
+	RefusedBySeller(String),
+	/// The seller accepted, and the wallet's own checks of its `splice_ack` passed (the request
+	/// met, its reserve on the real amounts): it went on with the transaction.
+	Accepted,
+}
+
+#[cfg(test)]
+struct G3Attempt {
+	channel_id: ChannelId,
+	outcome: G3Outcome,
+	/// `can_buy`'s answer, the same from the wallet's figure for itself and the seller's figure
+	/// for the wallet.
+	can_buy: bool,
+	/// The wallet's figure, in sats.
+	floor_sat: u64,
+	/// `can_buy`'s reserve: on the channel's value plus the amount requested.
+	reserve_sat: u64,
+	/// The reserve LDK checks: on the channel's real value after the splice, which is lower by
+	/// the wallet's share of the on-chain fee.
+	real_reserve_sat: u64,
+}
+
+/// The wallet (node 1) buys 50,000 sats from the provider (node 0) with a fee-only contribution,
+/// with HTLCs committed both ways, its figure set to `offset_sat` from `can_buy`'s edge. The fee
+/// is zero: before stage G4 none is moved inside the splice, so the buyer pays its on-chain share
+/// and keeps its reserve.
+#[cfg(test)]
+fn do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(
+	branch: G3ReserveBranch, offset_sat: i64,
+) -> G3Attempt {
+	use crate::ln::liquidity_ads::{can_buy, splice_reserve_sat};
+
+	let reserve = match branch {
+		G3ReserveBranch::Zero => Blip36Reserve::Zero,
+		G3ReserveBranch::DustLimit | G3ReserveBranch::OnePercent => Blip36Reserve::OnePercent,
+	};
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = blip36_config(reserve, 6, 6);
+	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
+		100;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	blip36_set_will_fund_rates(provider, wallet);
+	let channel_id = blip36_open_channel_with_reserve(&nodes, reserve, 40_000_000);
+
+	if branch == G3ReserveBranch::DustLimit {
+		// The wallet's dust limit, on both nodes' views, above 1% of 149,848 sats.
+		const WALLET_DUST_LIMIT_SAT: u64 = 2_000;
+		{
+			let per_peer_state_lock;
+			let mut peer_state_lock;
+			let chan = get_channel_ref!(
+				wallet,
+				provider,
+				per_peer_state_lock,
+				peer_state_lock,
+				channel_id
+			);
+			chan.context_mut().holder_dust_limit_satoshis = WALLET_DUST_LIMIT_SAT;
+		}
+		{
+			let per_peer_state_lock;
+			let mut peer_state_lock;
+			let chan = get_channel_ref!(
+				provider,
+				wallet,
+				per_peer_state_lock,
+				peer_state_lock,
+				channel_id
+			);
+			chan.context_mut().counterparty_dust_limit_satoshis = WALLET_DUST_LIMIT_SAT;
+		}
+	}
+
+	// HTLCs committed both ways, left pending: the wallet's lowers its figure.
+	const WALLET_HTLC_SAT: u64 = 10_000;
+	let _ = route_payment(wallet, &[provider], WALLET_HTLC_SAT * 1000);
+	let _ = route_payment(provider, &[wallet], 7_000 * 1000);
+
+	let request = blip36_request_funds();
+	let value_sat = wallet.node.list_channels()[0].channel_value_satoshis;
+	let post_value_sat = value_sat + request.requested_sats;
+	// The buyer's reserve, by its own node's fields and by the seller's.
+	let wallet_view = liquidity_ads_reserve_view(wallet, provider, channel_id);
+	let provider_view = liquidity_ads_reserve_view(provider, wallet, channel_id);
+	let reserve_of = |post_sat: u64| {
+		let from_buyer = splice_reserve_sat(post_sat, wallet_view.0, wallet_view.3 == 0).unwrap();
+		let from_seller =
+			splice_reserve_sat(post_sat, provider_view.1, provider_view.2 == 0).unwrap();
+		assert_eq!(from_buyer, from_seller);
+		from_buyer
+	};
+	let reserve_sat = reserve_of(post_value_sat);
+	let real_reserve_sat = reserve_of(post_value_sat - BLIP36_FEE_ONLY_SATS);
+	match branch {
+		G3ReserveBranch::Zero => assert_eq!(reserve_sat, 0),
+		G3ReserveBranch::DustLimit => assert_eq!(reserve_sat, 2_000),
+		G3ReserveBranch::OnePercent => assert_eq!(reserve_sat, post_value_sat / 100),
+	}
+
+	// The wallet's figure is its balance less the HTLC it offered (the provider pays the
+	// commitment fee). It pays the provider the difference to `can_buy`'s edge plus the offset.
+	let floor_sat = wallet.node.list_channels()[0].splice_balance_floor.unwrap().holder_msat / 1000;
+	assert_eq!(floor_sat, 40_000 - WALLET_HTLC_SAT);
+	let edge_sat = BLIP36_FEE_ONLY_SATS + reserve_sat;
+	let target_sat = (edge_sat as i64 + offset_sat) as u64;
+	send_payment(wallet, &[provider], (floor_sat - target_sat) * 1000);
+
+	// Each side's figure for the wallet, and `can_buy` from each.
+	let wallet_floor = wallet.node.list_channels()[0].splice_balance_floor.unwrap();
+	let provider_floor = provider.node.list_channels()[0].splice_balance_floor.unwrap();
+	assert_eq!(wallet_floor.holder_msat, target_sat * 1000);
+	assert_eq!(provider_floor.counterparty_msat, wallet_floor.holder_msat);
+	assert_eq!(provider_floor.holder_msat, wallet_floor.counterparty_msat);
+	let wallet_can_buy = can_buy(wallet_floor.holder_msat, 0, BLIP36_FEE_ONLY_SATS, reserve_sat);
+	let seller_can_buy =
+		can_buy(provider_floor.counterparty_msat, 0, BLIP36_FEE_ONLY_SATS, reserve_sat);
+	assert_eq!(wallet_can_buy, seller_can_buy);
+	assert_eq!(wallet_can_buy, offset_sat >= 0);
+
+	// The purchase, as far as LDK lets it go.
+	let mut attempt = G3Attempt {
+		channel_id,
+		outcome: G3Outcome::Accepted,
+		can_buy: wallet_can_buy,
+		floor_sat: target_sat,
+		reserve_sat,
+		real_reserve_sat,
+	};
+	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	// The wallet's purchase as it makes it: a fee-only contribution that carries the request
+	// (F6), so its own checks of `splice_ack` (F7) run on a real request.
+	let wallet_contribution =
+		funding_template.fee_only(blip36_floor_feerate(), FeeRate::MAX).map(|contribution| {
+			contribution.with_funding_request(request.clone(), request.requested_sats).unwrap()
+		});
+	let handed_in = wallet_contribution.ok().and_then(|contribution| {
+		wallet.node.funding_contributed(&channel_id, &provider_id, contribution, None).ok()
+	});
+	if handed_in.is_none() {
+		attempt.outcome = G3Outcome::RefusedByWallet;
+		assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+		wallet.node.get_and_clear_pending_events();
+		return attempt;
+	}
+	let (_, splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	assert_eq!(splice_init.funding_contribution_satoshis, -(BLIP36_FEE_ONLY_SATS as i64));
+	assert_eq!(splice_init.request_funding, Some(request));
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let result = provider.node.accept_splice_funding_request(
+		&channel_id,
+		&wallet_id,
+		&request_id,
+		contribution,
+	);
+	match result {
+		Ok(()) => {
+			let splice_ack = get_event_msg!(provider, MessageSendEvent::SendSpliceAck, wallet_id);
+			wallet.node.handle_splice_ack(provider_id, &splice_ack);
+			let _ = get_event_msg!(wallet, MessageSendEvent::SendTxAddInput, provider_id);
+		},
+		Err(APIError::APIMisuseError { err }) => {
+			attempt.outcome = G3Outcome::RefusedBySeller(err);
+		},
+		Err(e) => panic!("Unexpected error {e:?}"),
+	}
+	provider.node.get_and_clear_pending_msg_events();
+	provider.node.get_and_clear_pending_events();
+	wallet.node.get_and_clear_pending_msg_events();
+	wallet.node.get_and_clear_pending_events();
+	attempt
+}
+
+#[test]
+fn test_liquidity_ads_can_buy_fee_only_at_ldk_edge() {
+	// G3, stage E's `can_buy` test extended: a fee-only purchase, with HTLCs committed both ways,
+	// `can_buy` fed the wallet's own figure on the wallet and the wallet's figure as the seller
+	// sees it (the counterparty's) on the seller. `can_buy` true always means LDK accepts. On the
+	// zero-reserve and dust-limit branches of the reserve the two edges are the same sat. On the
+	// 1% branch `can_buy` takes the reserve of the channel's value plus the amount requested, and
+	// LDK the reserve of the real value, lower by the buyer's share: LDK's edge is below
+	// `can_buy`'s by that difference in the reserve, and never above it.
+	use G3ReserveBranch::*;
+	for branch in [Zero, DustLimit] {
+		let at_edge = do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(branch, 0);
+		assert!(at_edge.can_buy, "{branch:?}");
+		assert_eq!(at_edge.outcome, G3Outcome::Accepted, "{branch:?}");
+		assert_eq!(at_edge.reserve_sat, at_edge.real_reserve_sat, "{branch:?}");
+
+		let under = do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(branch, -1);
+		assert!(!under.can_buy, "{branch:?}");
+		assert_eq!(under.outcome, G3Outcome::RefusedByWallet, "{branch:?}");
+	}
+
+	let at_edge = do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(OnePercent, 0);
+	assert!(at_edge.can_buy);
+	assert_eq!(at_edge.outcome, G3Outcome::Accepted);
+	let difference_sat = at_edge.reserve_sat - at_edge.real_reserve_sat;
+	assert_eq!(difference_sat, 2);
+
+	// LDK's edge: `difference_sat` under `can_buy`'s, where `can_buy` says no.
+	let ldk_edge =
+		do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(OnePercent, -(difference_sat as i64));
+	assert!(!ldk_edge.can_buy);
+	assert_eq!(ldk_edge.outcome, G3Outcome::Accepted);
+
+	// One sat under LDK's edge the seller refuses, and the balance in its reason is the wallet's
+	// figure less its share: the figure is the balance LDK checks.
+	let under = do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(
+		OnePercent,
+		-(difference_sat as i64) - 1,
+	);
+	assert!(!under.can_buy);
+	let reason = format!(
+		"Channel {} cannot be spliced as requested: Their post-splice channel balance {} is smaller than our selected v2 reserve {}",
+		under.channel_id,
+		Amount::from_sat(under.floor_sat - BLIP36_FEE_ONLY_SATS),
+		Amount::from_sat(under.real_reserve_sat),
+	);
+	assert_eq!(under.outcome, G3Outcome::RefusedBySeller(reason));
+}
+
 // The fee-only contribution (F1): `FundingTemplate::fee_only` builds a contribution that adds no
 // input and no output to a splice its node starts, and pays the initiator's share of the on-chain
 // fee from the channel balance. It is what the wallet contributes when it buys liquidity: the

@@ -51,8 +51,8 @@ use crate::ln::chan_utils::{
 };
 use crate::ln::channel_state::{
 	ChannelShutdownState, ConfirmedSpliceCandidate, CounterpartyForwardingInfo, InboundHTLCDetails,
-	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceCandidateDetails,
-	SpliceCandidateStatus, SpliceDetails, SpliceSigning,
+	InboundHTLCStateDetails, OutboundHTLCDetails, OutboundHTLCStateDetails, SpliceBalanceFloor,
+	SpliceCandidateDetails, SpliceCandidateStatus, SpliceDetails, SpliceSigning,
 };
 use crate::ln::channelmanager::{
 	self, BlindedFailure, ChannelReadyOrder, FundingConfirmedMessage, HTLCFailureMsg,
@@ -15942,6 +15942,30 @@ where
 		);
 
 		Ok((holder_balance_floor, counterparty_balance_floor))
+	}
+
+	/// Blocknil patch (LDK API, bLIP-36 stage G3): each side's balance as a splice of the
+	/// channel's current funding would count it, for [`ChannelDetails::splice_balance_floor`].
+	/// `None` when LDK can't compute it.
+	///
+	/// It is [`Self::get_holder_counterparty_balances_floor_incl_fee`] itself, the figure
+	/// [`Self::validate_splice_contributions`] holds each side's reserve against, so a buyer and
+	/// a seller deciding whether the buyer "has enough channel balance" (bLIP-36 lines 183, 219)
+	/// read the balance LDK checks, not one they work out. Called rather than taken from the
+	/// stats [`ChannelContext::get_available_balances_for_scope`] builds: those are the remote
+	/// commitment only, with no additional HTLC and no fee spike, so they are a different
+	/// number; this costs two more commitment-stats computations per call, arithmetic only.
+	///
+	/// [`ChannelDetails::splice_balance_floor`]: crate::ln::channel_state::ChannelDetails::splice_balance_floor
+	pub(super) fn splice_balance_floor(&self) -> Option<SpliceBalanceFloor> {
+		let (holder, counterparty) =
+			self.get_holder_counterparty_balances_floor_incl_fee(&self.funding).ok()?;
+		// Whole sats, as LDK rounds them down for its check; at most 21e14 sats, so the product
+		// fits.
+		Some(SpliceBalanceFloor {
+			holder_msat: holder.to_sat() * 1000,
+			counterparty_msat: counterparty.to_sat() * 1000,
+		})
 	}
 
 	/// Determines the maximum value that the holder can splice out of the channel, accounting
