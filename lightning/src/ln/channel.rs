@@ -16619,6 +16619,12 @@ where
 		//
 		// Blocknil patch (bLIP-36 3/6): if it had no answer, its id is kept for the application
 		// to be told. One we rejected is over for the application already.
+		//
+		// The id is set here and taken by the caller: every path that can end a quiescence
+		// holding a request must call `take_funding_request_ended_unanswered` afterwards and
+		// raise the event, or the application is never told (and the assertion below fails
+		// at the next request). A channel that closes is the one exception: its closing is
+		// what the application is told.
 		if let Some(request) = self.pending_funding_request.take() {
 			if !request.rejected {
 				debug_assert!(self.funding_request_ended_unanswered.is_none());
@@ -16654,6 +16660,10 @@ where
 		self.pending_funding_request.as_ref().map(|request| request.request_id)
 	}
 
+	/// Blocknil patch (bLIP-36 3/6): this may end a quiescence that held a funding request with
+	/// no answer (see [`Self::exit_quiescence`]). Whoever handles the error this returns then
+	/// takes the request's id with [`Self::take_funding_request_ended_unanswered`], so that
+	/// the application is told.
 	fn quiescent_negotiation_err(&mut self, err: ChannelError) -> InteractiveTxMsgError {
 		if matches!(err, ChannelError::Abort(_)) {
 			debug_assert!(self.context.channel_state.is_quiescent());
