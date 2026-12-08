@@ -13507,7 +13507,11 @@ where
 
 		self.context.interactive_tx_signing_session = None;
 		// Blocknil patch (Fix, F9-0): a round still being signed is dropped with the pending
-		// splice, and our initial `commitment_signed` held for it with it.
+		// splice, and our initial `commitment_signed` held for it with it. Defensive: promotion
+		// needs `splice_locked` both ways, and LDK defers `splice_locked` while a round is being
+		// signed (`do_test_splice_locked_deferred_during_rbf_signing`), so no test reaches this
+		// with the flag set. Left set, it would trip the assertion in `monitor_updating_restored`
+		// that a held message has a round being signed.
 		self.context.monitor_pending_splice_commitment_signed = false;
 		self.pending_splice = None;
 		self.context.announcement_sigs = None;
