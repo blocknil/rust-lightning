@@ -6685,60 +6685,95 @@ fn test_splice_buffer_commitment_signed_until_funding_tx_signed() {
 	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
 }
 
-#[test]
-fn test_splice_buffer_invalid_commitment_signed_closes_channel() {
-	// Test that when the counterparty sends an invalid `commitment_signed` (with a bad signature)
-	// before the user has called `funding_transaction_signed`, the channel is closed with an error
-	// when `ChannelManager::funding_transaction_signed` processes the buffered message.
-	let chanmon_cfgs = create_chanmon_cfgs(2);
-	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
-	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+/// Flips a bit of a `commitment_signed`'s signature, so that it no longer verifies.
+fn corrupt_commitment_signed_signature(commitment_signed: &mut msgs::CommitmentSigned) {
+	let mut sig_bytes = commitment_signed.signature.serialize_compact();
+	sig_bytes[0] ^= 0x01;
+	commitment_signed.signature = Signature::from_compact(&sig_bytes).unwrap();
+}
 
+/// Asserts that `node` answered an invalid initial `commitment_signed` of a splice with a
+/// `tx_abort` naming the transaction the signature did not verify against, then a warning and a
+/// disconnect, and with nothing else: no `error`, no channel update, no closed channel. Returns
+/// the `tx_abort`.
+fn expect_invalid_initial_commitment_signed_abort<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+) -> msgs::TxAbort {
+	let err = "Invalid commitment tx signature from peer";
+	let msg_events = node.node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	let tx_abort = match &msg_events[0] {
+		MessageSendEvent::SendTxAbort { msg, .. } => {
+			assert_eq!(msg.channel_id, channel_id);
+			// The raw, hex-encoded commitment transaction follows the reason.
+			let data = String::from_utf8(msg.data.clone()).unwrap();
+			let tx_hex = data.strip_prefix(&format!("{err}: ")).expect(&data);
+			let tx_bytes = <Vec<u8> as bitcoin::hex::FromHex>::from_hex(tx_hex).unwrap();
+			let tx: Transaction = bitcoin::consensus::encode::deserialize(&tx_bytes).unwrap();
+			assert_eq!(tx.input.len(), 1);
+			assert!(tx.input[0].witness.is_empty());
+			msg.clone()
+		},
+		_ => panic!("Expected SendTxAbort, got {:?}", msg_events[0]),
+	};
+	match &msg_events[1] {
+		MessageSendEvent::HandleError {
+			action: msgs::ErrorAction::DisconnectPeerWithWarning { ref msg },
+			..
+		} => {
+			assert_eq!(msg.channel_id, channel_id);
+			assert_eq!(msg.data, err);
+		},
+		_ => panic!("Expected HandleError with DisconnectPeerWithWarning, got {:?}", msg_events[1]),
+	}
+	// The new funding was not committed to the monitor, and the channel is not closed.
+	check_added_monitors(node, 0);
+	assert_eq!(node.node.list_channels().len(), 1);
+	tx_abort
+}
+
+/// Asserts that `node`, which dropped the splice itself, takes the counterparty's `tx_abort`
+/// for it (its own abort, or the echo of ours) without an answer or any other effect.
+fn handle_tx_abort_for_dropped_splice<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, counterparty_node_id: PublicKey, tx_abort: &msgs::TxAbort,
+) {
+	node.node.handle_tx_abort(counterparty_node_id, tx_abort);
+	assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(node.node.get_and_clear_pending_events().is_empty());
+	check_added_monitors(node, 0);
+	assert_eq!(node.node.list_channels().len(), 1);
+}
+
+/// Negotiates a splice-out by `nodes[0]` up to the initial `commitment_signed` messages. Returns
+/// the initiator's contribution, its signing event, and the `commitment_signed` of `nodes[1]`,
+/// which has no contribution and so sends it straight after `tx_complete`.
+fn negotiate_splice_out_to_initial_commitment_signed<'a, 'b, 'c>(
+	nodes: &[Node<'a, 'b, 'c>], channel_id: ChannelId,
+) -> (FundingContribution, Event, msgs::CommitmentSigned) {
 	let node_id_0 = nodes[0].node.get_our_node_id();
-	let node_id_1 = nodes[1].node.get_our_node_id();
 
-	let initial_channel_value_sat = 100_000;
-	let (_, _, channel_id, _) =
-		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
-
-	// Negotiate a splice-out where only the initiator (node 0) has a contribution.
-	// This means node 1 will send their commitment_signed immediately after tx_complete.
 	let outputs = vec![TxOut {
 		value: Amount::from_sat(1_000),
 		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
 	}];
 	let initiator_contribution =
 		initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
-	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution);
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution.clone());
 
-	// Node 0 (initiator with contribution) should have a signing event to handle.
 	let signing_event = get_event!(nodes[0], Event::FundingTransactionReadyForSigning);
-
-	// Node 1 (acceptor with no contribution) won't have a signing event and will immediately
-	// send their initial commitment_signed.
 	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 	let mut acceptor_commit_sig = get_htlc_update_msgs(&nodes[1], &node_id_0);
+	assert_eq!(acceptor_commit_sig.commitment_signed.len(), 1);
 
-	// Invalidate the signature by modifying one byte. This will cause signature verification
-	// to fail when the buffered message is processed.
-	let original_sig = acceptor_commit_sig.commitment_signed[0].signature;
-	let mut sig_bytes = original_sig.serialize_compact();
-	sig_bytes[0] ^= 0x01; // Flip a bit to corrupt the signature
-	acceptor_commit_sig.commitment_signed[0].signature =
-		Signature::from_compact(&sig_bytes).unwrap();
+	(initiator_contribution, signing_event, acceptor_commit_sig.commitment_signed.remove(0))
+}
 
-	// Deliver the acceptor's invalid commitment_signed to the initiator BEFORE the initiator has
-	// called funding_transaction_signed. The message should be buffered, not processed.
-	nodes[0].node.handle_commitment_signed(node_id_1, &acceptor_commit_sig.commitment_signed[0]);
-
-	// No monitor update should have happened since the message is buffered.
-	check_added_monitors(&nodes[0], 0);
-	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
-
-	// Now handle the signing event and call `funding_transaction_signed`.
-	// This should process the buffered invalid commitment_signed and close the channel.
+/// Signs the splice transaction of `signing_event` at `nodes[0]`.
+fn sign_splice_funding_at_initiator<'a, 'b, 'c>(
+	nodes: &[Node<'a, 'b, 'c>], channel_id: ChannelId, signing_event: Event,
+) {
+	let node_id_1 = nodes[1].node.get_our_node_id();
 	if let Event::FundingTransactionReadyForSigning {
 		channel_id: event_channel_id,
 		counterparty_node_id,
@@ -6757,50 +6792,450 @@ fn test_splice_buffer_invalid_commitment_signed_closes_channel() {
 	} else {
 		panic!("Expected FundingTransactionReadyForSigning event");
 	}
+}
 
-	// After funding_transaction_signed:
-	// 1. The initiator sends its commitment_signed (UpdateHTLCs message).
-	// 2. The buffered invalid commitment_signed from the acceptor is processed, causing the
-	//    channel to close due to the invalid signature.
-	// We expect 3 message events: UpdateHTLCs, BroadcastChannelUpdate, and HandleError.
-	let msg_events = nodes[0].node.get_and_clear_pending_msg_events();
-	assert_eq!(msg_events.len(), 3, "{msg_events:?}");
-	match &msg_events[0] {
-		MessageSendEvent::UpdateHTLCs { ref updates, .. } => {
-			assert!(!updates.commitment_signed.is_empty());
-		},
-		_ => panic!("Expected UpdateHTLCs message, got {:?}", msg_events[0]),
+/// The reason reported for a splice dropped on an invalid initial `commitment_signed`.
+fn invalid_initial_commitment_signed_reason() -> NegotiationFailureReason {
+	NegotiationFailureReason::NegotiationError {
+		msg: "Invalid commitment tx signature from peer".to_owned(),
 	}
-	match &msg_events[1] {
-		MessageSendEvent::HandleError {
-			action: msgs::ErrorAction::SendErrorMessage { ref msg },
-			..
-		} => {
-			assert!(msg.data.contains("Invalid commitment tx signature from peer"));
-		},
-		_ => panic!("Expected HandleError with SendErrorMessage, got {:?}", msg_events[1]),
-	}
-	match &msg_events[2] {
-		MessageSendEvent::BroadcastChannelUpdate { ref msg, .. } => {
-			assert_eq!(msg.contents.channel_flags & 2, 2);
-		},
-		_ => panic!("Expected BroadcastChannelUpdate, got {:?}", msg_events[2]),
+}
+
+/// Asserts that `node` has its one channel open on its first funding, with no splice pending.
+fn assert_channel_open_without_splice<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, channel_value: u64) {
+	let channels = node.node.list_channels();
+	assert_eq!(channels.len(), 1);
+	assert_eq!(channels[0].channel_value_satoshis, channel_value);
+	assert!(channels[0].splice_details.is_none());
+}
+
+#[test]
+fn test_splice_buffer_invalid_commitment_signed_aborts_and_disconnects() {
+	do_test_splice_buffer_invalid_commitment_signed_aborts_and_disconnects(false, true);
+	do_test_splice_buffer_invalid_commitment_signed_aborts_and_disconnects(true, true);
+	do_test_splice_buffer_invalid_commitment_signed_aborts_and_disconnects(false, false);
+}
+
+fn do_test_splice_buffer_invalid_commitment_signed_aborts_and_disconnects(
+	reload: bool, tx_abort_delivered: bool,
+) {
+	// Test that when the counterparty sends an invalid `commitment_signed` (with a bad signature)
+	// before the user has called `funding_transaction_signed`, the channel is not closed when
+	// `ChannelManager::funding_transaction_signed` processes the buffered message: we send
+	// `tx_abort`, warn and disconnect, the splice is dropped at once, and the channel stays
+	// usable. With `reload`, the node restarts from what it would have written right after.
+	// Without `tx_abort_delivered`, the disconnect comes before the counterparty has our
+	// `tx_abort`, and it gets one at the reconnection.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_0a, chain_monitor_0a);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_0a;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+
+	let (initiator_contribution, signing_event, mut acceptor_commit_sig) =
+		negotiate_splice_out_to_initial_commitment_signed(&nodes, channel_id);
+	corrupt_commitment_signed_signature(&mut acceptor_commit_sig);
+
+	// Deliver the acceptor's invalid commitment_signed to the initiator BEFORE the initiator has
+	// called funding_transaction_signed. The message should be buffered, not processed.
+	nodes[0].node.handle_commitment_signed(node_id_1, &acceptor_commit_sig);
+
+	// No monitor update should have happened since the message is buffered.
+	check_added_monitors(&nodes[0], 0);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Now handle the signing event and call `funding_transaction_signed`.
+	// This should process the buffered invalid commitment_signed.
+	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+
+	// After funding_transaction_signed, the buffered invalid commitment_signed from the acceptor
+	// is processed, and answered with `tx_abort`, a warning and a disconnect. The initiator does
+	// not send its own commitment_signed for the splice this ended: the acceptor must not commit
+	// to it.
+	let tx_abort = expect_invalid_initial_commitment_signed_abort(&nodes[0], channel_id);
+
+	// The splice is dropped at the initiator at once, and reported.
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		initiator_contribution,
+		invalid_initial_commitment_signed_reason(),
+	);
+	assert_channel_open_without_splice(&nodes[0], initial_channel_value_sat);
+
+	if tx_abort_delivered {
+		// The acceptor, which got no `commitment_signed`, has committed nothing. It drops the
+		// splice on the initiator's `tx_abort` and echoes it.
+		nodes[1].node.handle_tx_abort(node_id_0, &tx_abort);
+		let tx_abort_echo = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
+		check_added_monitors(&nodes[1], 0);
+		assert_channel_open_without_splice(&nodes[1], initial_channel_value_sat);
+		handle_tx_abort_for_dropped_splice(&nodes[0], node_id_1, &tx_abort_echo);
 	}
 
-	// The counterparty never validly committed to the splice, so it is dropped and reported.
-	let err = "Invalid commitment tx signature from peer".to_owned();
+	if reload {
+		let encoded_monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+		reload_node!(
+			nodes[0],
+			&nodes[0].node.encode(),
+			&[&encoded_monitor_0],
+			persister_0a,
+			chain_monitor_0a,
+			node_0a
+		);
+	} else {
+		nodes[0].node.peer_disconnected(node_id_1);
+	}
+	nodes[1].node.peer_disconnected(node_id_0);
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	// Without the `tx_abort`, the acceptor keeps the splice and names it at the reconnection,
+	// where the initiator's `tx_abort` for a splice it does not know drops it. Otherwise
+	// neither side names it (`reconnect_nodes` asserts that no `tx_abort` is then sent).
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (tx_abort_delivered, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_tx_abort = (false, !tx_abort_delivered);
+	reconnect_nodes(reconnect_args);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+
+	// The channel is open on its old funding, and usable.
+	for node in nodes.iter() {
+		assert_channel_open_without_splice(node, initial_channel_value_sat);
+	}
+	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+}
+
+#[test]
+fn test_splice_invalid_initial_commitment_signed_on_both_sides_keeps_channel() {
+	do_test_splice_invalid_initial_commitment_signed_on_both_sides_keeps_channel(false);
+	do_test_splice_invalid_initial_commitment_signed_on_both_sides_keeps_channel(true);
+}
+
+fn do_test_splice_invalid_initial_commitment_signed_on_both_sides_keeps_channel(reload: bool) {
+	// Test the symmetric case: each side finds the other's initial `commitment_signed` of a
+	// splice invalid, as when the two compute the new commitment transaction differently. Both
+	// send `tx_abort`, warn and disconnect, both drop the splice at once, and no channel is
+	// closed: the reconnection needs no `tx_abort` and does not ask for the message again, a
+	// payment goes through, and a new splice completes. With `reload`, both nodes restart from
+	// what they would have written right after.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_0a, persister_1a);
+	let (chain_monitor_0a, chain_monitor_1a);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_0a, node_1a);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+
+	let (initiator_contribution, signing_event, mut acceptor_commit_sig) =
+		negotiate_splice_out_to_initial_commitment_signed(&nodes, channel_id);
+
+	// The initiator signs, and so sends its own initial `commitment_signed`.
+	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+	let mut initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	assert_eq!(initiator_commit_sig.commitment_signed.len(), 1);
+
+	// Neither signature verifies at the other side.
+	let valid_acceptor_commit_sig = acceptor_commit_sig.clone();
+	corrupt_commitment_signed_signature(&mut acceptor_commit_sig);
+	corrupt_commitment_signed_signature(&mut initiator_commit_sig.commitment_signed[0]);
+
+	nodes[0].node.handle_commitment_signed(node_id_1, &acceptor_commit_sig);
+	let tx_abort_0 = expect_invalid_initial_commitment_signed_abort(&nodes[0], channel_id);
+
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	let tx_abort_1 = expect_invalid_initial_commitment_signed_abort(&nodes[1], channel_id);
+
+	// The splice is dropped on both sides at once, and reported where a contribution failed.
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		initiator_contribution,
+		invalid_initial_commitment_signed_reason(),
+	);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	for node in nodes.iter() {
+		assert_channel_open_without_splice(node, initial_channel_value_sat);
+	}
+
+	// A `commitment_signed` for the dropped splice that comes before the disconnect, even a
+	// valid one, is ignored: it commits nothing.
+	nodes[0].node.handle_commitment_signed(node_id_1, &valid_acceptor_commit_sig);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	check_added_monitors(&nodes[0], 0);
+	assert_channel_open_without_splice(&nodes[0], initial_channel_value_sat);
+
+	// Each side's `tx_abort` finds the other side's splice already dropped: it is not echoed,
+	// as that side has sent a `tx_abort` of its own.
+	handle_tx_abort_for_dropped_splice(&nodes[0], node_id_1, &tx_abort_1);
+	handle_tx_abort_for_dropped_splice(&nodes[1], node_id_0, &tx_abort_0);
+
+	if reload {
+		let encoded_monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+		reload_node!(
+			nodes[0],
+			&nodes[0].node.encode(),
+			&[&encoded_monitor_0],
+			persister_0a,
+			chain_monitor_0a,
+			node_0a
+		);
+		let encoded_monitor_1 = get_monitor!(nodes[1], channel_id).encode();
+		reload_node!(
+			nodes[1],
+			&nodes[1].node.encode(),
+			&[&encoded_monitor_1],
+			persister_1a,
+			chain_monitor_1a,
+			node_1a
+		);
+	} else {
+		nodes[0].node.peer_disconnected(node_id_1);
+		nodes[1].node.peer_disconnected(node_id_0);
+	}
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+
+	// Neither side names the splice in its `channel_reestablish`, so the invalid message is not
+	// asked for again and there is no `tx_abort` (`reconnect_nodes` asserts that neither a
+	// `commitment_signed` nor a `tx_abort` is sent).
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+
+	// The channel is open on its old funding, with nothing closed and nothing broadcast.
+	for node in nodes.iter() {
+		assert_channel_open_without_splice(node, initial_channel_value_sat);
+		assert!(node.node.get_and_clear_pending_events().is_empty());
+		assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+		check_added_monitors(node, 0);
+	}
+
+	// It is usable: a payment goes through, and so does a new splice.
+	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let contribution = initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+}
+
+#[test]
+fn test_splice_invalid_retransmitted_initial_commitment_signed_does_not_loop() {
+	// Test that a splice which was written while its signatures were being exchanged, and is
+	// resumed after a restart, is dropped as well when the retransmitted initial
+	// `commitment_signed` is invalid on both sides: the channel aborts the splice, warns and
+	// disconnects once, and the next reconnection no longer asks for the message.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_0a, persister_1a);
+	let (chain_monitor_0a, chain_monitor_1a);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_0a, node_1a);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+
+	let (initiator_contribution, signing_event, _) =
+		negotiate_splice_out_to_initial_commitment_signed(&nodes, channel_id);
+	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+	let _ = get_htlc_update_msgs(&nodes[0], &node_id_1);
+
+	// Neither `commitment_signed` is delivered. Both nodes restart with the splice written.
+	let encoded_monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+	reload_node!(
+		nodes[0],
+		&nodes[0].node.encode(),
+		&[&encoded_monitor_0],
+		persister_0a,
+		chain_monitor_0a,
+		node_0a
+	);
+	let encoded_monitor_1 = get_monitor!(nodes[1], channel_id).encode();
+	reload_node!(
+		nodes[1],
+		&nodes[1].node.encode(),
+		&[&encoded_monitor_1],
+		persister_1a,
+		chain_monitor_1a,
+		node_1a
+	);
+
+	// Both name the splice at the reconnection and ask for `commitment_signed` again.
+	connect_nodes(&nodes[0], &nodes[1]);
+	let reestablish_0 = get_chan_reestablish_msgs!(nodes[0], nodes[1]);
+	let reestablish_1 = get_chan_reestablish_msgs!(nodes[1], nodes[0]);
+	assert!(reestablish_0[0].next_funding.is_some());
+	assert!(reestablish_1[0].next_funding.is_some());
+	nodes[0].node.handle_channel_reestablish(node_id_1, &reestablish_1[0]);
+	nodes[1].node.handle_channel_reestablish(node_id_0, &reestablish_0[0]);
+
+	let retransmitted_commitment_signed = |node: &Node, peer_id: PublicKey| {
+		let mut commitment_signed = node
+			.node
+			.get_and_clear_pending_msg_events()
+			.into_iter()
+			.find_map(|event| match event {
+				MessageSendEvent::UpdateHTLCs { node_id, mut updates, .. } => {
+					assert_eq!(node_id, peer_id);
+					assert_eq!(updates.commitment_signed.len(), 1);
+					Some(updates.commitment_signed.remove(0))
+				},
+				_ => None,
+			})
+			.expect("the initial commitment_signed is retransmitted");
+		corrupt_commitment_signed_signature(&mut commitment_signed);
+		commitment_signed
+	};
+	let initiator_commit_sig = retransmitted_commitment_signed(&nodes[0], node_id_1);
+	let acceptor_commit_sig = retransmitted_commitment_signed(&nodes[1], node_id_0);
+
+	nodes[0].node.handle_commitment_signed(node_id_1, &acceptor_commit_sig);
+	let tx_abort_0 = expect_invalid_initial_commitment_signed_abort(&nodes[0], channel_id);
+
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig);
+	let tx_abort_1 = expect_invalid_initial_commitment_signed_abort(&nodes[1], channel_id);
+
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		initiator_contribution,
+		invalid_initial_commitment_signed_reason(),
+	);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	handle_tx_abort_for_dropped_splice(&nodes[0], node_id_1, &tx_abort_1);
+	handle_tx_abort_for_dropped_splice(&nodes[1], node_id_0, &tx_abort_0);
+
+	nodes[0].node.peer_disconnected(node_id_1);
+	nodes[1].node.peer_disconnected(node_id_0);
+
+	// The second reconnection is clean (`reconnect_nodes` asserts that neither a
+	// `commitment_signed` nor a `tx_abort` is sent), and the channel is usable.
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+	for node in nodes.iter() {
+		assert_channel_open_without_splice(node, initial_channel_value_sat);
+	}
+	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+}
+
+#[test]
+fn test_splice_invalid_initial_commitment_signed_on_one_side_still_closes() {
+	do_test_splice_invalid_initial_commitment_signed_on_one_side_still_closes(false);
+	do_test_splice_invalid_initial_commitment_signed_on_one_side_still_closes(true);
+}
+
+fn do_test_splice_invalid_initial_commitment_signed_on_one_side_still_closes(
+	tx_signatures_delivered: bool,
+) {
+	// Pins the limit: when only one side finds the other's initial `commitment_signed` of a
+	// splice invalid, the channel is still closed. The side that received a valid
+	// `commitment_signed` has committed the new funding to its monitor, and sends its
+	// `tx_signatures`. The side that found the signature invalid dropped the splice: it ignores
+	// those `tx_signatures`, and its `tx_abort`, for a funding the other side has committed to
+	// its monitor, closes the channel there.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let initial_channel_value_sat = 100_000;
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, initial_channel_value_sat, 0);
+
+	let (initiator_contribution, signing_event, mut acceptor_commit_sig) =
+		negotiate_splice_out_to_initial_commitment_signed(&nodes, channel_id);
+
+	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	assert_eq!(initiator_commit_sig.commitment_signed.len(), 1);
+
+	// Only the acceptor's signature is invalid. The initiator sends `tx_abort`, warns,
+	// disconnects and drops the splice.
+	corrupt_commitment_signed_signature(&mut acceptor_commit_sig);
+	nodes[0].node.handle_commitment_signed(node_id_1, &acceptor_commit_sig);
+	let tx_abort = expect_invalid_initial_commitment_signed_abort(&nodes[0], channel_id);
+	expect_splice_failed_events(
+		&nodes[0],
+		&channel_id,
+		initiator_contribution,
+		invalid_initial_commitment_signed_reason(),
+	);
+
+	// The initiator's signature is valid. The acceptor commits the new funding to its monitor,
+	// and sends its `tx_signatures`: it signs first, as it added nothing to the transaction.
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[1], 1);
+	let tx_signatures = get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
+
+	if tx_signatures_delivered {
+		// The initiator no longer knows the splice, and ignores its signatures.
+		nodes[0].node.handle_tx_signatures(node_id_1, &tx_signatures);
+		assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+		assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+		check_added_monitors(&nodes[0], 0);
+		assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	}
+
+	// The acceptor closes the channel on the initiator's `tx_abort`.
+	nodes[1].node.handle_tx_abort(node_id_0, &tx_abort);
+
+	let err = "Received tx_abort while awaiting tx_signatures exchange".to_owned();
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert!(
+		msg_events.iter().any(|event| match event {
+			MessageSendEvent::HandleError {
+				action: msgs::ErrorAction::SendErrorMessage { ref msg },
+				..
+			} => msg.data.contains(&err),
+			_ => false,
+		}),
+		"{msg_events:?}"
+	);
 	let reason = ClosureReason::ProcessingError { err };
 	check_closed_events(
-		&nodes[0],
+		&nodes[1],
 		&[ExpectedCloseEvent {
 			channel_id: Some(channel_id),
-			discard_funding: true,
-			splice_failed: true,
 			reason: Some(reason),
 			..Default::default()
 		}],
 	);
-	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
+	assert!(nodes[1].node.list_channels().is_empty());
 }
 
 #[test]

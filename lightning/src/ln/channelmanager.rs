@@ -7803,7 +7803,28 @@ impl<
 											monitor_update_result = Some(Ok(post_update_data));
 										}
 									},
-									Some(Err(err)) => {
+									Some(Err(mut err)) => {
+										// Blocknil patch (Fix): an invalid initial
+										// `commitment_signed` of a splice drops the splice,
+										// which is reported, and keeps the channel. Its
+										// `tx_abort` goes out before the warning.
+										let user_channel_id = funded_chan.context.get_user_id();
+										if let Some(tx_abort) = err.take_tx_abort() {
+											if peer_state.is_connected {
+												peer_state.pending_msg_events.push(
+													MessageSendEvent::SendTxAbort {
+														node_id: *counterparty_node_id,
+														msg: tx_abort,
+													},
+												);
+											}
+										}
+										let (err, _) = self.report_interactive_tx_msg_err(
+											err,
+											*channel_id,
+											counterparty_node_id,
+											user_channel_id,
+										);
 										let (drop, err) = self.locked_handle_funded_force_close(
 											&mut peer_state.closed_channel_monitor_update_ids,
 											&mut peer_state.in_flight_monitor_updates,
@@ -13919,13 +13940,35 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				let chan = chan_entry.get_mut();
 				let logger = WithChannelContext::from(&self.logger, &chan.context(), None);
 				let funding_txo = chan.funding().get_funding_txo();
-				let res = chan.commitment_signed(
-					msg,
-					best_block,
-					&self.signer_provider,
-					&self.fee_estimator,
-					&&logger,
-				);
+				let user_channel_id = chan.context().get_user_id();
+				let res = chan
+					.commitment_signed(
+						msg,
+						best_block,
+						&self.signer_provider,
+						&self.fee_estimator,
+						&&logger,
+					)
+					.map_err(|mut err| {
+						// Blocknil patch (Fix): an invalid initial `commitment_signed` of a
+						// splice drops the splice, which is reported, and keeps the channel.
+						// Its `tx_abort` goes out before the warning.
+						if let Some(tx_abort) = err.take_tx_abort() {
+							if peer_state.is_connected {
+								peer_state.pending_msg_events.push(MessageSendEvent::SendTxAbort {
+									node_id: *counterparty_node_id,
+									msg: tx_abort,
+								});
+							}
+						}
+						let (err, _) = self.report_interactive_tx_msg_err(
+							err,
+							msg.channel_id,
+							counterparty_node_id,
+							user_channel_id,
+						);
+						err
+					});
 				let (monitor_opt, monitor_update_opt) =
 					try_channel_entry!(self, peer_state, res, chan_entry);
 
