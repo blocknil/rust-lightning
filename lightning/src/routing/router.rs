@@ -4260,7 +4260,6 @@ mod tests {
 			current_dust_exposure_msat: None,
 			splice_details: None,
 			pending_splice_signing: None,
-			unlocked_splice_txids: Vec::new(),
 		}
 	}
 
@@ -9964,7 +9963,6 @@ pub(crate) mod bench_utils {
 			current_dust_exposure_msat: None,
 			splice_details: None,
 			pending_splice_signing: None,
-			unlocked_splice_txids: Vec::new(),
 		}
 	}
 

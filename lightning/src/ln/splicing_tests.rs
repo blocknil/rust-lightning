@@ -27767,74 +27767,201 @@ fn blip36_funding_request_not_met_reason_round_trips() {
 	assert!(!reason.is_retriable());
 }
 
-// bLIP-36 stage F, step F9a: the splice being signed and the unlocked splices, in the channel's
-// details.
+// bLIP-36 stage F, step F9a: who has signed the splice being signed, and the funds sold in
+// it, in the channel's details, beside the pending splice's own details.
 
-/// What the node's channel says it is signing, and the splices it holds that are signed and
-/// not locked.
+/// Where a splice's transaction is, as a node's channel details show it.
 #[cfg(test)]
-fn blip36_signing_and_unlocked<'a, 'b, 'c>(
-	node: &Node<'a, 'b, 'c>,
-) -> (Option<crate::ln::channel_state::SpliceSigning>, Vec<Txid>) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blip36SpliceStage {
+	/// Not being signed, not a candidate, not the channel's funding.
+	Nowhere,
+	/// The round whose signatures are being exchanged.
+	BeingSigned,
+	/// Signed by both and not locked.
+	Negotiated,
+	/// The channel's funding.
+	Funding,
+}
+
+/// Where `txid` is in the node's channel details, read as an application reads it: the
+/// candidate being signed, a negotiated candidate, or the channel's funding. No two of them
+/// hold at once. Our own field is there exactly while a round is being signed.
+#[cfg(test)]
+fn blip36_splice_stage<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, txid: Txid) -> Blip36SpliceStage {
 	let channels = node.node.list_channels();
 	assert_eq!(channels.len(), 1);
-	(channels[0].pending_splice_signing.clone(), channels[0].unlocked_splice_txids.clone())
+	let details = &channels[0];
+	let no_candidates = Vec::new();
+	let candidates =
+		details.splice_details.as_ref().map(|splice| &splice.candidates).unwrap_or(&no_candidates);
+	let any_being_signed = candidates.iter().any(|candidate| {
+		matches!(candidate.status, SpliceCandidateStatus::AwaitingSignatures { .. })
+	});
+	assert_eq!(details.pending_splice_signing.is_some(), any_being_signed);
+	let being_signed = candidates.iter().any(|candidate| {
+		matches!(candidate.status, SpliceCandidateStatus::AwaitingSignatures { txid: t, .. } if t == txid)
+	});
+	let negotiated = candidates.iter().any(|candidate| {
+		matches!(candidate.status, SpliceCandidateStatus::Negotiated { txid: t, .. } if t == txid)
+	});
+	let funding = details.funding_txo.unwrap().txid == txid;
+	match (being_signed, negotiated, funding) {
+		(false, false, false) => Blip36SpliceStage::Nowhere,
+		(true, false, false) => Blip36SpliceStage::BeingSigned,
+		(false, true, false) => Blip36SpliceStage::Negotiated,
+		(false, false, true) => Blip36SpliceStage::Funding,
+		stages => panic!("{txid} is in more than one place: {stages:?}"),
+	}
+}
+
+/// The round a node's channel is signing, put together from the pending splice's details and
+/// our field.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+struct Blip36BeingSigned {
+	txid: Txid,
+	is_initiator: bool,
+	we_signed: bool,
+	they_signed: bool,
+	/// The seller's side: the request it accepted and what it adds, from our field.
+	sold: Option<(crate::ln::liquidity_ads::RequestFunds, u64)>,
+	/// The buyer's side, derived as an application derives it: the request its contribution
+	/// carries, and the channel's new value less its present value less the contribution's
+	/// net value.
+	bought: Option<(crate::ln::liquidity_ads::RequestFunds, u64)>,
+}
+
+/// The round the node's channel is signing, if there is one. Its details are also written and
+/// read back, and must come back the same.
+#[cfg(test)]
+fn blip36_being_signed<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>) -> Option<Blip36BeingSigned> {
+	use crate::ln::channel_state::ChannelDetails;
+	use crate::util::ser::Readable;
+	let channels = node.node.list_channels();
+	assert_eq!(channels.len(), 1);
+	let details = &channels[0];
+	let read: ChannelDetails = Readable::read(&mut &details.encode()[..]).unwrap();
+	assert_eq!(&read, details);
+
+	let candidate = details.splice_details.as_ref().and_then(|splice| {
+		splice.candidates.iter().find(|candidate| {
+			matches!(candidate.status, SpliceCandidateStatus::AwaitingSignatures { .. })
+		})
+	});
+	let candidate = match candidate {
+		Some(candidate) => candidate,
+		None => {
+			assert_eq!(details.pending_splice_signing, None);
+			return None;
+		},
+	};
+	let (txid, is_initiator, new_value) = match candidate.status {
+		SpliceCandidateStatus::AwaitingSignatures {
+			txid,
+			is_initiator,
+			new_channel_value_satoshis,
+			..
+		} => (txid, is_initiator, new_channel_value_satoshis),
+		_ => unreachable!(),
+	};
+	let signing = details.pending_splice_signing.clone().unwrap();
+	let bought = candidate.contribution.as_ref().and_then(|contribution| {
+		let request = contribution.funding_request()?;
+		let seller_adds = new_value as i64
+			- details.channel_value_satoshis as i64
+			- contribution.net_value().to_sat();
+		Some((request.clone(), u64::try_from(seller_adds).unwrap()))
+	});
+	Some(Blip36BeingSigned {
+		txid,
+		is_initiator,
+		we_signed: signing.we_signed,
+		they_signed: signing.they_signed,
+		sold: signing.sold,
+		bought,
+	})
 }
 
 #[test]
-fn blip36_channel_details_splice_being_signed_and_unlocked() {
-	// F9a. Each state of a purchase, as the channel's details show it on both sides: nothing
-	// before the transaction is built; the splice being signed, with who has signed and the
-	// purchase's terms, until `tx_signatures` are exchanged; then an unlocked splice, through
-	// a `splice_locked` sent by one side only, until both have locked and it is the
-	// channel's funding. Both nodes wait for confirmations here.
-	use crate::ln::channel_state::SpliceSigning;
+fn blip36_channel_details_of_a_purchase_being_signed() {
+	// F9a. Each state of a purchase, as the channel's details show it on both sides, for a
+	// buyer that pays its share of the fee and for one that adds nothing at all. Nothing is
+	// being signed before the transaction is built. Then the round is being signed: who has
+	// signed, the funds the seller sold (our field) and the funds the buyer bought (derived
+	// from the pending splice's details). At the exchange of `tx_signatures` it is a
+	// negotiated candidate, through a `splice_locked` sent by one side only, until both have
+	// locked and it is the channel's funding. At every step the transaction is in exactly one
+	// of the three places. Both nodes wait for confirmations here.
+	do_blip36_channel_details_of_a_purchase_being_signed(Blip36Buyer::FeeOnly);
+	do_blip36_channel_details_of_a_purchase_being_signed(Blip36Buyer::Zero);
+}
+
+#[cfg(test)]
+fn do_blip36_channel_details_of_a_purchase_being_signed(buyer: Blip36Buyer) {
+	use Blip36SpliceStage::{BeingSigned, Funding, Negotiated};
 	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
 	let provider_id = provider.node.get_our_node_id();
 	let wallet_id = wallet.node.get_our_node_id();
 	let prev_funding_txid = blip36_funding_txid(wallet);
 	let request = blip36_request_funds();
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![]));
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
 	}
 
-	// Asked, accepted, `splice_ack` on its way: nothing is being signed yet.
+	// Asked, accepted, `splice_ack` on its way: the provider is building the transaction,
+	// and nothing is being signed yet.
 	let adds = Amount::from_sat(50_000);
-	let buyer = Blip36Buyer::FeeOnly;
 	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
 	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
 	let purchase = Some((request.clone(), provider_added));
+	if buyer == Blip36Buyer::Zero {
+		assert_eq!(handshake.wallet_contribution.net_value(), SignedAmount::ZERO);
+	}
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![]));
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
 	}
 
 	// The transaction is built. The provider has signed its coin and sent its
 	// `commitment_signed`; the wallet has been asked to sign and has only set the provider's
-	// `commitment_signed` aside. Both show the purchase: the request and what the provider
-	// adds.
+	// `commitment_signed` aside. The provider shows what it sold, the wallet's details give
+	// what it bought, and they agree.
 	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
-	let (provider_signing, unlocked) = blip36_signing_and_unlocked(provider);
-	let funding_txid = provider_signing.as_ref().unwrap().funding_txid;
-	assert_eq!(
-		provider_signing,
-		Some(SpliceSigning {
-			funding_txid,
+	let funding_txid = blip36_being_signed(provider).unwrap().txid;
+	let provider_signing = |they_signed| {
+		Some(Blip36BeingSigned {
+			txid: funding_txid,
+			is_initiator: false,
 			we_signed: true,
-			they_signed: false,
-			purchase: purchase.clone(),
+			they_signed,
+			sold: purchase.clone(),
+			bought: None,
 		})
-	);
-	assert!(unlocked.is_empty());
-	let wallet_signing = |we_signed, they_signed| {
-		Some(SpliceSigning { funding_txid, we_signed, they_signed, purchase: purchase.clone() })
 	};
-	assert_eq!(blip36_signing_and_unlocked(wallet), (wallet_signing(false, false), vec![]));
+	let wallet_signing = |we_signed, they_signed| {
+		Some(Blip36BeingSigned {
+			txid: funding_txid,
+			is_initiator: true,
+			we_signed,
+			they_signed,
+			sold: None,
+			bought: purchase.clone(),
+		})
+	};
+	assert_eq!(blip36_being_signed(provider), provider_signing(false));
+	assert_eq!(blip36_being_signed(wallet), wallet_signing(false, false));
+	for node in [provider, wallet] {
+		assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
+	}
 
 	// The wallet signs: its signatures are held and the provider's `commitment_signed` is
 	// processed.
 	blip36_sign_funding_transaction(wallet);
 	check_added_monitors(wallet, 1);
-	assert_eq!(blip36_signing_and_unlocked(wallet), (wallet_signing(true, true), vec![]));
+	assert_eq!(blip36_being_signed(wallet), wallet_signing(true, true));
 	let mut wallet_commit_sig = get_htlc_update_msgs(wallet, &provider_id);
 	let _ = expect_splice_commitments_signed_event(wallet, &provider_id);
 
@@ -27846,18 +27973,18 @@ fn blip36_channel_details_splice_being_signed_and_unlocked() {
 	let _ = expect_splice_commitments_signed_event(provider, &wallet_id);
 	let provider_tx_signatures =
 		get_event_msg!(provider, MessageSendEvent::SendTxSignatures, wallet_id);
-	assert_eq!(
-		blip36_signing_and_unlocked(provider).0,
-		Some(SpliceSigning { funding_txid, we_signed: true, they_signed: true, purchase })
-	);
+	assert_eq!(blip36_being_signed(provider), provider_signing(true));
 
-	// `tx_signatures` are exchanged: the splice is no longer being signed, and is unlocked.
-	// The channel's funding is still the old one.
+	// `tx_signatures` are exchanged, first at the wallet: there the round is no longer
+	// being signed and is a negotiated candidate, while the provider is still signing it.
 	wallet.node.handle_tx_signatures(provider_id, &provider_tx_signatures);
 	let wallet_tx_signatures =
 		get_event_msg!(wallet, MessageSendEvent::SendTxSignatures, provider_id);
 	expect_splice_pending_event(wallet, &provider_id);
-	assert_eq!(blip36_signing_and_unlocked(wallet), (None, vec![funding_txid]));
+	assert_eq!(blip36_being_signed(wallet), None);
+	assert_eq!(blip36_splice_stage(wallet, funding_txid), Negotiated);
+	assert_eq!(blip36_being_signed(provider), provider_signing(true));
+	assert_eq!(blip36_splice_stage(provider, funding_txid), BeingSigned);
 	provider.node.handle_tx_signatures(wallet_id, &wallet_tx_signatures);
 	expect_splice_pending_event(provider, &wallet_id);
 	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
@@ -27869,43 +27996,50 @@ fn blip36_channel_details_splice_being_signed_and_unlocked() {
 	};
 	assert_eq!(splice_tx.compute_txid(), funding_txid);
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![funding_txid]));
-		assert_eq!(blip36_funding_txid(node), prev_funding_txid);
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
 	}
 
 	// The provider alone sees the splice confirmed and sends `splice_locked`, which reaches
-	// the wallet. The splice is still unlocked on both sides, whichever sent or received.
+	// the wallet. It is still a negotiated candidate on both sides, whichever sent or
+	// received.
 	mine_transaction(provider, &splice_tx);
 	connect_blocks(provider, ANTI_REORG_DELAY - 1);
 	let provider_splice_locked =
 		get_event_msg!(provider, MessageSendEvent::SendSpliceLocked, wallet_id);
 	assert_eq!(provider_splice_locked.splice_txid, funding_txid);
+	for node in [provider, wallet] {
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
+	}
 	wallet.node.handle_splice_locked(provider_id, &provider_splice_locked);
 	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![funding_txid]));
-		assert_eq!(blip36_funding_txid(node), prev_funding_txid);
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
 	}
 
-	// The wallet sees it confirmed too: both have locked, the splice is the channel's
-	// funding, and nothing is unlocked.
+	// The wallet sees it confirmed too: both have locked, and the splice is the channel's
+	// funding.
 	mine_transaction(wallet, &splice_tx);
 	connect_blocks(wallet, ANTI_REORG_DELAY - 1);
 	assert_eq!(blip36_relay_splice_locked(provider, wallet), (0, 1));
 	blip36_expect_splice_locked(provider, wallet, &splice_tx, prev_funding_txid);
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![]));
-		assert_eq!(blip36_funding_txid(node), funding_txid);
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Funding);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Blip36SpliceStage::Nowhere);
 	}
 	blip36_assert_payments_flow(provider, wallet);
 }
 
 #[test]
-fn blip36_channel_details_splice_signing_for_a_splice_that_buys_nothing() {
+fn blip36_channel_details_of_a_splice_that_buys_nothing_being_signed() {
 	// F9a. A fee-only splice of the wallet's with no request, which the provider adds nothing
-	// to: it is shown as being signed, with no purchase, on both sides. The provider, which
-	// is asked for no signature, has signed at once.
-	use crate::ln::channel_state::SpliceSigning;
+	// to: it is shown as being signed, with nothing sold and nothing bought, on both sides.
+	// The provider, which is asked for no signature, has signed at once.
+	use Blip36SpliceStage::{BeingSigned, Funding, Negotiated};
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -27920,38 +28054,180 @@ fn blip36_channel_details_splice_signing_for_a_splice_that_buys_nothing() {
 		None,
 	);
 	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
-	let (provider_signing, _) = blip36_signing_and_unlocked(provider);
-	let funding_txid = provider_signing.as_ref().unwrap().funding_txid;
-	assert_eq!(
-		provider_signing,
-		Some(SpliceSigning { funding_txid, we_signed: true, they_signed: false, purchase: None })
-	);
-	assert_eq!(
-		blip36_signing_and_unlocked(wallet).0,
-		Some(SpliceSigning { funding_txid, we_signed: false, they_signed: false, purchase: None })
-	);
+	let funding_txid = blip36_being_signed(provider).unwrap().txid;
+	let signing = |is_initiator, we_signed| {
+		Some(Blip36BeingSigned {
+			txid: funding_txid,
+			is_initiator,
+			we_signed,
+			they_signed: false,
+			sold: None,
+			bought: None,
+		})
+	};
+	assert_eq!(blip36_being_signed(provider), signing(false, true));
+	assert_eq!(blip36_being_signed(wallet), signing(true, false));
+	for node in [provider, wallet] {
+		assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
+	}
 	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
 	assert_eq!(signed.splice_tx.compute_txid(), funding_txid);
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![funding_txid]));
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
 	}
 	mine_transaction(provider, &signed.splice_tx);
 	mine_transaction(wallet, &signed.splice_tx);
 	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
 	assert!(locked.stfu.is_none());
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![]));
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Funding);
 	}
 }
 
 #[test]
-fn blip36_channel_details_splice_signing_after_reload() {
+fn blip36_channel_details_of_a_purchase_given_up_while_being_signed() {
+	// F9a. A purchase that is being signed is given up: the wallet cancels instead of
+	// signing, and its `tx_abort` reaches the provider. On each side, as soon as it has given
+	// the round up, nothing is being signed and the transaction is not among the candidates:
+	// there is no pending splice at all, and the funding is as it was.
+	use Blip36SpliceStage::{BeingSigned, Funding, Nowhere};
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let prev_funding_txid = blip36_funding_txid(wallet);
+
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let _signing_event = get_event!(wallet, Event::FundingTransactionReadyForSigning);
+	let funding_txid = blip36_being_signed(provider).unwrap().txid;
+	for node in [provider, wallet] {
+		assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
+	}
+
+	wallet.node.cancel_funding_contributed(&channel_id, &provider_id).unwrap();
+	let reason = NegotiationFailureReason::LocallyCanceled;
+	blip36_expect_fee_only_failed(wallet, &channel_id, &handshake.wallet_contribution, reason);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	assert_eq!(blip36_being_signed(wallet), None);
+	assert_eq!(blip36_splice_stage(wallet, funding_txid), Nowhere);
+	assert_eq!(wallet.node.list_channels()[0].splice_details, None);
+	// The provider has not heard yet.
+	assert!(blip36_being_signed(provider).unwrap().sold.is_some());
+	assert_eq!(blip36_splice_stage(provider, funding_txid), BeingSigned);
+
+	provider.node.handle_tx_abort(wallet_id, &tx_abort);
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(matches!(events[0], Event::DiscardFunding { .. }), "{events:?}");
+	assert!(matches!(events[1], Event::SpliceNegotiationFailed { .. }), "{events:?}");
+	let tx_abort_echo = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
+	wallet.node.handle_tx_abort(provider_id, &tx_abort_echo);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+	for node in [provider, wallet] {
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Nowhere);
+		assert_eq!(node.node.list_channels()[0].splice_details, None);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
+	}
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_channel_details_of_a_purchase_being_signed_across_a_reconnection() {
+	// F9a. The connection drops while a purchase is being signed, with no restart, once
+	// before the wallet has signed and once after both `commitment_signed` were processed.
+	// The round is resumed, so it is still being signed on both sides, and the seller still
+	// shows what it sold: it has not restarted. The one thing lost is the provider's
+	// `commitment_signed` that the wallet had only set aside, which the provider sends again.
+	do_blip36_channel_details_across_a_reconnection(false);
+	do_blip36_channel_details_across_a_reconnection(true);
+}
+
+#[cfg(test)]
+fn do_blip36_channel_details_across_a_reconnection(wallet_signed: bool) {
+	use Blip36SpliceStage::{BeingSigned, Negotiated};
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	if wallet_signed {
+		blip36_sign_funding_transaction(wallet);
+		check_added_monitors(wallet, 1);
+		let wallet_commit_sig = get_htlc_update_msgs(wallet, &provider_id);
+		let _ = expect_splice_commitments_signed_event(wallet, &provider_id);
+		provider.node.handle_commitment_signed(wallet_id, &wallet_commit_sig.commitment_signed[0]);
+		check_added_monitors(provider, 1);
+		let _ = expect_splice_commitments_signed_event(provider, &wallet_id);
+		// The provider's `tx_signatures` are lost with the connection.
+		let _ = get_event_msg!(provider, MessageSendEvent::SendTxSignatures, wallet_id);
+	}
+	let provider_before = blip36_being_signed(provider).unwrap();
+	let wallet_before = blip36_being_signed(wallet).unwrap();
+	let funding_txid = provider_before.txid;
+	assert!(provider_before.sold.is_some());
+	assert_eq!(wallet_before.bought, provider_before.sold);
+	assert_eq!((provider_before.we_signed, provider_before.they_signed), (true, wallet_signed));
+	assert_eq!(
+		(wallet_before.we_signed, wallet_before.they_signed),
+		(wallet_signed, wallet_signed)
+	);
+
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	// Disconnected, nothing has changed on either side.
+	assert_eq!(blip36_being_signed(provider), Some(provider_before.clone()));
+	assert_eq!(blip36_being_signed(wallet), Some(wallet_before.clone()));
+
+	let mut reconnect_args = ReconnectArgs::new(provider, wallet);
+	reconnect_args.send_announcement_sigs = (true, true);
+	if wallet_signed {
+		// The provider sends its `tx_signatures` again, and the wallet answers with its own.
+		reconnect_args.send_interactive_tx_sigs = (false, true);
+		reconnect_nodes(reconnect_args);
+		let wallet_tx_signatures =
+			get_event_msg!(wallet, MessageSendEvent::SendTxSignatures, provider_id);
+		expect_splice_pending_event(wallet, &provider_id);
+		assert_eq!(blip36_being_signed(provider), Some(provider_before));
+		assert_eq!(blip36_splice_stage(provider, funding_txid), BeingSigned);
+		provider.node.handle_tx_signatures(wallet_id, &wallet_tx_signatures);
+		expect_splice_pending_event(provider, &wallet_id);
+		assert_eq!(provider.tx_broadcaster.txn_broadcast().len(), 1);
+		assert_eq!(wallet.tx_broadcaster.txn_broadcast().len(), 1);
+	} else {
+		// The provider sends its `commitment_signed` again, and the wallet sets it aside
+		// again: it has not signed.
+		reconnect_args.send_interactive_tx_commit_sig = (false, true);
+		reconnect_nodes(reconnect_args);
+		assert_eq!(blip36_being_signed(provider), Some(provider_before));
+		assert_eq!(blip36_being_signed(wallet), Some(wallet_before));
+		for node in [provider, wallet] {
+			assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
+		}
+		let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+		assert_eq!(signed.splice_tx.compute_txid(), funding_txid);
+	}
+	for node in [provider, wallet] {
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
+	}
+}
+
+#[test]
+fn blip36_channel_details_of_a_purchase_being_signed_after_reload() {
 	// F9a. Both nodes restart while a purchase awaits signatures, and again between the
-	// exchange of `tx_signatures` and the lock. The channel's answer is the same after each
-	// restart, but for the seller's purchase: the buyer's request is kept with its
-	// contribution, so the buyer still shows the purchase; the seller does not persist the
-	// request it accepted, and shows a splice being signed with no purchase.
-	use crate::ln::channel_state::SpliceSigning;
+	// exchange of `tx_signatures` and the lock. What the pending splice's details give is the
+	// same after each restart, so the buyer still derives what it bought. The seller does
+	// not persist the request it accepted: after the restart it is signing a round in which
+	// it shows nothing sold.
+	use Blip36SpliceStage::{BeingSigned, Funding, Negotiated};
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	// Declared by kind: each restart's objects borrow those declared before them.
@@ -27983,12 +28259,13 @@ fn blip36_channel_details_splice_signing_after_reload() {
 	let purchase = Some((request, provider_added));
 	blip36_build_splice_transaction(&nodes[0], &nodes[1], channel_id, &handshake);
 	let _signing_event = get_event!(nodes[1], Event::FundingTransactionReadyForSigning);
-	let funding_txid = blip36_signing_and_unlocked(&nodes[0]).0.unwrap().funding_txid;
-	let signing = |we_signed, they_signed, purchase: &Option<_>| {
-		Some(SpliceSigning { funding_txid, we_signed, they_signed, purchase: purchase.clone() })
-	};
-	assert_eq!(blip36_signing_and_unlocked(&nodes[0]).0, signing(true, false, &purchase));
-	assert_eq!(blip36_signing_and_unlocked(&nodes[1]).0, signing(false, false, &purchase));
+	let provider_before = blip36_being_signed(&nodes[0]).unwrap();
+	let wallet_before = blip36_being_signed(&nodes[1]).unwrap();
+	let funding_txid = provider_before.txid;
+	assert_eq!(provider_before.sold, purchase);
+	assert_eq!(wallet_before.bought, purchase);
+	assert_eq!((provider_before.we_signed, provider_before.they_signed), (true, false));
+	assert_eq!((wallet_before.we_signed, wallet_before.they_signed), (false, false));
 
 	// Both restart while awaiting signatures.
 	let provider_ser = nodes[0].node.encode();
@@ -28014,25 +28291,32 @@ fn blip36_channel_details_splice_signing_after_reload() {
 		wallet_chain_monitor,
 		wallet_reload
 	);
-	// The seller's signatures were persisted; its purchase was not. The buyer's was.
-	assert_eq!(blip36_signing_and_unlocked(&nodes[0]), (signing(true, false, &None), vec![]));
-	assert_eq!(blip36_signing_and_unlocked(&nodes[1]), (signing(false, false, &purchase), vec![]));
+	// The provider's signatures were persisted; the request it accepted was not. The
+	// wallet's details are as they were: it derives the same purchase.
+	let provider_after = Blip36BeingSigned { sold: None, ..provider_before.clone() };
+	assert_eq!(blip36_being_signed(&nodes[0]), Some(provider_after.clone()));
+	assert_eq!(blip36_being_signed(&nodes[1]), Some(wallet_before.clone()));
+	for node in [&nodes[0], &nodes[1]] {
+		assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
+	}
 
 	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 	reconnect_args.send_announcement_sigs = (true, true);
 	reconnect_args.send_interactive_tx_commit_sig = (false, true);
 	reconnect_nodes(reconnect_args);
-	assert_eq!(blip36_signing_and_unlocked(&nodes[1]).0, signing(false, false, &purchase));
+	assert_eq!(blip36_being_signed(&nodes[0]), Some(provider_after));
+	assert_eq!(blip36_being_signed(&nodes[1]), Some(wallet_before));
 
-	// The signatures are exchanged: unlocked on both sides.
+	// The signatures are exchanged: a negotiated candidate on both sides.
 	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
 	assert_eq!(signed.splice_tx.compute_txid(), funding_txid);
 	for node in [&nodes[0], &nodes[1]] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![funding_txid]));
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
 	}
 
-	// Both restart between the exchange of `tx_signatures` and the lock: the unlocked
-	// splice is still there.
+	// Both restart between the exchange of `tx_signatures` and the lock: it is still a
+	// negotiated candidate.
 	let provider_ser = nodes[0].node.encode();
 	let provider_monitor = get_monitor!(nodes[0], channel_id).encode();
 	let wallet_ser = nodes[1].node.encode();
@@ -28057,15 +28341,16 @@ fn blip36_channel_details_splice_signing_after_reload() {
 		wallet_reload_2
 	);
 	for node in [&nodes[0], &nodes[1]] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![funding_txid]));
-		assert_eq!(blip36_funding_txid(node), prev_funding_txid);
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
+		assert_eq!(blip36_splice_stage(node, prev_funding_txid), Funding);
 	}
 	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 	reconnect_args.send_announcement_sigs = (true, true);
 	reconnect_nodes(reconnect_args);
 	let (provider, wallet) = (&nodes[0], &nodes[1]);
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![funding_txid]));
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
 	}
 
 	// It locks, and is the channel's funding.
@@ -28074,8 +28359,197 @@ fn blip36_channel_details_splice_signing_after_reload() {
 	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
 	assert!(locked.stfu.is_none());
 	for node in [provider, wallet] {
-		assert_eq!(blip36_signing_and_unlocked(node), (None, vec![]));
-		assert_eq!(blip36_funding_txid(node), funding_txid);
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Funding);
 	}
 	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_channel_details_of_a_purchase_after_reload_once_signed() {
+	// F9a. Both nodes restart once the wallet has signed and each has processed the other's
+	// `commitment_signed`: the provider's `tx_signatures` were on their way and are lost.
+	// What had been signed and received was persisted on both sides, so both still show
+	// their own signatures held and the counterparty's `commitment_signed` processed; the
+	// seller shows nothing sold any more. The signatures are exchanged at the reconnection.
+	use Blip36SpliceStage::{BeingSigned, Negotiated};
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let provider_persister;
+	let wallet_persister;
+	let provider_chain_monitor;
+	let wallet_chain_monitor;
+	let provider_reload;
+	let wallet_reload;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	blip36_set_will_fund_rates(&nodes[0], &nodes[1]);
+	let channel_id = blip36_open_channel(&nodes);
+
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake = blip36_purchase_answered(&nodes[0], &nodes[1], channel_id, buyer, 50_000, adds);
+	blip36_build_splice_transaction(&nodes[0], &nodes[1], channel_id, &handshake);
+	blip36_sign_funding_transaction(&nodes[1]);
+	check_added_monitors(&nodes[1], 1);
+	let wallet_commit_sig = get_htlc_update_msgs(&nodes[1], &provider_id);
+	let _ = expect_splice_commitments_signed_event(&nodes[1], &provider_id);
+	nodes[0].node.handle_commitment_signed(wallet_id, &wallet_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[0], 1);
+	let _ = expect_splice_commitments_signed_event(&nodes[0], &wallet_id);
+	let _ = get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, wallet_id);
+	let provider_before = blip36_being_signed(&nodes[0]).unwrap();
+	let wallet_before = blip36_being_signed(&nodes[1]).unwrap();
+	let funding_txid = provider_before.txid;
+	assert!(provider_before.sold.is_some());
+	assert_eq!(wallet_before.bought, provider_before.sold);
+	assert_eq!((provider_before.we_signed, provider_before.they_signed), (true, true));
+	assert_eq!((wallet_before.we_signed, wallet_before.they_signed), (true, true));
+
+	let provider_ser = nodes[0].node.encode();
+	let provider_monitor = get_monitor!(nodes[0], channel_id).encode();
+	let wallet_ser = nodes[1].node.encode();
+	let wallet_monitor = get_monitor!(nodes[1], channel_id).encode();
+	nodes[0].node.peer_disconnected(wallet_id);
+	nodes[1].node.peer_disconnected(provider_id);
+	reload_node!(
+		nodes[0],
+		&provider_ser,
+		&[&provider_monitor],
+		provider_persister,
+		provider_chain_monitor,
+		provider_reload
+	);
+	nodes[0].node.set_will_fund_rates(Some(blip36_will_fund_rates(blip36_funding_rate())));
+	reload_node!(
+		nodes[1],
+		&wallet_ser,
+		&[&wallet_monitor],
+		wallet_persister,
+		wallet_chain_monitor,
+		wallet_reload
+	);
+	let provider_after = Blip36BeingSigned { sold: None, ..provider_before };
+	assert_eq!(blip36_being_signed(&nodes[0]), Some(provider_after));
+	assert_eq!(blip36_being_signed(&nodes[1]), Some(wallet_before));
+	for node in [&nodes[0], &nodes[1]] {
+		assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
+	}
+
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_interactive_tx_sigs = (false, true);
+	reconnect_nodes(reconnect_args);
+	let wallet_tx_signatures =
+		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, provider_id);
+	expect_splice_pending_event(&nodes[1], &provider_id);
+	nodes[0].node.handle_tx_signatures(wallet_id, &wallet_tx_signatures);
+	expect_splice_pending_event(&nodes[0], &wallet_id);
+	assert_eq!(nodes[0].tx_broadcaster.txn_broadcast().len(), 1);
+	assert_eq!(nodes[1].tx_broadcaster.txn_broadcast().len(), 1);
+	for node in [&nodes[0], &nodes[1]] {
+		assert_eq!(blip36_being_signed(node), None);
+		assert_eq!(blip36_splice_stage(node, funding_txid), Negotiated);
+	}
+}
+
+#[test]
+fn blip36_seller_shows_nothing_sold_in_a_replacement_of_its_purchase() {
+	// F9a, from its review. The provider sold funds in a splice that is signed and not
+	// locked; both nodes wait for confirmations here, so the provider accepts a replacement.
+	// The wallet's side of the replacement is written by hand, as a wallet of ours does not
+	// replace its purchase: `tx_init_rbf` at twice the feerate, the shared input, the new
+	// funding output, `tx_complete`. The provider carries its part into the new round. A
+	// replacement is never a purchase: while it is being signed the provider shows nothing
+	// sold in it. (Stage G has the seller refuse such a replacement.)
+	use Blip36SpliceStage::{BeingSigned, Negotiated};
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let prev_funding_txo = provider.node.list_channels()[0].funding_txo.unwrap();
+	let channel_value = provider.node.list_channels()[0].channel_value_satoshis;
+
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake = blip36_purchase_answered(provider, wallet, channel_id, buyer, 50_000, adds);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	assert!(blip36_being_signed(provider).unwrap().sold.is_some());
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	let purchase_txid = signed.splice_tx.compute_txid();
+	assert!(signed.provider_splice_locked.is_none());
+	assert_eq!(blip36_being_signed(provider), None);
+	assert_eq!(blip36_splice_stage(provider, purchase_txid), Negotiated);
+
+	// The channel becomes quiescent for the wallet, and the wallet asks to replace the
+	// splice, paying 400 sats of fee from its balance.
+	wallet.node.maybe_propose_quiescence(&provider_id, &channel_id).unwrap();
+	let stfu_wallet = get_event_msg!(wallet, MessageSendEvent::SendStfu, provider_id);
+	provider.node.handle_stfu(wallet_id, &stfu_wallet);
+	let _stfu_provider = get_event_msg!(provider, MessageSendEvent::SendStfu, wallet_id);
+	let wallet_pays: i64 = -400;
+	let tx_init_rbf = msgs::TxInitRbf {
+		channel_id,
+		locktime: handshake.splice_init.locktime,
+		feerate_sat_per_1000_weight: handshake.splice_init.funding_feerate_per_kw * 2,
+		funding_output_contribution: Some(wallet_pays),
+	};
+	provider.node.handle_tx_init_rbf(wallet_id, &tx_init_rbf);
+	let tx_ack_rbf = get_event_msg!(provider, MessageSendEvent::SendTxAckRbf, wallet_id);
+	let provider_adds = tx_ack_rbf.funding_output_contribution.unwrap();
+	assert!(provider_adds > 0);
+	// The replacement is being built: nothing is being signed yet.
+	assert_eq!(blip36_being_signed(provider), None);
+
+	let shared_input = msgs::TxAddInput {
+		channel_id,
+		serial_id: 0,
+		prevtx: None,
+		prevtx_out: prev_funding_txo.index as u32,
+		sequence: 0xFFFF_FFFD,
+		shared_input_txid: Some(prev_funding_txo.txid),
+	};
+	provider.node.handle_tx_add_input(wallet_id, &shared_input);
+	let _provider_coin = get_event_msg!(provider, MessageSendEvent::SendTxAddInput, wallet_id);
+	let shared_output = msgs::TxAddOutput {
+		channel_id,
+		serial_id: 2,
+		sats: (channel_value as i64 + wallet_pays + provider_adds) as u64,
+		script: handshake.new_funding_script(),
+	};
+	provider.node.handle_tx_add_output(wallet_id, &shared_output);
+	// The provider adds what is left of its part, then says it is done; the wallet has
+	// nothing more to add.
+	let tx_complete = msgs::TxComplete { channel_id };
+	let mut wallet_sent_tx_complete = false;
+	loop {
+		let mut msg_events = provider.node.get_and_clear_pending_msg_events();
+		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+		match msg_events.remove(0) {
+			MessageSendEvent::SendTxAddOutput { .. } => {
+				provider.node.handle_tx_complete(wallet_id, &tx_complete);
+				wallet_sent_tx_complete = true;
+			},
+			MessageSendEvent::SendTxComplete { .. } => {
+				if !wallet_sent_tx_complete {
+					provider.node.handle_tx_complete(wallet_id, &tx_complete);
+				}
+				break;
+			},
+			msg_event => panic!("Unexpected event {msg_event:?}"),
+		}
+	}
+
+	// The replacement is being signed by the provider, which is asked for its coin's
+	// signature. Nothing is sold in it. The purchase is still a negotiated candidate.
+	let _signing_event = get_event!(provider, Event::FundingTransactionReadyForSigning);
+	let replacement = blip36_being_signed(provider).unwrap();
+	assert_ne!(replacement.txid, purchase_txid);
+	assert!(!replacement.is_initiator);
+	assert!(!replacement.we_signed && !replacement.they_signed);
+	assert_eq!(replacement.sold, None);
+	assert_eq!(replacement.bought, None);
+	assert_eq!(blip36_splice_stage(provider, replacement.txid), BeingSigned);
+	assert_eq!(blip36_splice_stage(provider, purchase_txid), Negotiated);
 }
