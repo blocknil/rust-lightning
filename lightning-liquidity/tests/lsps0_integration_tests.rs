@@ -170,6 +170,47 @@ fn list_protocols_request_with_oversized_id_is_rejected() {
 }
 
 #[test]
+fn unknown_method_request_to_client_is_a_bad_message() {
+	// bLIP-50: a client only expects responses and notifications, so a request is a "bad message
+	// format", whatever its method. The client keeps ignoring such a peer, as before.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (service_config, client_config) = lsps_service_and_client_configs();
+
+	let service_node_id = nodes[0].node.get_our_node_id();
+
+	let LSPSNodes { service_node: _, client_node } = create_service_and_client_nodes(
+		nodes,
+		service_config,
+		client_config,
+		Arc::new(DefaultTimeProvider),
+	);
+
+	let payload =
+		r#"{"jsonrpc":"2.0","id":"vendor-1","method":"vendor.get_config","params":{}}"#.to_string();
+	assert!(client_node
+		.liquidity_manager
+		.handle_custom_message(RawLSPSMessage { payload }, service_node_id)
+		.is_err());
+	let response = get_lsps_message!(client_node, service_node_id);
+	let parsed_response: serde_json::Value = serde_json::from_str(&response.payload).unwrap();
+	assert_eq!(parsed_response["id"], serde_json::Value::Null);
+	assert_eq!(parsed_response["error"]["code"], -32700);
+
+	// Ignored from now on: a later message gets nothing.
+	let payload =
+		r#"{"jsonrpc":"2.0","id":"vendor-2","method":"vendor.get_config","params":{}}"#.to_string();
+	assert!(client_node
+		.liquidity_manager
+		.handle_custom_message(RawLSPSMessage { payload }, service_node_id)
+		.is_err());
+	assert_eq!(client_node.liquidity_manager.get_and_clear_pending_msg().len(), 0);
+}
+
+#[test]
 fn response_from_other_peer_is_ignored() {
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);

@@ -644,12 +644,55 @@ where
 		Ok(did_persist)
 	}
 
+	// Answers a message we could not read with a -32700 "parse error" and ignores its sender for
+	// the rest of the connection.
+	fn ignore_peer_after_bad_message(&self, sender_node_id: PublicKey) -> LightningError {
+		let mut message_queue_notifier = self.pending_messages.notifier();
+
+		let error = LSPSResponseError {
+			code: JSONRPC_INVALID_MESSAGE_ERROR_CODE,
+			message: JSONRPC_INVALID_MESSAGE_ERROR_MESSAGE.to_string(),
+			data: None,
+		};
+
+		message_queue_notifier.enqueue(&sender_node_id, LSPSMessage::Invalid(error));
+		self.ignored_peers.write().unwrap().insert(sender_node_id);
+		let err = format!(
+			"Failed to deserialize invalid LSPS message. Ignoring peer {} from now on.",
+			sender_node_id
+		);
+		LightningError { err, action: ErrorAction::IgnoreAndLog(Level::Info) }
+	}
+
 	fn handle_lsps_message(
 		&self, msg: LSPSMessage, sender_node_id: &PublicKey,
 	) -> Result<(), lightning::ln::msgs::LightningError> {
 		match msg {
 			LSPSMessage::Invalid(_error) => {
 				return Err(LightningError { err: format!("{} did not understand a message we previously sent, maybe they don't support a protocol we are trying to use?", sender_node_id), action: ErrorAction::IgnoreAndLog(Level::Error)});
+			},
+			LSPSMessage::MethodNotFound(request_id) => {
+				if self.lsps0_service_handler.is_some() {
+					// bLIP-50: an LSP answers a request for a method it doesn't recognize with
+					// -32601 "Method not found", so the client learns the method isn't supported.
+					// The sender stays heard: an unknown method isn't a bad message.
+					let mut message_queue_notifier = self.pending_messages.notifier();
+					message_queue_notifier
+						.enqueue(sender_node_id, LSPSMessage::MethodNotFound(request_id));
+					// Not a failure: the `Err` only gets the event logged, as this manager has no
+					// logger of its own.
+					return Err(LightningError {
+						err: format!(
+							"Received a request for an unknown method from {}; answered -32601.",
+							sender_node_id
+						),
+						action: ErrorAction::IgnoreAndLog(Level::Debug),
+					});
+				} else {
+					// bLIP-50: a client only expects responses and notifications, so a request
+					// is a bad message.
+					return Err(self.ignore_peer_after_bad_message(*sender_node_id));
+				}
 			},
 			LSPSMessage::LSPS0(msg @ LSPS0Message::Response(..)) => {
 				self.lsps0_client_handler.handle_message(msg, sender_node_id)?;
@@ -808,23 +851,7 @@ where
 					&mut request_id_to_method_map,
 				)
 			}
-			.map_err(|_| {
-				let mut message_queue_notifier = self.pending_messages.notifier();
-
-				let error = LSPSResponseError {
-					code: JSONRPC_INVALID_MESSAGE_ERROR_CODE,
-					message: JSONRPC_INVALID_MESSAGE_ERROR_MESSAGE.to_string(),
-					data: None,
-				};
-
-				message_queue_notifier.enqueue(&sender_node_id, LSPSMessage::Invalid(error));
-				self.ignored_peers.write().unwrap().insert(sender_node_id);
-				let err = format!(
-					"Failed to deserialize invalid LSPS message. Ignoring peer {} from now on.",
-					sender_node_id
-				);
-				LightningError { err, action: ErrorAction::IgnoreAndLog(Level::Info) }
-			})?
+			.map_err(|_| self.ignore_peer_after_bad_message(sender_node_id))?
 		};
 
 		self.handle_lsps_message(message, &sender_node_id)
