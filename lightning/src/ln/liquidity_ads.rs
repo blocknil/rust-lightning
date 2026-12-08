@@ -62,6 +62,10 @@ impl Writeable for FundingRate {
 	}
 }
 
+// Blocknil patch (bLIP-36 G2): since G2 this is also a storage format: a stored channel holds
+// it inside the record of a purchase (`LiquidityPurchase`). Reading it more strictly than it
+// was written can make a stored channel unreadable, so any tightening must accept every value
+// an earlier build may have stored.
 impl Readable for FundingRate {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		Ok(Self {
@@ -305,6 +309,10 @@ impl Writeable for PaymentDetails {
 	}
 }
 
+// Blocknil patch (bLIP-36 G2): since G2 this is also a storage format: a stored channel holds
+// it inside the record of a purchase (`LiquidityPurchase`). Reading it more strictly than it
+// was written can make a stored channel unreadable, so any tightening must accept every value
+// an earlier build may have stored.
 impl Readable for PaymentDetails {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		let payment_type = BigSize::read(r)?.0;
@@ -372,6 +380,10 @@ impl Writeable for RequestFunds {
 	}
 }
 
+// Blocknil patch (bLIP-36 G2): since G2 this is also a storage format: a stored channel holds
+// it inside the record of a purchase (`LiquidityPurchase`). Reading it more strictly than it
+// was written can make a stored channel unreadable, so any tightening must accept every value
+// an earlier build may have stored.
 impl Readable for RequestFunds {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		Ok(Self {
@@ -545,9 +557,11 @@ pub fn fees(
 ///
 /// Blocknil patch (bLIP-36 stage G, steps G1 and G2; infra `docs/notes/blip36-stage-g-design.md`
 /// §5 and §6). Kept with the round under negotiation, then with the splice candidate the round
-/// produced, and written with them: bLIP-36 (line 227) has the buyer "MUST persist the liquidity
-/// fees owed for this funding transaction", and the seller needs it after a restart to refuse a
-/// replacement of the purchase (G5).
+/// produced, and written with them, until the splice locks: the seller needs it after a restart
+/// to refuse a replacement of the purchase (G5). It does not by itself meet bLIP-36 line 227,
+/// where a buyer paying with `from_future_htlc` "MUST persist the liquidity fees owed for this
+/// funding transaction and the corresponding `payment_hash`es" for the `update_add_htlc`s that
+/// arrive after the lock: that is met past the lock, in ldk-node (stage F's F13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiquidityPurchase {
 	is_buyer: bool,
@@ -1492,5 +1506,27 @@ mod tests {
 		}
 		let too_much = write(169, 500, MAX_MONEY_SAT + 1);
 		assert_eq!(read_fails::<LiquidityPurchase>(&too_much), DecodeError::InvalidValue);
+	}
+
+	#[test]
+	fn liquidity_purchase_golden_encoding() {
+		// G2: the record is stored in channels, so its encoding is fixed. A buyer's record of
+		// row 11 of the fixed table, paid by type 128 with one hash, written out by hand: a
+		// length-prefixed TLV stream of the fields, each integer at its full width.
+		let request = RequestFunds {
+			payment_details: PaymentDetails::FromFutureHtlc { payment_hashes: vec![hashes()[0]] },
+			..purchase_request(PaymentDetails::FromChannelBalance)
+		};
+		let purchase = LiquidityPurchase::new(true, request, 200_000, 253).unwrap();
+		let bytes = hex("67
+			 00 01 01
+			 02 3e 00000000000186a0
+			       0000c350 001e8480 029c 0032 00000000 00000000
+			       80 20 80417c0c91deb72606958425ea1552a045a55a250e91870231b486dcb2106734
+			 04 08 0000000000030d40
+			 06 04 000000fd
+			 08 08 00000000000000a9
+			 0a 08 00000000000001f4");
+		assert_round_trip(&bytes, &purchase);
 	}
 }

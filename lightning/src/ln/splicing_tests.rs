@@ -30317,9 +30317,11 @@ fn blip36_g1_no_buyer_record_when_will_fund_fails_after_it_is_built() {
 
 // bLIP-36 stage G, step G2: the record of a purchase is stored with its round while the round's
 // signatures are exchanged, then with its negotiated candidate until the splice locks (infra
-// `docs/notes/blip36-stage-g-design.md` §6). bLIP-36 line 227: the buyer "MUST persist the
-// liquidity fees owed for this funding transaction"; the seller's record is what G5 reads to
-// refuse a replacement of the purchase after a reload (§9).
+// `docs/notes/blip36-stage-g-design.md` §6). The seller's record is what G5 reads to refuse a
+// replacement of the purchase after a reload (§9). It is kept until the lock only: bLIP-36 line
+// 227, where a buyer paying with `from_future_htlc` "MUST persist the liquidity fees owed for
+// this funding transaction and the corresponding `payment_hash`es" for the `update_add_htlc`s
+// that arrive after the lock, is met past the lock, in ldk-node (stage F's F13).
 
 /// The two nodes of the G2 tests: the provider, selling at [`blip36_funding_rate`], and the
 /// wallet, with the 100,000 sat channel of [`blip36_open_channel`] between them.
@@ -30371,11 +30373,19 @@ fn blip36_g2_channel_hash<'a, 'b, 'c>(
 	bitcoin::hashes::sha256::Hash::hash(&bytes).to_string()
 }
 
-/// What the code before G2 (G1, `e08292f15`) wrote for the provider's and the wallet's channel
-/// in the flows of [`blip36_g2_purchase_awaiting_signatures`] and
-/// [`blip36_g2_splice_in_awaiting_signatures`], by [`blip36_g2_channel_hash`]: while the round
-/// awaits signatures, and once [`blip36_sign_splice_transaction`] has exchanged them. Taken by
-/// running these flows on that commit, before any of G2 was written.
+/// What the code before G2 wrote for the provider's and the wallet's channel in the flows of
+/// [`blip36_g2_purchase_awaiting_signatures`] and [`blip36_g2_splice_in_awaiting_signatures`],
+/// by [`blip36_g2_channel_hash`]: while the round awaits signatures, and once
+/// [`blip36_sign_splice_transaction`] has exchanged them. Taken by running these flows on G1
+/// (`e08292f15`), before any of G2 was written; they hold unchanged on r9 `f7646f8b2`, G2's
+/// base.
+///
+/// They are a one-time proof that G2 adds nothing but the record, and any later change to the
+/// flows, to the test network or to what a channel writes can break them. To repair them, take
+/// the hashes again on the parent commit of the change that breaks them (where G2 is in, run
+/// the same flows with the records dropped, as [`blip36_g2_drop_records`] does), and keep the
+/// assertion they make: a channel with its records dropped writes the bytes of one that never
+/// had any.
 #[cfg(test)]
 struct Blip36G2Before {
 	awaiting_signatures: [&'static str; 2],
