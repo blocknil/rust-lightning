@@ -1965,6 +1965,7 @@ fn route_blinding_spec_test_vector() {
 		fn sign_gossip_message(&self, _msg: UnsignedGossipMessage) -> Result<Signature, ()> { unreachable!() }
 
 		fn sign_message(&self, msg: &[u8]) -> Result<String, ()> { crate::util::message_signing::sign(msg, &self.node_secret) }
+		fn sign_liquidity_ads_purchase(&self, _rate: &crate::ln::liquidity_ads::FundingRate, _script: &bitcoin::Script) -> Result<Signature, ()> { unreachable!() }
 	}
 	let logger = test_utils::TestLogger::with_id("".to_owned());
 
@@ -2279,6 +2280,7 @@ fn test_trampoline_inbound_payment_decoding() {
 		) -> Result<schnorr::Signature, ()> { unreachable!() }
 		fn sign_gossip_message(&self, _msg: UnsignedGossipMessage) -> Result<Signature, ()> { unreachable!() }
 		fn sign_message(&self, msg: &[u8]) -> Result<String, ()> { crate::util::message_signing::sign(msg, &self.node_secret) }
+		fn sign_liquidity_ads_purchase(&self, _rate: &crate::ln::liquidity_ads::FundingRate, _script: &bitcoin::Script) -> Result<Signature, ()> { unreachable!() }
 	}
 	let logger = test_utils::TestLogger::with_id("".to_owned());
 
