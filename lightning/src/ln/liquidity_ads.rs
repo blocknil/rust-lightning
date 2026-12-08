@@ -593,6 +593,14 @@ impl LiquidityPurchase {
 			seller_contribution_sats,
 			false,
 		)?;
+		// A test of a fee mismatch puts the buyer's fee off from the seller's.
+		#[cfg(test)]
+		let fees = if is_buyer {
+			let skew_sat = test_switches::buyer_fee_skew_sat();
+			Fees { mining_sat: fees.mining_sat, service_sat: fees.service_sat + skew_sat }
+		} else {
+			fees
+		};
 		let fits = fees.total_sat().checked_mul(1000).is_some_and(|msat| msat <= i64::MAX as u64);
 		if !fits {
 			return Err(());
@@ -748,6 +756,64 @@ pub fn splice_reserve_sat(
 		is_0reserve,
 	)
 	.ok()
+}
+
+/// Blocknil patch (bLIP-36 G4a): switches for tests only, never built outside `cfg(test)`.
+///
+/// Types 0 and 130 have the liquidity fee move inside the splice (G4a), but are still refused
+/// by the seller at accept and can't be asked for by the buyer: that refusal is lifted only in
+/// a later step (G4b). [`lift_fee_from_channel_balance_refusal`] lifts it for the tests of the
+/// fee's move, on both sides. [`skew_buyer_fee`] puts the fee a buyer computes off from the
+/// seller's, so that the two sides sign different commitments.
+///
+/// Both are thread-local: a test's nodes run on its thread, and no other test sees them. Each
+/// returns a guard that sets the switch back when dropped.
+#[cfg(test)]
+pub(crate) mod test_switches {
+	use core::cell::Cell;
+
+	std::thread_local! {
+		static FEE_FROM_CHANNEL_BALANCE_SOLD: Cell<bool> = Cell::new(false);
+		static BUYER_FEE_SKEW_SAT: Cell<u64> = Cell::new(0);
+	}
+
+	/// Sets its switch back when dropped.
+	#[must_use]
+	pub(crate) struct Guard {
+		fee_skew: bool,
+	}
+
+	impl Drop for Guard {
+		fn drop(&mut self) {
+			if self.fee_skew {
+				BUYER_FEE_SKEW_SAT.with(|skew| skew.set(0));
+			} else {
+				FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(false));
+			}
+		}
+	}
+
+	/// Types 0 and 130 are sold and may be asked for until the guard is dropped.
+	pub(crate) fn lift_fee_from_channel_balance_refusal() -> Guard {
+		FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(true));
+		Guard { fee_skew: false }
+	}
+
+	/// Whether types 0 and 130 are sold and may be asked for.
+	pub(crate) fn fee_from_channel_balance_sold() -> bool {
+		FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.get())
+	}
+
+	/// A buyer's record of a purchase has a service fee `skew_sat` above what [`super::fees`]
+	/// computes, until the guard is dropped. A seller's record is not touched.
+	pub(crate) fn skew_buyer_fee(skew_sat: u64) -> Guard {
+		BUYER_FEE_SKEW_SAT.with(|skew| skew.set(skew_sat));
+		Guard { fee_skew: true }
+	}
+
+	pub(super) fn buyer_fee_skew_sat() -> u64 {
+		BUYER_FEE_SKEW_SAT.with(|skew| skew.get())
+	}
 }
 
 #[cfg(test)]

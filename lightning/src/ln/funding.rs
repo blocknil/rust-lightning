@@ -1576,20 +1576,35 @@ impl FundingContribution {
 		if !self.is_fee_only() {
 			return Err(FundingContributionError::InvalidFundingRequest);
 		}
-		match &request.payment_details {
-			PaymentDetails::FromFutureHtlc { payment_hashes } => {
-				if payment_hashes.is_empty()
-					|| payment_hashes.len() > MAX_FUNDING_REQUEST_PAYMENT_HASHES
-				{
+		// Blocknil patch (bLIP-36 G4a): types 0 and 130 may be asked for only by a test, with a
+		// switch that exists in no build but the tests' (lifted in G4b). Type 130's hashes are
+		// held to the rules of 128's.
+		#[cfg(test)]
+		let fee_from_channel_balance_sold =
+			crate::ln::liquidity_ads::test_switches::fee_from_channel_balance_sold();
+		#[cfg(not(test))]
+		let fee_from_channel_balance_sold = false;
+		let payment_hashes = match &request.payment_details {
+			PaymentDetails::FromFutureHtlc { payment_hashes } => Some(payment_hashes),
+			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes }
+				if fee_from_channel_balance_sold =>
+			{
+				Some(payment_hashes)
+			},
+			PaymentDetails::FromChannelBalance if fee_from_channel_balance_sold => None,
+			_ => return Err(FundingContributionError::InvalidFundingRequest),
+		};
+		if let Some(payment_hashes) = payment_hashes {
+			if payment_hashes.is_empty()
+				|| payment_hashes.len() > MAX_FUNDING_REQUEST_PAYMENT_HASHES
+			{
+				return Err(FundingContributionError::InvalidFundingRequest);
+			}
+			for (idx, payment_hash) in payment_hashes.iter().enumerate() {
+				if payment_hashes[..idx].contains(payment_hash) {
 					return Err(FundingContributionError::InvalidFundingRequest);
 				}
-				for (idx, payment_hash) in payment_hashes.iter().enumerate() {
-					if payment_hashes[..idx].contains(payment_hash) {
-						return Err(FundingContributionError::InvalidFundingRequest);
-					}
-				}
-			},
-			_ => return Err(FundingContributionError::InvalidFundingRequest),
+			}
 		}
 		let rate = &request.funding_rate;
 		if request.requested_sats < rate.min_funding_amount_sat as u64

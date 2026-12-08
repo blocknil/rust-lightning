@@ -2932,10 +2932,17 @@ impl FundingScope {
 	}
 
 	/// Constructs a `FundingScope` for splicing a channel.
+	///
+	/// Blocknil patch (bLIP-36 G4a): `fee_shift_msat` is what a purchase of liquidity paid from
+	/// the buyer's channel balance does to our balance in the new funding
+	/// ([`LiquidityPurchase::fee_shift_msat`]: minus the fee for the buyer, plus it for the
+	/// seller, zero for every other splice). The scope's balances are then those of the new
+	/// funding's commitments, and the counterparty's moves by the opposite amount. Who owns
+	/// what in the splice transaction is not shifted (see `into_interactive_tx_constructor`).
 	fn for_splice<SP: SignerProvider>(
 		prev_funding: &Self, context: &ChannelContext<SP>, our_funding_contribution: SignedAmount,
 		their_funding_contribution: SignedAmount, counterparty_funding_pubkey: PublicKey,
-		our_new_holder_keys: ChannelPublicKeys, min_funding_satoshis: u64,
+		our_new_holder_keys: ChannelPublicKeys, min_funding_satoshis: u64, fee_shift_msat: i64,
 	) -> Result<Self, String> {
 		if our_funding_contribution.unsigned_abs() > Amount::MAX_MONEY {
 			return Err(format!(
@@ -2967,12 +2974,46 @@ impl FundingScope {
 				greater than our total balance in the channel {value_to_self_satoshis}sat"
 			))?;
 
-		value_to_counterparty_satoshis.checked_add_signed(their_funding_contribution_sat).ok_or(
-			format!(
+		// Blocknil patch (bLIP-36 G4a): the liquidity fee of a purchase paid from the buyer's
+		// channel balance (bLIP-36 types 0 and 130) moves from the buyer's balance to the
+		// seller's in the new funding's commitments, as liquidity ads' `from_channel_balance`
+		// has it: the fee is "added to the seller's channel balance during the funding flow"
+		// (bolts#1153, 07-routing-gossip.md), here for a splice paid "from its channel
+		// balance" (bLIP-36 lines 78-81). It is the fee `liquidity_ads::fees()` computed, and
+		// the purchase record carries it as `fee_shift_msat`: negative for the buyer, positive
+		// for the seller.
+		//
+		// A divergence from BOLT 2, approved by Esra on 2026-12-08 and recorded in
+		// bitcoin-wallet docs/specs.md: its `tx_complete` MUST, "compute the channel balance
+		// for each side by adding their respective `funding_contribution_satoshis` to their
+		// previous channel balance", is set aside for these two payment types, since the
+		// commitments carry the fee as well. The fee is applied to the commitment balances
+		// only: who owns what in the splice transaction itself still follows the
+		// contributions, and is not shifted (`into_interactive_tx_constructor`).
+		//
+		// The fee is whole sats, so the sat check of the counterparty's side below is exact.
+		debug_assert_eq!(fee_shift_msat % 1000, 0);
+		let fee_shift_sat = fee_shift_msat / 1000;
+		let post_value_to_self_msat =
+			post_value_to_self_msat.checked_add_signed(fee_shift_msat).ok_or(format!(
+				"Our balance in the channel after our contribution, {}msat, can't pay the \
+				liquidity fee of {}sat",
+				post_value_to_self_msat,
+				fee_shift_sat.unsigned_abs(),
+			))?;
+
+		let post_value_to_counterparty_satoshis = value_to_counterparty_satoshis
+			.checked_add_signed(their_funding_contribution_sat)
+			.ok_or(format!(
 				"Their contribution candidate {their_funding_contribution_sat}sat is \
 				greater than their total balance in the channel {value_to_counterparty_satoshis}sat"
-			),
-		)?;
+			))?;
+		// Blocknil patch (bLIP-36 G4a): and the fee, taken from their side when we sell.
+		post_value_to_counterparty_satoshis.checked_add_signed(-fee_shift_sat).ok_or(format!(
+			"Their balance in the channel after their contribution, \
+			{post_value_to_counterparty_satoshis}sat, can't pay the liquidity fee of \
+			{fee_shift_sat}sat"
+		))?;
 
 		let post_channel_value_sat = prev_funding
 			.get_value_satoshis()
@@ -3054,22 +3095,32 @@ impl FundingScope {
 				counterparty_selected_channel_reserve_satoshis,
 			),
 			holder_selected_channel_reserve_satoshis,
+			// Blocknil patch (bLIP-36 G4a): both debug-only pairs move by the liquidity fee as
+			// well, as the balances of the new funding's commitments do.
 			#[cfg(debug_assertions)]
 			holder_prev_commitment_tx_balance: {
 				let prev = *prev_funding.holder_prev_commitment_tx_balance.lock().unwrap();
-				let new_holder_balance_msat =
-					prev.0.saturating_add_signed(our_funding_contribution.to_sat() * 1000);
-				let new_counterparty_balance_msat =
-					prev.1.saturating_add_signed(their_funding_contribution.to_sat() * 1000);
+				let new_holder_balance_msat = prev
+					.0
+					.saturating_add_signed(our_funding_contribution.to_sat() * 1000)
+					.saturating_add_signed(fee_shift_msat);
+				let new_counterparty_balance_msat = prev
+					.1
+					.saturating_add_signed(their_funding_contribution.to_sat() * 1000)
+					.saturating_add_signed(-fee_shift_msat);
 				Mutex::new((new_holder_balance_msat, new_counterparty_balance_msat))
 			},
 			#[cfg(debug_assertions)]
 			counterparty_prev_commitment_tx_balance: {
 				let prev = *prev_funding.counterparty_prev_commitment_tx_balance.lock().unwrap();
-				let new_holder_balance_msat =
-					prev.0.saturating_add_signed(our_funding_contribution.to_sat() * 1000);
-				let new_counterparty_balance_msat =
-					prev.1.saturating_add_signed(their_funding_contribution.to_sat() * 1000);
+				let new_holder_balance_msat = prev
+					.0
+					.saturating_add_signed(our_funding_contribution.to_sat() * 1000)
+					.saturating_add_signed(fee_shift_msat);
+				let new_counterparty_balance_msat = prev
+					.1
+					.saturating_add_signed(their_funding_contribution.to_sat() * 1000)
+					.saturating_add_signed(-fee_shift_msat);
 				Mutex::new((new_holder_balance_msat, new_counterparty_balance_msat))
 			},
 			#[cfg(any(test, fuzzing))]
@@ -3418,10 +3469,12 @@ impl FundingNegotiation {
 			FundingNegotiation::AwaitingSignatures { is_initiator, .. } => *is_initiator,
 		}
 	}
+	/// Blocknil patch (bLIP-36 G4a): `fee_shift_msat` is the one `funding` was built with:
+	/// that of the purchase record kept with the round, zero with none.
 	fn for_initiator<SP: SignerProvider, ES: EntropySource>(
 		funding: FundingScope, context: &ChannelContext<SP>,
 		funding_negotiation_context: FundingNegotiationContext, entropy_source: &ES,
-		holder_node_id: &PublicKey,
+		holder_node_id: &PublicKey, fee_shift_msat: i64,
 	) -> (FundingNegotiation, Option<InteractiveTxMessageSend>) {
 		let funding_feerate_sat_per_1000_weight =
 			funding_negotiation_context.funding_feerate_sat_per_1000_weight;
@@ -3431,6 +3484,7 @@ impl FundingNegotiation {
 				&funding,
 				entropy_source,
 				holder_node_id.clone(),
+				fee_shift_msat,
 			);
 		debug_assert!(tx_msg_opt.is_some());
 
@@ -3444,12 +3498,14 @@ impl FundingNegotiation {
 		)
 	}
 
+	/// Blocknil patch (bLIP-36 G4a): `fee_shift_msat` is the one `funding` was built with:
+	/// that of the purchase record kept with the round, zero with none.
 	fn for_acceptor<SP: SignerProvider, ES: EntropySource>(
 		funding: FundingScope, context: &ChannelContext<SP>, entropy_source: &ES,
 		holder_node_id: &PublicKey, our_funding_contribution: SignedAmount,
 		prev_funding_input: SharedOwnedInput, locktime: u32, feerate_sat_per_1000_weight: u32,
 		our_funding_inputs: Vec<ConfirmedUtxo>, our_funding_outputs: Vec<TxOut>,
-		is_liquidity_purchase: bool, buyer_adds_nothing: bool,
+		is_liquidity_purchase: bool, buyer_adds_nothing: bool, fee_shift_msat: i64,
 	) -> FundingNegotiation {
 		let funding_negotiation_context = FundingNegotiationContext {
 			is_initiator: false,
@@ -3469,6 +3525,7 @@ impl FundingNegotiation {
 				&funding,
 				entropy_source,
 				holder_node_id.clone(),
+				fee_shift_msat,
 			);
 		debug_assert!(first_message.is_none());
 
@@ -7546,9 +7603,12 @@ pub(super) struct FundingNegotiationContext {
 impl FundingNegotiationContext {
 	/// Prepare and start interactive transaction negotiation.
 	/// If error occurs, it is caused by our side, not the counterparty.
+	///
+	/// Blocknil patch (bLIP-36 G4a): `fee_shift_msat` is the liquidity fee `funding` was built
+	/// with (see `FundingScope::for_splice`), zero for a round that moves none.
 	fn into_interactive_tx_constructor<SP: SignerProvider, ES: EntropySource>(
 		self, context: &ChannelContext<SP>, funding: &FundingScope, entropy_source: &ES,
-		holder_node_id: PublicKey,
+		holder_node_id: PublicKey, fee_shift_msat: i64,
 	) -> (InteractiveTxConstructor, Option<InteractiveTxMessageSend>) {
 		debug_assert_eq!(
 			self.shared_funding_input.is_some(),
@@ -7566,6 +7626,19 @@ impl FundingNegotiationContext {
 			script_pubkey: funding.get_funding_redeemscript().to_p2wsh(),
 		};
 
+		// Blocknil patch (bLIP-36 G4a): our part of the shared output is what we own in the
+		// splice transaction: our previous balance plus our contribution. `funding` holds the
+		// balance of the new funding's commitments, which also carries the liquidity fee of a
+		// purchase paid from the buyer's channel balance; that fee is taken back out here. The
+		// fee moves in the commitments only, never in the transaction: shifted here too, the
+		// buyer would count the seller's part of the output as larger than what the seller put
+		// in, and abort. The fee is whole sats, so the division is exact.
+		debug_assert_eq!(fee_shift_msat % 1000, 0, "a liquidity fee is whole sats");
+		let local_owned_msat = funding
+			.value_to_self_msat
+			.checked_add_signed(-fee_shift_msat)
+			.expect("the fee was added to our balance when the funding was built");
+
 		let constructor_args = InteractiveTxConstructorArgs {
 			entropy_source,
 			holder_node_id,
@@ -7577,7 +7650,7 @@ impl FundingNegotiationContext {
 			shared_funding_input: self.shared_funding_input,
 			shared_funding_output: SharedOwnedOutput::new(
 				shared_funding_output,
-				funding.value_to_self_msat / 1000,
+				local_owned_msat / 1000,
 			),
 			outputs_to_contribute: self.our_funding_outputs,
 			// Blocknil patch (bLIP-36 2/6): as the seller in a purchase we take no input of
@@ -8012,6 +8085,62 @@ where
 	#[cfg(test)]
 	pub(crate) fn liquidity_purchase(&self) -> Option<&LiquidityPurchase> {
 		self.pending_splice.as_ref()?.liquidity_purchase.as_ref()
+	}
+
+	/// Blocknil patch (bLIP-36 G4a): our balance in msat in the funding of the round under
+	/// negotiation, once it is built, and in each negotiated candidate, in their order, for
+	/// tests. These are the balances of the new fundings' commitments.
+	#[cfg(test)]
+	pub(crate) fn pending_splice_value_to_self_msat(&self) -> (Option<u64>, Vec<u64>) {
+		let pending_splice = match self.pending_splice.as_ref() {
+			Some(pending_splice) => pending_splice,
+			None => return (None, Vec::new()),
+		};
+		let round = pending_splice
+			.funding_negotiation
+			.as_ref()
+			.and_then(|negotiation| negotiation.as_funding())
+			.map(|funding| funding.value_to_self_msat);
+		let candidates = pending_splice
+			.negotiated_candidates
+			.iter()
+			.map(|candidate| candidate.funding.value_to_self_msat)
+			.collect();
+		(round, candidates)
+	}
+
+	/// Blocknil patch (bLIP-36 G4a): the debug-only balance pairs, (holder, counterparty) in
+	/// msat, of the channel's funding and of the funding of the round under negotiation once it
+	/// is built: first the holder's commitment's, then the counterparty's. For tests.
+	#[cfg(all(test, debug_assertions))]
+	pub(crate) fn debug_balance_pairs(
+		&self,
+	) -> (((u64, u64), (u64, u64)), Option<((u64, u64), (u64, u64))>) {
+		let pairs = |funding: &FundingScope| {
+			(
+				*funding.holder_prev_commitment_tx_balance.lock().unwrap(),
+				*funding.counterparty_prev_commitment_tx_balance.lock().unwrap(),
+			)
+		};
+		let round = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
+			.and_then(|negotiation| negotiation.as_funding())
+			.map(pairs);
+		(pairs(&self.funding), round)
+	}
+
+	/// Blocknil patch (bLIP-36 G4a): the part of the shared funding output we own in the splice
+	/// transaction, in sats, while it is negotiated, for tests.
+	#[cfg(test)]
+	pub(crate) fn pending_splice_shared_output_local_owned(&self) -> Option<u64> {
+		match self.pending_splice.as_ref()?.funding_negotiation.as_ref()? {
+			FundingNegotiation::ConstructingTransaction { interactive_tx_constructor, .. } => {
+				interactive_tx_constructor.shared_output_local_owned()
+			},
+			_ => None,
+		}
 	}
 
 	/// Blocknil patch (bLIP-36 G1): sets the purchase of the round under negotiation, for tests
@@ -14806,10 +14935,14 @@ where
 		Ok(())
 	}
 
+	/// Blocknil patch (bLIP-36 G4a): `fee_shift_msat` is the purchase record's
+	/// [`LiquidityPurchase::fee_shift_msat`] for the round, zero for a round that moves no
+	/// liquidity fee. The balance floors and the reserves below are checked on the shifted
+	/// balances, those of the new funding's commitments.
 	fn validate_splice_contributions(
 		&self, our_funding_contribution: SignedAmount, their_funding_contribution: SignedAmount,
 		counterparty_funding_pubkey: PublicKey, our_new_holder_keys: ChannelPublicKeys,
-		min_funding_satoshis: u64,
+		min_funding_satoshis: u64, fee_shift_msat: i64,
 	) -> Result<FundingScope, String> {
 		let candidate_scope = FundingScope::for_splice(
 			&self.funding,
@@ -14819,6 +14952,7 @@ where
 			counterparty_funding_pubkey,
 			our_new_holder_keys,
 			min_funding_satoshis,
+			fee_shift_msat,
 		)?;
 
 		let (post_splice_holder_balance, post_splice_counterparty_balance) =
@@ -14831,7 +14965,11 @@ where
 		);
 
 		// We allow parties to draw from their previous reserve, as long as they satisfy their v2 reserve
-		if our_funding_contribution != SignedAmount::ZERO {
+		//
+		// Blocknil patch (bLIP-36 G4a): a side whose balance the liquidity fee lowers (the
+		// buyer's) is held to its new reserve too, even when it contributes nothing: paying the
+		// fee is drawing from its balance.
+		if our_funding_contribution != SignedAmount::ZERO || fee_shift_msat < 0 {
 			post_splice_holder_balance.checked_sub(counterparty_selected_channel_reserve).ok_or(
 				format!(
 					"Our post-splice channel balance {} is smaller than their selected v2 reserve {}",
@@ -14841,7 +14979,7 @@ where
 			)?;
 		}
 
-		if their_funding_contribution != SignedAmount::ZERO {
+		if their_funding_contribution != SignedAmount::ZERO || fee_shift_msat > 0 {
 			post_splice_counterparty_balance.checked_sub(holder_selected_channel_reserve).ok_or(
 				format!(
 					"Their post-splice channel balance {} is smaller than our selected v2 reserve {}",
@@ -14981,6 +15119,8 @@ where
 				msg.funding_pubkey,
 				self.holder_pubkeys_for_splice(),
 				min_funding_satoshis,
+				// No liquidity fee moves in a splice that buys nothing.
+				0,
 			)
 			.map_err(|e| {
 				self.quiescent_negotiation_err(ChannelError::Abort(
@@ -15077,6 +15217,9 @@ where
 			// Blocknil patch (bLIP-36 4/6): only a buyer of liquidity gets here with a
 			// contribution of zero (see `validate_splice_init`).
 			provide_funding.is_some() && msg.funding_contribution_satoshis == 0,
+			// Blocknil patch (bLIP-36 G4a): the fee of the record kept with the round below,
+			// the one `splice_funding` was built with.
+			liquidity_purchase.as_ref().map_or(0, |purchase| purchase.fee_shift_msat()),
 		);
 		self.pending_splice = Some(PendingFunding {
 			funding_negotiation: Some(funding_negotiation),
@@ -15242,7 +15385,22 @@ where
 		// `will_fund` for them would give the funds for nothing (and a buyer that follows the
 		// spec would count the fee in, so the first `commitment_signed` would not verify).
 		// Refused, though advertised, until stage G (G1-G7 take the fee inside the splice).
-		if !matches!(request.payment_details, PaymentDetails::FromFutureHtlc { .. }) {
+		//
+		// Blocknil patch (bLIP-36 G4a): the fee of types 0 and 130 now moves in the splice
+		// (`FundingScope::for_splice`), but the refusal stands until G4b. Only a test lifts it,
+		// with a switch that exists in no build but the tests'.
+		#[cfg(test)]
+		let fee_from_channel_balance_sold =
+			crate::ln::liquidity_ads::test_switches::fee_from_channel_balance_sold();
+		#[cfg(not(test))]
+		let fee_from_channel_balance_sold = false;
+		let sold = match request.payment_details {
+			PaymentDetails::FromFutureHtlc { .. } => true,
+			PaymentDetails::FromChannelBalance
+			| PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => fee_from_channel_balance_sold,
+			PaymentDetails::Unknown { .. } => false,
+		};
+		if !sold {
 			refuse!(
 				"Channel {} funding request names a payment type ({}) that is not sold yet",
 				channel_id,
@@ -15375,6 +15533,9 @@ where
 			msg.funding_pubkey,
 			self.holder_pubkeys_for_splice(),
 			min_funding_satoshis,
+			// Blocknil patch (bLIP-36 G4a): the fee our record moves to us, for types 0 and
+			// 130; nothing for 128.
+			liquidity_purchase.fee_shift_msat(),
 		) {
 			Ok(splice_funding) => splice_funding,
 			Err(e) => refuse!("Channel {} cannot be spliced as requested: {}", channel_id, e),
@@ -15607,6 +15768,8 @@ where
 				counterparty_funding_pubkey,
 				holder_pubkeys,
 				min_funding_satoshis,
+				// A replacement is never a purchase (bLIP-36 G5 refuses one), and moves no fee.
+				0,
 			)
 			.map_err(|e| {
 				self.quiescent_negotiation_err(ChannelError::Abort(
@@ -15677,6 +15840,8 @@ where
 			// record of the candidates (G2).
 			false,
 			false,
+			// Nor does it move a liquidity fee: `rbf_funding` was built with none.
+			0,
 		);
 		let pending_splice = self.pending_splice.as_mut().expect("pending_splice should exist");
 		pending_splice.funding_negotiation = Some(funding_negotiation);
@@ -15754,6 +15919,8 @@ where
 				counterparty_funding_pubkey,
 				holder_pubkeys,
 				min_funding_satoshis,
+				// A replacement is never a purchase (bLIP-36 G5 refuses one), and moves no fee.
+				0,
 			)
 			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
 
@@ -15789,6 +15956,9 @@ where
 			funding_negotiation_context,
 			entropy_source,
 			holder_node_id,
+			// A replacement is never a purchase (bLIP-36 G5 refuses one): `rbf_funding` was
+			// built with no liquidity fee.
+			0,
 		);
 		pending_splice.funding_negotiation = Some(funding_negotiation);
 
@@ -15821,17 +15991,24 @@ where
 			.take_awaiting_ack_context("splice_ack")
 			.expect("awaiting ack state validated in validate_splice_ack");
 
+		// Blocknil patch (bLIP-36 G1): our purchase, if this round is one, is kept with it.
+		debug_assert!(pending_splice.liquidity_purchase.is_none());
+		pending_splice.liquidity_purchase = liquidity_purchase;
+		// Blocknil patch (bLIP-36 G4a): the transaction is built with the fee of that record,
+		// the one `splice_funding` was built with.
+		let fee_shift_msat = pending_splice
+			.liquidity_purchase
+			.as_ref()
+			.map_or(0, |purchase| purchase.fee_shift_msat());
 		let (funding_negotiation, tx_msg_opt) = FundingNegotiation::for_initiator(
 			splice_funding,
 			&self.context,
 			funding_negotiation_context,
 			entropy_source,
 			holder_node_id,
+			fee_shift_msat,
 		);
 		pending_splice.funding_negotiation = Some(funding_negotiation);
-		// Blocknil patch (bLIP-36 G1): our purchase, if this round is one, is kept with it.
-		debug_assert!(pending_splice.liquidity_purchase.is_none());
-		pending_splice.liquidity_purchase = liquidity_purchase;
 
 		Ok(tx_msg_opt)
 	}
@@ -15944,6 +16121,9 @@ where
 				msg.funding_pubkey,
 				new_keys,
 				min_funding_satoshis,
+				// Blocknil patch (bLIP-36 G4a): the fee our record takes from us, for types 0
+				// and 130; nothing for 128 or a splice that buys nothing.
+				purchase.as_ref().map_or(0, |(_, _, purchase)| purchase.fee_shift_msat()),
 			)
 			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
 
@@ -16114,6 +16294,8 @@ where
 				// When the counterparty's contribution is non-negative, we don't validate
 				// the post splice channel value against `min_funding_satoshis`
 				0,
+				// No liquidity fee moves in a splice-out.
+				0,
 			)
 			.unwrap();
 			// Splice-out an additional satoshi, and validation fails!
@@ -16124,6 +16306,8 @@ where
 				funding.get_holder_pubkeys().clone(),
 				// When the counterparty's contribution is non-negative, we don't validate
 				// the post splice channel value against `min_funding_satoshis`
+				0,
+				// No liquidity fee moves in a splice-out.
 				0,
 			)
 			.unwrap_err();
