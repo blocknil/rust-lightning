@@ -1826,7 +1826,10 @@ where
 			if matches!(chan.context.channel_state, ChannelState::ChannelReady(_)) {
 				chan.context.channel_state.clear_local_stfu_sent();
 				chan.context.channel_state.clear_remote_stfu_sent();
-				if chan.should_reset_pending_splice_state(true) {
+				// Other queued contributions wait for the reconnection. One that only pays our
+				// share of the fee does not: it fails here.
+				let queued_fee_only_failed = chan.take_queued_fee_only_contribution();
+				let negotiation_failed = if chan.should_reset_pending_splice_state(true) {
 					// If there was a pending splice negotiation that failed due to disconnecting, we
 					// also take the opportunity to clean up our state.
 					let (splice_funding_failed, splice_funding_negotiated) =
@@ -1855,7 +1858,10 @@ where
 						initial_commitment_signed_from_counterparty.take();
 					}
 					None
-				}
+				};
+				// A fee-only contribution is never queued beside a round of our own.
+				debug_assert!(negotiation_failed.is_none() || queued_fee_only_failed.is_none());
+				negotiation_failed.or(queued_fee_only_failed)
 			} else {
 				None
 			}
@@ -7660,6 +7666,22 @@ where
 		}
 	}
 
+	/// Takes a queued contribution of ours that only pays our share of the fee, if there is one,
+	/// to be reported as failed.
+	///
+	/// Such a contribution is for a splice we start now. It is taken when our peer starts a
+	/// splice of its own instead or when the peer disconnects: left queued, it would be merged
+	/// into the peer's splice at no fee and reported to no one, or start by itself on a later
+	/// connection and pay a fee its caller no longer expects.
+	pub(super) fn take_queued_fee_only_contribution(&mut self) -> Option<SpliceFundingFailed> {
+		match self.quiescent_action.as_ref() {
+			Some(QuiescentAction::Splice { contribution, .. }) if contribution.is_fee_only() => {
+				self.abandon_quiescent_action()
+			},
+			_ => None,
+		}
+	}
+
 	fn resolve_pending_splice_on_close(
 		&mut self,
 	) -> (Vec<SpliceFundingFailed>, Option<SpliceFundingNegotiated>) {
@@ -12576,7 +12598,14 @@ where
 				promoted_tx.output.iter().map(|output| output.script_pubkey.as_script()).collect();
 			let is_queued_contribution_conflicting = match self.quiescent_action.as_ref() {
 				Some(QuiescentAction::Splice { contribution, .. }) => {
-					contribution.contributed_inputs().any(|input| promoted_inputs.contains(&input))
+					// A contribution that only pays our share of the fee is never queued behind
+					// a pending splice. Were one here, it is failed rather than left to start
+					// by itself against the promoted funding.
+					debug_assert!(!contribution.is_fee_only());
+					contribution.is_fee_only()
+						|| contribution
+							.contributed_inputs()
+							.any(|input| promoted_inputs.contains(&input))
 						|| contribution
 							.contributed_outputs()
 							.any(|output| promoted_output_scripts.contains(&output))
@@ -13839,6 +13868,35 @@ where
 			});
 		}
 
+		// A contribution that only pays our share of the fee is a decision to pay for one splice,
+		// started now. Anything that would keep it for later would spend that fee later, on
+		// something its caller did not decide, so it is refused instead:
+		// - while our peer is disconnected, as it would be queued until some later connection (a
+		//   channel that is closing is refused below, like any other contribution);
+		// - while a splice is pending (under negotiation by either side, or negotiated and not
+		//   yet locked), as it would be queued until that splice locks, or replace it.
+		if contribution.is_fee_only() && self.context.is_usable() {
+			let refusal = if self.context.channel_state.is_peer_disconnected() {
+				Some(NegotiationFailureReason::PeerDisconnected)
+			} else if self.pending_splice.is_some() {
+				Some(NegotiationFailureReason::CannotInitiateRbf)
+			} else {
+				None
+			};
+			if let Some(reason) = refusal {
+				log_info!(
+					logger,
+					"Channel {} refusing fee-only funding contribution: {}",
+					self.context.channel_id(),
+					reason,
+				);
+				return Err(QuiescentError::FailSplice(
+					SpliceFundingFailed::from_contribution(contribution),
+					reason,
+				));
+			}
+		}
+
 		// Reject the contribution if its record of inherited inputs and outputs names anything we
 		// no longer contribute to a live splice attempt, or it is bound to a funding outpoint no
 		// live attempt spends: it was built against splice state that no longer exists (a stale
@@ -14077,17 +14135,24 @@ where
 			.pending_splice
 			.as_ref()
 			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref());
+		// A round we started always carries a contribution of ours, even one that adds no input
+		// and no output and only pays our share of the fee from our balance, so it counts as
+		// well as a round holding an input or output of ours. A round the counterparty started
+		// counts only by what we added to it: a fee-only contribution of ours carried into the
+		// counterparty's replacement of our splice adds nothing and pays nothing there.
 		let made_contribution = match funding_negotiation {
 			None => false,
 			Some(FundingNegotiation::AwaitingAck { context, .. }) => {
-				context.contributed_inputs().next().is_some()
+				context.is_initiator
+					|| context.contributed_inputs().next().is_some()
 					|| context.contributed_outputs().next().is_some()
 			},
 			Some(FundingNegotiation::ConstructingTransaction {
 				interactive_tx_constructor,
 				..
 			}) => {
-				interactive_tx_constructor.contributed_inputs().next().is_some()
+				interactive_tx_constructor.is_initiator()
+					|| interactive_tx_constructor.contributed_inputs().next().is_some()
 					|| interactive_tx_constructor.contributed_outputs().next().is_some()
 			},
 			Some(FundingNegotiation::AwaitingSignatures { .. }) => self
@@ -14315,7 +14380,12 @@ where
 			})
 			.ok();
 
-		let net_value = match spliceable_balance.and_then(|_| self.queued_funding_contribution()) {
+		// A queued contribution that only pays our share of the fee is never merged into a round
+		// our counterparty starts: it is taken out and failed before that round is handled.
+		debug_assert!(self.queued_funding_contribution().map_or(true, |c| !c.is_fee_only()));
+		let queued_contribution =
+			self.queued_funding_contribution().filter(|contribution| !contribution.is_fee_only());
+		let net_value = match spliceable_balance.and_then(|_| queued_contribution) {
 			Some(c) => {
 				match c.net_value_for_acceptor_at_feerate(feerate, spliceable_balance.unwrap()) {
 					Ok(net_value) => Some(net_value),
@@ -15735,6 +15805,23 @@ where
 					), QuiescentError::DoNothing));
 				},
 				Some(QuiescentAction::Splice { contribution, locktime }) => {
+					if self.pending_splice.is_some() && contribution.is_fee_only() {
+						// A contribution that only pays our share of the fee is never queued
+						// while a splice is pending, and is taken out when our counterparty
+						// starts one. Were one here, it is failed rather than made to replace
+						// the pending splice or left to wait for its lock.
+						debug_assert!(false, "A fee-only contribution is never queued behind a pending splice");
+						let failed = SpliceFundingFailed::from_contribution(contribution);
+						return Err((
+							ChannelError::WarnAndDisconnect(
+								"Quiescence no longer needed".to_owned()
+							),
+							QuiescentError::FailSplice(
+								failed,
+								NegotiationFailureReason::CannotInitiateRbf,
+							),
+						));
+					}
 					if self.pending_splice.is_some() {
 						if !self.queued_contribution_can_rbf(&contribution) {
 							let msg = "Waiting for splice to lock before potentially proceeding with queued contribution".into();
