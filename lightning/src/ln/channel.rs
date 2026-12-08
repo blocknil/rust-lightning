@@ -1202,6 +1202,27 @@ pub enum UpdateFulfillCommitFetch {
 	DuplicateClaim {},
 }
 
+/// Blocknil patch (Fix): the `data` of a `tx_abort` sent for a message whose validation failed
+/// with `reason`: the reason, followed by the raw, hex-encoded `unsigned_tx` a signature of
+/// the message did not verify against, if that is what failed (BOLT 2: "when failure was
+/// caused by an invalid signature check: SHOULD include the raw, hex-encoded transaction").
+///
+/// The transaction is left out when the `tx_abort` would not fit in a message with it: a
+/// message that is too long is not sent at all.
+fn invalid_signature_tx_abort_data(reason: &str, unsigned_tx: Option<&Transaction>) -> Vec<u8> {
+	// The message type, the channel id and the length of `data` come before `data`.
+	const MAX_TX_ABORT_DATA_LEN: usize = crate::ln::LN_MAX_MSG_LEN - 2 - 32 - 2;
+	let data = match unsigned_tx {
+		Some(unsigned_tx) => format!("{}: {}", reason, encode::serialize_hex(unsigned_tx)),
+		None => reason.to_owned(),
+	};
+	if data.len() > MAX_TX_ABORT_DATA_LEN {
+		reason.to_owned().into_bytes()
+	} else {
+		data.into_bytes()
+	}
+}
+
 /// Error returned when processing an invalid interactive-tx message from our counterparty, or
 /// when canceling our own splice contributions.
 pub(super) struct InteractiveTxMsgError {
@@ -1213,6 +1234,9 @@ pub(super) struct InteractiveTxMsgError {
 	pub(super) splice_funding_failed: Vec<SpliceFundingFailed>,
 	/// The event reason to use if this error causes `SpliceNegotiationFailed` events.
 	pub(super) negotiation_failure_reason: Option<NegotiationFailureReason>,
+	/// Blocknil patch (Fix): a `tx_abort` to send before the underlying error is acted on, for
+	/// an error that does not send one itself.
+	tx_abort: Option<msgs::TxAbort>,
 }
 
 impl InteractiveTxMsgError {
@@ -1223,7 +1247,18 @@ impl InteractiveTxMsgError {
 			err,
 			splice_funding_failed: splice_funding_failed.into_iter().collect(),
 			negotiation_failure_reason: None,
+			tx_abort: None,
 		}
+	}
+
+	fn with_tx_abort(mut self, tx_abort: msgs::TxAbort) -> Self {
+		self.tx_abort = Some(tx_abort);
+		self
+	}
+
+	/// Takes the `tx_abort` to send before the underlying error is acted on, if any.
+	pub(super) fn take_tx_abort(&mut self) -> Option<msgs::TxAbort> {
+		self.tx_abort.take()
 	}
 
 	fn with_negotiation_failure_reason(mut self, reason: NegotiationFailureReason) -> Self {
@@ -1236,7 +1271,7 @@ impl InteractiveTxMsgError {
 	pub(super) fn into_parts(
 		self,
 	) -> (ChannelError, Option<(Vec<SpliceFundingFailed>, NegotiationFailureReason)>) {
-		let Self { err, splice_funding_failed, negotiation_failure_reason } = self;
+		let Self { err, splice_funding_failed, negotiation_failure_reason, tx_abort: _ } = self;
 		let splice_failure = (!splice_funding_failed.is_empty()).then(|| {
 			let reason =
 				negotiation_failure_reason.unwrap_or_else(|| Self::reason_from_channel_error(&err));
@@ -2436,6 +2471,14 @@ where
 					})
 			});
 
+		// Blocknil patch (Fix): a buffered initial `commitment_signed` that did not validate
+		// ended this splice, so our own `commitment_signed` for it is not sent. Sent, it would
+		// have the counterparty commit to a splice we have just dropped, and the channel would
+		// then close on our `tx_abort`.
+		if let Some(Err(_)) = funding_tx_signed.counterparty_initial_commitment_signed_result {
+			funding_tx_signed.commitment_signed = None;
+		}
+
 		// For zero conf channels, we don't expect the funding transaction to be ready for broadcast
 		// yet as, according to the spec, our counterparty shouldn't have sent their `tx_signatures`
 		// without us having sent our initial commitment signed to them first. However, in the event
@@ -2465,7 +2508,10 @@ where
 	#[rustfmt::skip]
 	pub fn commitment_signed<F: FeeEstimator, L: Logger>(
 		&mut self, msg: &msgs::CommitmentSigned, best_block: BlockLocator, signer_provider: &SP, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L
-	) -> Result<(Option<ChannelMonitor<SP::EcdsaSigner>>, Option<ChannelMonitorUpdate>), ChannelError> {
+	) -> Result<(Option<ChannelMonitor<SP::EcdsaSigner>>, Option<ChannelMonitorUpdate>), InteractiveTxMsgError> {
+		// Blocknil patch (Fix): only the initial `commitment_signed` of a splice can fail a
+		// splice of ours with its error. Every other error is carried as it is.
+		let no_splice_failed = |err| InteractiveTxMsgError::new(err, None);
 		let phase = core::mem::replace(&mut self.phase, ChannelPhase::Undefined);
 		match phase {
 			ChannelPhase::UnfundedV2(chan) => {
@@ -2474,9 +2520,9 @@ where
 					None => {
 						let channel_id = chan.context.channel_id();
 						// TODO(dual_funding): Add async signing support.
-						return Err( ChannelError::close(
+						return Err(no_splice_failed(ChannelError::close(
 							format!("Expected to have holder commitment points available upon finishing interactive tx construction for channel {}",
-								channel_id)));
+								channel_id))));
 					}
 				};
 				let mut funded_channel = FundedChannel {
@@ -2495,7 +2541,7 @@ where
 					.map_err(|err| {
 						// We always expect a `ChannelError` close.
 						debug_assert!(matches!(err, ChannelError::Close(_)));
-						err
+						no_splice_failed(err)
 					});
 				self.phase = ChannelPhase::Funded(funded_channel);
 				res
@@ -2547,6 +2593,7 @@ where
 				} else {
 					funded_channel.commitment_signed(msg, fee_estimator, logger)
 						.map(|monitor_update_opt| (None, monitor_update_opt))
+						.map_err(no_splice_failed)
 				};
 
 				self.phase = ChannelPhase::Funded(funded_channel);
@@ -2555,7 +2602,7 @@ where
 			_ => {
 				self.phase = phase;
 				debug_assert!(!matches!(self.phase, ChannelPhase::Undefined));
-				Err(ChannelError::close("Got a commitment_signed message for an unfunded V1 channel!".into()))
+				Err(no_splice_failed(ChannelError::close("Got a commitment_signed message for an unfunded V1 channel!".into())))
 			}
 		}
 	}
@@ -6117,6 +6164,27 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		(HolderCommitmentTransaction, Vec<(HTLCOutputInCommitment, Option<&HTLCSource>)>),
 		ChannelError,
 	> {
+		self.validate_commitment_signed_or_unsigned_tx(
+			funding,
+			transaction_number,
+			commitment_point,
+			msg,
+			fee_estimator,
+			logger,
+		)
+		.map_err(|(err, _)| err)
+	}
+
+	/// Blocknil patch (Fix): [`Self::validate_commitment_signed`], whose error also carries the
+	/// transaction a signature of the message did not verify against, when that is what failed:
+	/// our commitment transaction, or one of its HTLC transactions.
+	fn validate_commitment_signed_or_unsigned_tx<F: FeeEstimator, L: Logger>(
+		&self, funding: &FundingScope, transaction_number: u64, commitment_point: PublicKey,
+		msg: &msgs::CommitmentSigned, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &L,
+	) -> Result<
+		(HolderCommitmentTransaction, Vec<(HTLCOutputInCommitment, Option<&HTLCSource>)>),
+		(ChannelError, Option<Transaction>),
+	> {
 		let funding_script = funding.get_funding_redeemscript();
 
 		let commitment_data = self.build_commitment_transaction(
@@ -6131,8 +6199,9 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			let trusted_tx = commitment_data.tx.trust();
 			let bitcoin_tx = trusted_tx.built_transaction();
 			if bitcoin_tx.transaction.output.is_empty() {
-				return Err(ChannelError::close(
-					"Commitment tx from peer has 0 outputs".to_owned(),
+				return Err((
+					ChannelError::close("Commitment tx from peer has 0 outputs".to_owned()),
+					None,
 				));
 			}
 
@@ -6150,8 +6219,9 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				&msg.signature,
 				&funding.counterparty_funding_pubkey(),
 			) {
-				return Err(ChannelError::close(
-					"Invalid commitment tx signature from peer".to_owned(),
+				return Err((
+					ChannelError::close("Invalid commitment tx signature from peer".to_owned()),
+					Some(bitcoin_tx.transaction.clone()),
 				));
 			}
 			bitcoin_tx.txid
@@ -6161,15 +6231,19 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// they can actually afford the new fee now.
 		if let Some(new_feerate_per_kw) = self.remote_announced_update_fee {
 			debug_assert!(!funding.is_outbound());
-			self.validate_update_fee(funding, fee_estimator, new_feerate_per_kw)?;
+			self.validate_update_fee(funding, fee_estimator, new_feerate_per_kw)
+				.map_err(|err| (err, None))?;
 		}
 
 		if msg.htlc_signatures.len() != commitment_data.tx.nondust_htlcs().len() {
-			return Err(ChannelError::close(format!(
-				"Got wrong number of HTLC signatures ({}) from remote. It must be {}",
-				msg.htlc_signatures.len(),
-				commitment_data.tx.nondust_htlcs().len()
-			)));
+			return Err((
+				ChannelError::close(format!(
+					"Got wrong number of HTLC signatures ({}) from remote. It must be {}",
+					msg.htlc_signatures.len(),
+					commitment_data.tx.nondust_htlcs().len()
+				)),
+				None,
+			));
 		}
 
 		let holder_keys = commitment_data.tx.trust().keys();
@@ -6220,7 +6294,10 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				&counterparty_sig,
 				&holder_keys.countersignatory_htlc_key.to_public_key(),
 			) {
-				return Err(ChannelError::close("Invalid HTLC tx signature from peer".to_owned()));
+				return Err((
+					ChannelError::close("Invalid HTLC tx signature from peer".to_owned()),
+					Some(htlc_tx),
+				));
 			}
 		}
 
@@ -6237,7 +6314,9 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				&holder_commitment_tx,
 				commitment_data.outbound_htlc_preimages,
 			)
-			.map_err(|_| ChannelError::close("Failed to validate our commitment".to_owned()))?;
+			.map_err(|_| {
+				(ChannelError::close("Failed to validate our commitment".to_owned()), None)
+			})?;
 
 		Ok((holder_commitment_tx, commitment_data.htlcs_included))
 	}
@@ -7648,7 +7727,7 @@ pub(super) struct FundingTxSigned {
 	/// The result of processing a buffered initial commitment signed from our counterparty,
 	/// if any.
 	pub counterparty_initial_commitment_signed_result:
-		Option<Result<Option<ChannelMonitorUpdate>, ChannelError>>,
+		Option<Result<Option<ChannelMonitorUpdate>, InteractiveTxMsgError>>,
 
 	/// Signatures that should be sent to the counterparty, if necessary.
 	pub tx_signatures: Option<msgs::TxSignatures>,
@@ -9062,6 +9141,78 @@ where
 		Ok(channel_monitor)
 	}
 
+	/// Blocknil patch (Fix): the counterparty's initial `commitment_signed` of a splice did not
+	/// validate, with `err`. This sent an `error` and closed the channel. It now aborts the
+	/// splice with `tx_abort`, drops it, then warns and disconnects, and the channel goes on
+	/// with its current funding. `unsigned_tx` is the transaction a signature of the message
+	/// did not verify against, if that is what failed.
+	///
+	/// It covers every way the message fails to validate (the commitment signature, the number
+	/// of HTLC signatures, an HTLC signature, a transaction we cannot build or accept), since
+	/// none of them has committed anything.
+	///
+	/// This follows BOLT 2, with no divergence. Two of its texts apply:
+	/// - `commitment_signed`, the receiving node: "if `signature` is not valid for its local
+	///   commitment transaction [...]: MUST send a `warning` and close the connection, or send
+	///   an `error` and fail the channel". The same holds for an HTLC signature and for the
+	///   number of HTLC signatures. We send the warning and close the connection.
+	/// - `tx_abort`, the sending node: "MUST NOT have already transmitted `tx_signatures`",
+	///   "SHOULD forget the current negotiation and reset their state", and "when failure was
+	///   caused by an invalid signature check: SHOULD include the raw, hex-encoded transaction
+	///   in reply to a `tx_signatures` or `commitment_signed` message". We send it, with that
+	///   transaction, and forget the splice. Having aborted it, we do not name it in
+	///   `next_funding` at the reconnection.
+	///
+	/// A counterparty that does not disconnect on an invalid signature (eclair sends `tx_abort`
+	/// and keeps the connection) gets the same `tx_abort` from us, so the two interoperate.
+	///
+	/// Dropping the splice is safe here, and only here: the new funding is committed to our
+	/// monitor only once this message validated, and our `tx_signatures` are only released
+	/// after that, so the splice transaction cannot confirm. Should either not hold, the
+	/// channel is closed as before.
+	///
+	/// The splice is dropped at once, not at the disconnect: a second `commitment_signed` or a
+	/// write of the channel before the disconnect must find no splice left.
+	///
+	/// The limit: this avoids a close when both sides find the other's initial splice signature
+	/// invalid (a fee or parameter mismatch). If only one side's signature is invalid, the other
+	/// side has already committed the new funding to its monitor, and it closes the channel on
+	/// our `tx_abort`.
+	fn invalid_splice_initial_commitment_signed(
+		&mut self, err: ChannelError, unsigned_tx: Option<Transaction>,
+	) -> InteractiveTxMsgError {
+		let msg = match err {
+			ChannelError::Close((msg, _)) => msg,
+			err => return InteractiveTxMsgError::new(err, None),
+		};
+		let nothing_committed = self
+			.context
+			.interactive_tx_signing_session
+			.as_ref()
+			.map(|signing_session| {
+				!signing_session.has_received_commitment_signed()
+					&& !signing_session.has_received_tx_signatures()
+					&& signing_session.holder_tx_signatures().is_none()
+			})
+			.unwrap_or(false);
+		if !nothing_committed || !self.has_pending_splice_awaiting_signatures() {
+			debug_assert!(false, "An initial commitment_signed is only validated once");
+			return InteractiveTxMsgError::new(ChannelError::close(msg), None);
+		}
+
+		let (splice_funding_failed, splice_funding_negotiated) = self.reset_pending_splice_state();
+		debug_assert!(splice_funding_negotiated.is_none());
+
+		let tx_abort = msgs::TxAbort {
+			channel_id: self.context.channel_id(),
+			data: invalid_signature_tx_abort_data(&msg, unsigned_tx.as_ref()),
+		};
+		let reason = NegotiationFailureReason::NegotiationError { msg: msg.clone() };
+		InteractiveTxMsgError::new(ChannelError::WarnAndDisconnect(msg), splice_funding_failed)
+			.with_negotiation_failure_reason(reason)
+			.with_tx_abort(tx_abort)
+	}
+
 	/// Handles an incoming `commitment_signed` message for the first commitment transaction of the
 	/// channel's new funding transaction. This assumes our `commitment_signed` was already sent
 	/// when the [`InteractiveTxSigningSession`] was initialized, so we do not need to send one in
@@ -9077,7 +9228,7 @@ where
 	fn splice_initial_commitment_signed<F: FeeEstimator, L: Logger>(
 		&mut self, msg: &msgs::CommitmentSigned, fee_estimator: &LowerBoundedFeeEstimator<F>,
 		logger: &L,
-	) -> Result<Option<ChannelMonitorUpdate>, ChannelError> {
+	) -> Result<Option<ChannelMonitorUpdate>, InteractiveTxMsgError> {
 		debug_assert!(self
 			.context
 			.interactive_tx_signing_session
@@ -9098,18 +9249,27 @@ where
 		let transaction_number = self.holder_commitment_point.current_transaction_number();
 		let commitment_point = self.holder_commitment_point.current_point().ok_or_else(|| {
 			debug_assert!(false);
-			ChannelError::close(
-				"current_point should be set for channels initiating splicing".to_owned(),
+			InteractiveTxMsgError::new(
+				ChannelError::close(
+					"current_point should be set for channels initiating splicing".to_owned(),
+				),
+				None,
 			)
 		})?;
-		let (holder_commitment_tx, _) = self.context.validate_commitment_signed(
+		let validation_res = self.context.validate_commitment_signed_or_unsigned_tx(
 			pending_splice_funding,
 			transaction_number,
 			commitment_point,
 			msg,
 			fee_estimator,
 			logger,
-		)?;
+		);
+		let (holder_commitment_tx, _) = match validation_res {
+			Ok(res) => res,
+			Err((err, unsigned_tx)) => {
+				return Err(self.invalid_splice_initial_commitment_signed(err, unsigned_tx))
+			},
+		};
 		// This corresponds to the same `commitment_signed` we sent earlier, which we know to be the
 		// same since the state machine is paused until `tx_signatures` are exchanged.
 		let counterparty_commitment_tx = self
@@ -19196,6 +19356,53 @@ mod tests {
 
 	fn dummy_inbound_update_add() -> InboundUpdateAdd {
 		InboundUpdateAdd::Legacy
+	}
+
+	#[test]
+	fn invalid_signature_tx_abort_data_fits_in_a_message() {
+		// The `tx_abort` for an invalid signature carries the reason and the transaction, and
+		// the reason alone when the transaction would make the message too long to send.
+		use crate::ln::channel::invalid_signature_tx_abort_data;
+		use crate::ln::types::ChannelId;
+		use crate::ln::LN_MAX_MSG_LEN;
+		use bitcoin::consensus::encode::serialize_hex;
+		use bitcoin::ScriptBuf;
+
+		let tx_with_outputs = |outputs: usize| Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: Vec::new(),
+			output: vec![
+				TxOut { value: Amount::from_sat(1_000), script_pubkey: ScriptBuf::new() };
+				outputs
+			],
+		};
+		let tx_abort_len = |data: &[u8]| {
+			let msg = msgs::TxAbort { channel_id: ChannelId::new_zero(), data: data.to_vec() };
+			2 + msg.serialized_length()
+		};
+
+		assert_eq!(invalid_signature_tx_abort_data("reason", None), b"reason".to_vec());
+
+		let small_tx = tx_with_outputs(2);
+		let data = invalid_signature_tx_abort_data("reason", Some(&small_tx));
+		assert_eq!(data, format!("reason: {}", serialize_hex(&small_tx)).into_bytes());
+
+		// A transaction that just fits is sent: the message is as long as one may be.
+		let large_tx = tx_with_outputs(3_600);
+		let large_tx_hex = serialize_hex(&large_tx);
+		let reason = "r".repeat(LN_MAX_MSG_LEN - 2 - 32 - 2 - ": ".len() - large_tx_hex.len());
+		let data = invalid_signature_tx_abort_data(&reason, Some(&large_tx));
+		assert_eq!(data, format!("{}: {}", reason, large_tx_hex).into_bytes());
+		assert_eq!(tx_abort_len(&data), LN_MAX_MSG_LEN);
+
+		// One byte more, and the reason goes alone.
+		let longer_reason = format!("{}r", reason);
+		let data = invalid_signature_tx_abort_data(&longer_reason, Some(&large_tx));
+		assert_eq!(data, longer_reason.into_bytes());
+		let larger_tx = tx_with_outputs(3_601);
+		let data = invalid_signature_tx_abort_data(&reason, Some(&larger_tx));
+		assert_eq!(data, reason.into_bytes());
 	}
 
 	// While we're waiting on our signer to produce the final closing transaction signature, a
