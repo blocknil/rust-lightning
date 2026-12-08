@@ -255,14 +255,17 @@ pub enum NegotiationFailureReason {
 	/// Blocknil patch (bLIP-36 6/6): also the reason for any contribution handed in while a
 	/// splice of ours that carries a request for funds
 	/// ([`FundingContribution::with_funding_request`]) is negotiated and not locked: that
-	/// splice is not replaced. Build a new contribution once it has locked. Two refusals keep
-	/// their own reason then: [`PeerDisconnected`] for a contribution built with
-	/// [`FundingTemplate::fee_only`] or [`FundingTemplate::nothing`] that is handed in while
-	/// the peer is disconnected, and [`ChannelClosing`] on a channel that is shutting down.
+	/// splice is not replaced. Build a new contribution once it has locked. Three refusals
+	/// keep their own reason then: [`ContributionInvalid`] for a contribution built with
+	/// [`FundingTemplate::nothing`] that carries no request for funds; [`PeerDisconnected`]
+	/// for one built with [`FundingTemplate::fee_only`] or [`FundingTemplate::nothing`] that
+	/// is handed in while the peer is disconnected; and [`ChannelClosing`] on a channel that
+	/// is shutting down.
 	///
 	/// [`ChannelManager::splice_channel`]: crate::ln::channelmanager::ChannelManager::splice_channel
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
+	/// [`ContributionInvalid`]: Self::ContributionInvalid
 	/// [`PeerDisconnected`]: Self::PeerDisconnected
 	/// [`ChannelClosing`]: Self::ChannelClosing
 	CannotInitiateRbf,
