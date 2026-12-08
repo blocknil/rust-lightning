@@ -15,6 +15,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, SignedAmount, TxOut, WScriptHash, Weight};
 
+use crate::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
 use crate::ln::chan_utils::{
 	make_funding_redeemscript, BASE_INPUT_WEIGHT, EMPTY_SCRIPT_SIG_WEIGHT,
 	FUNDING_TRANSACTION_WITNESS_WEIGHT,
@@ -415,6 +416,60 @@ impl FundingTemplate {
 		self, outputs: Vec<TxOut>, min_feerate: FeeRate, max_feerate: FeeRate,
 	) -> Result<FundingContribution, FundingContributionError> {
 		self.with_prior_contribution(min_feerate, max_feerate).add_outputs(outputs).build()
+	}
+
+	/// Creates a [`FundingContribution`] that adds no input and no output to a splice we start,
+	/// and pays our share of its on-chain fee (the common fields, the shared input and the
+	/// shared output) from our channel balance.
+	///
+	/// This is the contribution of a node whose counterparty adds the funds, as when buying
+	/// liquidity. It is the only way to build a contribution with no input and no output: the
+	/// other methods and the builders keep returning
+	/// [`FundingContributionError::InvalidSpliceValue`] for an empty request, so that a caller's
+	/// empty list never turns into a splice that pays a fee for nothing.
+	///
+	/// `min_feerate` is the feerate the fee is computed at. `max_feerate` must be at least
+	/// `min_feerate`.
+	///
+	/// A fee-only contribution is for one splice, started now. It is never queued behind a
+	/// pending splice, never merged into a splice the counterparty starts, never kept across a
+	/// disconnect, and never used to replace a pending splice: in each case it fails instead,
+	/// as otherwise its fee would be spent later on something the caller did not decide.
+	/// [`ChannelManager::funding_contributed`] returns the failure when it is handed in while
+	/// the peer is disconnected ([`NegotiationFailureReason::PeerDisconnected`]) or a splice is
+	/// pending ([`NegotiationFailureReason::CannotInitiateRbf`]). Once queued, it fails with an
+	/// [`Event::SpliceNegotiationFailed`]: with the first reason when the peer disconnects
+	/// (including when we disconnect it for a splice we don't accept), with the second when the
+	/// counterparty starts a splice or a replacement of one itself. A queued contribution is not
+	/// persisted: after a restart it is gone, and no event is raised for it.
+	///
+	/// [`ChannelManager::funding_contributed`]: crate::ln::channelmanager::ChannelManager::funding_contributed
+	/// [`NegotiationFailureReason::PeerDisconnected`]: crate::events::NegotiationFailureReason::PeerDisconnected
+	/// [`NegotiationFailureReason::CannotInitiateRbf`]: crate::events::NegotiationFailureReason::CannotInitiateRbf
+	/// [`Event::SpliceNegotiationFailed`]: crate::events::Event::SpliceNegotiationFailed
+	///
+	/// # Errors
+	///
+	/// Returns [`FundingContributionError::InvalidSpliceValue`] if this template is not for a
+	/// splice, if it is for an RBF attempt ([`FundingTemplate::min_rbf_feerate`] is set), if
+	/// `min_feerate` is below the minimum relay feerate (the whole contribution is its fee, so
+	/// a lower one would be a transaction that can't relay), or if the fee exceeds the
+	/// spliceable balance; [`FundingContributionError::FeeRateExceedsMaximum`] if `min_feerate`
+	/// exceeds `max_feerate`.
+	pub fn fee_only(
+		mut self, min_feerate: FeeRate, max_feerate: FeeRate,
+	) -> Result<FundingContribution, FundingContributionError> {
+		if self.shared_input.is_none() || self.min_rbf_feerate.is_some() {
+			return Err(FundingContributionError::InvalidSpliceValue);
+		}
+		if min_feerate < FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64) {
+			return Err(FundingContributionError::InvalidSpliceValue);
+		}
+		// A fee-only contribution is never an amendment of an earlier one.
+		self.prior_contribution.take();
+		let mut builder = FundingBuilder::new(self, min_feerate, max_feerate);
+		builder.0.fee_only = true;
+		builder.build()
 	}
 
 	/// Creates a [`FundingContribution`] for an RBF (Replace-By-Fee) attempt on a pending splice.
@@ -1391,6 +1446,15 @@ impl FundingContribution {
 		self.net_value_at_feerate(target_feerate, spliceable_balance, true)
 	}
 
+	/// Whether this contribution adds no input and no output of ours, and so only pays our share
+	/// of the fee from our channel balance (see [`FundingTemplate::fee_only`]).
+	pub(super) fn is_fee_only(&self) -> bool {
+		self.is_splice
+			&& self.inputs.is_empty()
+			&& self.outputs.is_empty()
+			&& self.change_output.is_none()
+	}
+
 	/// The net value contributed to a channel by the splice.
 	pub fn net_value(&self) -> SignedAmount {
 		let estimated_fee = self
@@ -1441,6 +1505,9 @@ struct FundingBuilderInner<State> {
 	outputs: Vec<TxOut>,
 	feerate: FeeRate,
 	max_feerate: FeeRate,
+	/// Set only by [`FundingTemplate::fee_only`]: the request has no inputs and no outputs on
+	/// purpose.
+	fee_only: bool,
 	state: State,
 }
 
@@ -1650,8 +1717,11 @@ impl<State> FundingBuilderInner<State> {
 			}
 		}
 
+		// A request with nothing in it is refused unless it was asked for by name
+		// (`FundingTemplate::fee_only`).
 		if self.funding_inputs.as_ref().map_or(true, FundingInputs::is_empty)
 			&& self.outputs.is_empty()
+			&& !self.fee_only
 		{
 			return Err(FundingContributionError::InvalidSpliceValue);
 		}
@@ -1730,6 +1800,7 @@ impl FundingBuilder {
 			outputs,
 			feerate,
 			max_feerate,
+			fee_only: false,
 			state: NoCoinSelectionSource,
 		})
 	}
@@ -1851,6 +1922,7 @@ impl<State> FundingBuilderInner<State> {
 			outputs: self.outputs,
 			feerate: self.feerate,
 			max_feerate: self.max_feerate,
+			fee_only: self.fee_only,
 			state,
 		}
 	}
