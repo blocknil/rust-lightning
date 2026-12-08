@@ -145,6 +145,9 @@ pub(crate) enum AbortReason {
 	ManualIntervention,
 	/// The contribution is not valid given the current balances of the channel.
 	InvalidContribution(String),
+	/// Blocknil patch (bLIP-36 6/6): we requested funds from the counterparty and its answer
+	/// did not meet the request, or it answered a request we did not make.
+	FundingRequestNotMet(String),
 	/// A RBF is not available at this time.
 	RbfUnavailable(String),
 	/// We already signed a commitment transaction for the negotiated transaction in a negotiation
@@ -221,6 +224,9 @@ impl Display for AbortReason {
 			AbortReason::ManualIntervention => f.write_str("Manually aborted funding negotiation"),
 			AbortReason::InvalidContribution(text) => {
 				f.write_fmt(format_args!("Invalid contribution: {}", text))
+			},
+			AbortReason::FundingRequestNotMet(text) => {
+				f.write_fmt(format_args!("Funding request not met: {}", text))
 			},
 			AbortReason::RbfUnavailable(text) => {
 				f.write_fmt(format_args!("Rejecting RBF attempt: {}", text))

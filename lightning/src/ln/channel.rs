@@ -15388,7 +15388,19 @@ where
 		debug_assert!(self.should_reset_pending_splice_state(true));
 		let (splice_funding_failed, splice_funding_negotiated) = self.reset_pending_splice_state();
 		debug_assert!(splice_funding_negotiated.is_none());
-		InteractiveTxMsgError::new(err, splice_funding_failed)
+		// Blocknil patch (bLIP-36 6/6): a request for funds that the counterparty's answer did
+		// not meet is reported with a reason of its own.
+		let funding_request_not_met = match &err {
+			ChannelError::Abort(AbortReason::FundingRequestNotMet(msg)) => Some(msg.clone()),
+			_ => None,
+		};
+		let err = InteractiveTxMsgError::new(err, splice_funding_failed);
+		match funding_request_not_met {
+			Some(msg) => err.with_negotiation_failure_reason(
+				NegotiationFailureReason::FundingRequestNotMet { msg },
+			),
+			None => err,
+		}
 	}
 
 	fn validate_tx_ack_rbf(
@@ -15527,6 +15539,70 @@ where
 				min_funding_satoshis,
 			)
 			.map_err(|e| ChannelError::Abort(AbortReason::InvalidContribution(e)))?;
+
+		// Blocknil patch (bLIP-36 6/6): the counterparty's answer to our request for funds is
+		// checked here, before any input or output is added to the transaction. Liquidity ads,
+		// the receiver of `accept_channel2`, applied to `splice_ack` as bLIP-36 has it: MUST
+		// fail when `will_fund` comes without a request, when its rate is not the one
+		// requested, when its script is not the funding output's, or when its signature is
+		// invalid; MAY fail when it is missing or funds less than requested. We take both
+		// MAYs: a splice that buys nothing is of no use to the request, and an amount below
+		// the request is accepted only down to the least the request named.
+		let funding_request =
+			pending_splice.negotiation_contribution.as_ref().and_then(|contribution| {
+				contribution.funding_request().zip(contribution.min_funding_sats())
+			});
+		let not_met =
+			|reason: String| ChannelError::Abort(AbortReason::FundingRequestNotMet(reason));
+		match (funding_request, msg.provide_funding.as_ref()) {
+			(None, None) => {},
+			(None, Some(_)) => {
+				return Err(not_met("will_fund was sent and no funds were requested".to_owned()));
+			},
+			(Some(_), None) => {
+				return Err(not_met("funds were requested and no will_fund was sent".to_owned()));
+			},
+			(Some((request, min_funding_sats)), Some(will_fund)) => {
+				// The rate and the script are our own: the rate we requested, and the script of
+				// the funding output built from our key and the key in this message. The
+				// signature is the counterparty's, with its node key, over those two.
+				let funding_script = new_funding.get_funding_redeemscript().to_p2wsh();
+				if !will_fund.verify(
+					&self.context.secp_ctx,
+					&self.context.get_counterparty_node_id(),
+					&request.funding_rate,
+					funding_script.as_script(),
+				) {
+					// Which of the three failed, for the message only.
+					let failed = if will_fund.funding_rate != request.funding_rate {
+						"will_fund's rate is not the rate requested"
+					} else if will_fund.funding_script != funding_script {
+						"will_fund's script is not the new funding output's"
+					} else {
+						"will_fund's signature is invalid"
+					};
+					return Err(not_met(failed.to_owned()));
+				}
+				// The amount the counterparty adds: above zero and one the rate is offered for,
+				// and at least the least we asked for. The fee is computed on the smaller of
+				// the amount requested and the amount added, so a smaller amount never costs
+				// more.
+				Self::check_sold_funding(
+					self.context.channel_id,
+					their_funding_contribution,
+					&request.funding_rate,
+				)
+				.map_err(not_met)?;
+				// Above zero, as just checked.
+				let their_funding_sats = their_funding_contribution.unsigned_abs().to_sat();
+				if their_funding_sats < min_funding_sats {
+					return Err(not_met(format!(
+						"the counterparty adds {} sats, less than the {} sats needed",
+						their_funding_sats, min_funding_sats,
+					)));
+				}
+			},
+		}
 
 		Ok(new_funding)
 	}
