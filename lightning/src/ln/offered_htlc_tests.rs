@@ -35,6 +35,7 @@ use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::{self, BaseMessageHandler, ChannelMessageHandler};
 use crate::ln::onion_utils::{self, LocalHTLCFailureReason};
 use crate::ln::outbound_payment::RecipientOnionFields;
+use crate::ln::types::ChannelId;
 use crate::routing::router::{PaymentParameters, Route, RouteParameters};
 use crate::sign::NodeSigner;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
@@ -103,13 +104,26 @@ fn send(
 	nodes: &[Node<'_, '_, '_>], route: &Route, payment_hash: PaymentHash,
 	onion: RecipientOnionFields, keysend_preimage: Option<PaymentPreimage>,
 ) -> SecretKey {
+	send_from(nodes, PAYER, route, payment_hash, onion, keysend_preimage, None)
+}
+
+/// As [`send`], from `sender`, and with the onion's session key given if it is not to be a
+/// new one.
+fn send_from(
+	nodes: &[Node<'_, '_, '_>], sender: usize, route: &Route, payment_hash: PaymentHash,
+	onion: RecipientOnionFields, keysend_preimage: Option<PaymentPreimage>,
+	session_key: Option<SecretKey>,
+) -> SecretKey {
 	use crate::sign::EntropySource;
-	let payer = &nodes[PAYER];
+	let payer = &nodes[sender];
 	let payment_id = PaymentId(payer.keys_manager.backing.get_secure_random_bytes());
-	let session_privs = payer
+	let mut session_privs = payer
 		.node
 		.test_add_new_pending_payment(payment_hash, onion.clone(), payment_id, route)
 		.unwrap();
+	if let Some(session_key) = session_key {
+		session_privs[0] = session_key.secret_bytes();
+	}
 	payer
 		.node
 		.test_send_payment_internal(
@@ -168,28 +182,58 @@ fn check_offer(
 	check_offer_from(nodes, PROVIDER, add, &[])
 }
 
-/// As [`check_offer`], for an offer that `sender` makes, with the offers accepted before it.
+/// As [`check_offer`], for an offer that `sender` makes, with the offers accepted before it,
+/// all of which still pass.
 fn check_offer_from(
 	nodes: &[Node<'_, '_, '_>], sender: usize, add: &msgs::UpdateAddHTLC, accepted: &[&OfferedHtlc],
 ) -> Result<OfferedHtlc, OfferedHtlcFailure> {
+	let (result, no_longer_passing) = check_offer_with(nodes, sender, add, accepted);
+	assert_eq!(no_longer_passing, Vec::new());
+	result
+}
+
+/// As [`check_offer_from`], with the offers accepted before that no longer pass.
+fn check_offer_with(
+	nodes: &[Node<'_, '_, '_>], sender: usize, add: &msgs::UpdateAddHTLC, accepted: &[&OfferedHtlc],
+) -> (Result<OfferedHtlc, OfferedHtlcFailure>, Vec<(usize, OfferedHtlcFailure)>) {
+	unchanged(nodes, add.payment_hash, || {
+		nodes[WALLET].node.check_offered_htlc(
+			&id(nodes, sender),
+			add.amount_msat,
+			add.payment_hash,
+			add.cltv_expiry,
+			add.onion_routing_packet.clone(),
+			add.blinding_point,
+			accepted,
+		)
+	})
+}
+
+/// The wallet checks offers it accepted once more. As a check of an offer, this must leave
+/// the wallet as it was.
+fn recheck(
+	nodes: &[Node<'_, '_, '_>], offers: &[&OfferedHtlc],
+) -> Vec<(usize, OfferedHtlcFailure)> {
+	let payment_hash = offers.first().map(|offer| offer.payment_hash());
+	unchanged(nodes, payment_hash.unwrap_or(PaymentHash([0; 32])), || {
+		nodes[WALLET].node.recheck_offered_htlcs(offers)
+	})
+}
+
+/// Runs `check` and asserts that it left the wallet as it was.
+fn unchanged<R>(
+	nodes: &[Node<'_, '_, '_>], payment_hash: PaymentHash, check: impl FnOnce() -> R,
+) -> R {
 	let wallet = &nodes[WALLET];
 	wallet.node.get_and_clear_needs_persistence();
 	let state = wallet.node.encode();
-	let held = wallet.node.received_amount_msat(add.payment_hash);
+	let held = wallet.node.received_amount_msat(payment_hash);
 
-	let result = wallet.node.check_offered_htlc(
-		&id(nodes, sender),
-		add.amount_msat,
-		add.payment_hash,
-		add.cltv_expiry,
-		add.onion_routing_packet.clone(),
-		add.blinding_point,
-		accepted,
-	);
+	let result = check();
 
 	assert!(!wallet.node.get_and_clear_needs_persistence());
 	assert!(wallet.node.encode() == state, "the check changed the wallet's state");
-	assert_eq!(wallet.node.received_amount_msat(add.payment_hash), held);
+	assert_eq!(wallet.node.received_amount_msat(payment_hash), held);
 	assert!(!wallet.node.needs_pending_htlc_processing());
 	assert!(wallet.node.get_and_clear_pending_events().is_empty());
 	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
@@ -709,6 +753,7 @@ fn offered_htlc_to_forward_refused() {
 			add.blinding_point,
 			&[],
 		)
+		.0
 		.unwrap_err();
 	assert!(provider.node.encode() == state);
 	assert!(provider.node.get_and_clear_pending_events().is_empty());
@@ -1019,26 +1064,88 @@ fn send_direct(
 	nodes: &[Node<'_, '_, '_>], payment_hash: PaymentHash, onion: RecipientOnionFields,
 	keysend_preimage: Option<PaymentPreimage>,
 ) -> Offer {
+	send_direct_from(nodes, PAYER, payment_hash, onion, keysend_preimage, None).0
+}
+
+/// A route of one hop from `sender` to the wallet.
+fn direct_route(nodes: &[Node<'_, '_, '_>], sender: usize) -> Route {
 	let payment_params = PaymentParameters::from_node_id(id(nodes, WALLET), TEST_FINAL_CLTV)
 		.with_bolt11_features(nodes[WALLET].node.bolt11_invoice_features())
 		.unwrap();
 	let route_params = RouteParameters::from_payment_params_and_value(payment_params, AMOUNT_MSAT);
-	let route = get_route(&nodes[PAYER], &route_params).unwrap();
+	let route = get_route(&nodes[sender], &route_params).unwrap();
 	assert_eq!(route.paths.len(), 1);
 	assert_eq!(route.paths[0].hops.len(), 1);
-	send(nodes, &route, payment_hash, onion, keysend_preimage);
-	let mut payer_event = SendEvent::from_node(&nodes[PAYER]);
-	assert_eq!(payer_event.node_id, id(nodes, WALLET));
-	assert_eq!(payer_event.msgs.len(), 1);
-	Offer { add: payer_event.msgs.remove(0), commitment_signed: payer_event.commitment_msg }
+	route
+}
+
+/// As [`send_direct`], from `sender`, which has a channel with the wallet, and with the
+/// onion's session key given if it is not to be a new one. Returns the session key too.
+fn send_direct_from(
+	nodes: &[Node<'_, '_, '_>], sender: usize, payment_hash: PaymentHash,
+	onion: RecipientOnionFields, keysend_preimage: Option<PaymentPreimage>,
+	session_key: Option<SecretKey>,
+) -> (Offer, SecretKey) {
+	let route = direct_route(nodes, sender);
+	let session_key =
+		send_from(nodes, sender, &route, payment_hash, onion, keysend_preimage, session_key);
+	let mut event = SendEvent::from_node(&nodes[sender]);
+	assert_eq!(event.node_id, id(nodes, WALLET));
+	assert_eq!(event.msgs.len(), 1);
+	(Offer { add: event.msgs.remove(0), commitment_signed: event.commitment_msg }, session_key)
+}
+
+/// An HTLC of `amount_msat` that `sender` could add to a channel with the wallet, with the
+/// onion built from `session_key` for a sender at `height`. It is offered only: nothing is
+/// sent, so any number of them can be open at once, of any amount.
+fn offer_only(
+	nodes: &[Node<'_, '_, '_>], payment_hash: PaymentHash, onion: &RecipientOnionFields,
+	amount_msat: u64, session_key: &SecretKey, height: u32,
+) -> msgs::UpdateAddHTLC {
+	let mut path = direct_route(nodes, PAYER).paths.remove(0);
+	path.hops[0].fee_msat = amount_msat;
+	let (onion_routing_packet, onion_amount_msat, cltv_expiry) = onion_utils::create_payment_onion(
+		&Secp256k1::new(),
+		&path,
+		session_key,
+		onion,
+		height,
+		&payment_hash,
+		&None,
+		None,
+		[7; 32],
+	)
+	.unwrap();
+	assert_eq!(onion_amount_msat, amount_msat);
+	msgs::UpdateAddHTLC {
+		channel_id: ChannelId([0; 32]),
+		htlc_id: 0,
+		amount_msat,
+		payment_hash,
+		cltv_expiry,
+		skimmed_fee_msat: None,
+		onion_routing_packet,
+		blinding_point: None,
+		hold_htlc: None,
+		accountable: None,
+		custom_tlvs: Vec::new(),
+	}
+}
+
+fn session_key(byte: u8) -> SecretKey {
+	SecretKey::from_slice(&[byte; 32]).unwrap()
 }
 
 /// The payer adds the HTLC it offered to its channel with the wallet, and the wallet handles
 /// it.
 fn add_direct(nodes: &[Node<'_, '_, '_>], offer: &Offer) {
+	add_direct_from(nodes, PAYER, offer)
+}
+
+fn add_direct_from(nodes: &[Node<'_, '_, '_>], sender: usize, offer: &Offer) {
 	let wallet = &nodes[WALLET];
-	wallet.node.handle_update_add_htlc(id(nodes, PAYER), &offer.add);
-	do_commitment_signed_dance(wallet, &nodes[PAYER], &offer.commitment_signed, false, false);
+	wallet.node.handle_update_add_htlc(id(nodes, sender), &offer.add);
+	do_commitment_signed_dance(wallet, &nodes[sender], &offer.commitment_signed, false, false);
 	while wallet.node.needs_pending_htlc_processing() {
 		wallet.node.process_pending_htlc_forwards();
 	}
@@ -1047,7 +1154,13 @@ fn add_direct(nodes: &[Node<'_, '_, '_>], offer: &Offer) {
 /// The failure the wallet has for the HTLC the payer added straight to it, with the code and
 /// data the payer reads.
 fn take_failure_direct(nodes: &[Node<'_, '_, '_>]) -> (OfferedHtlcFailure, u16, Vec<u8>) {
-	let (payer, wallet) = (&nodes[PAYER], &nodes[WALLET]);
+	take_failure_direct_from(nodes, PAYER)
+}
+
+fn take_failure_direct_from(
+	nodes: &[Node<'_, '_, '_>], sender: usize,
+) -> (OfferedHtlcFailure, u16, Vec<u8>) {
+	let (payer, wallet) = (&nodes[sender], &nodes[WALLET]);
 	while wallet.node.needs_pending_htlc_processing() {
 		wallet.node.process_pending_htlc_forwards();
 	}
@@ -1055,7 +1168,7 @@ fn take_failure_direct(nodes: &[Node<'_, '_, '_>]) -> (OfferedHtlcFailure, u16, 
 	assert_eq!(events.len(), 1, "{:?}", events);
 	assert!(matches!(events[0], Event::HTLCHandlingFailed { .. }), "{:?}", events);
 	check_added_monitors(wallet, 1);
-	let updates = get_htlc_update_msgs(wallet, &id(nodes, PAYER));
+	let updates = get_htlc_update_msgs(wallet, &id(nodes, sender));
 	assert_eq!(updates.update_fail_htlcs.len(), 1);
 	let fail = &updates.update_fail_htlcs[0];
 	payer.node.handle_update_fail_htlc(id(nodes, WALLET), fail);
@@ -1246,10 +1359,10 @@ fn offered_htlc_refused_for_a_payment_of_another_kind_than_an_offers() {
 }
 
 #[test]
-fn offered_htlc_accepted_before_is_counted_once() {
-	// What the caller may leave in the offers it passes. An offer whose HTLC has arrived
-	// since, an offer given twice, and the offer being checked itself are each counted once:
-	// counted twice, the two halves here would be past the total and the offer refused.
+fn offered_htlc_accepted_before_counts_as_often_as_it_is_given() {
+	// Every offer passed counts as an HTLC of its own. Given twice, the first half here is
+	// two halves, the total is reached, and the second offer comes after it and is refused;
+	// so it is with the offer being checked among those passed.
 	network!(nodes, chanmon_cfgs);
 	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
 	let wallet = &nodes[WALLET];
@@ -1262,16 +1375,21 @@ fn offered_htlc_accepted_before_is_counted_once() {
 	let second_offer = send_direct(&nodes, payment_hash, fields, None);
 	let first = check_offer_from(&nodes, PROVIDER, &first_offer.add, &[]).unwrap();
 	let second = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first]).unwrap();
+	let refused = Err(wallet.node.offered_htlc_payment_details_failure(&second));
 
-	// Given twice, and with the offer being checked among them.
-	let again = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first, &first, &second]);
-	assert_eq!(again.as_ref(), Ok(&second));
-	// In any order.
-	let again = check_offer_from(&nodes, PAYER, &second_offer.add, &[&second, &first]);
-	assert_eq!(again.as_ref(), Ok(&second));
-	assert!(check_offer_from(&nodes, PROVIDER, &first_offer.add, &[&second, &first]).is_ok());
+	let twice = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first, &first]);
+	assert_eq!(twice, refused);
+	let with_itself = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first, &second]);
+	assert_eq!(with_itself, refused);
+	// Given twice with nothing to check them against, the second of the two is the one
+	// that no longer passes: three halves.
+	let third_half = wallet.node.offered_htlc_payment_details_failure(&first);
+	assert_eq!(recheck(&nodes, &[&first, &second, &first]), vec![(2, third_half)]);
+	assert_eq!(recheck(&nodes, &[&first, &second]), Vec::new());
+	assert_eq!(recheck(&nodes, &[]), Vec::new());
 
-	// The first HTLC arrives. Its offer, still passed, is the part that is held.
+	// The first HTLC arrives. Its offer, if it is still passed, is the part that is held,
+	// and is not counted again: the second offer still completes the payment.
 	add(&nodes, &first_offer);
 	assert!(wallet.node.get_and_clear_pending_events().is_empty());
 	let held = Some((AMOUNT_MSAT, total_msat, payment_secret));
@@ -1279,16 +1397,21 @@ fn offered_htlc_accepted_before_is_counted_once() {
 	let again = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first]);
 	assert_eq!(again.as_ref(), Ok(&second));
 	assert_eq!(check_offer_from(&nodes, PAYER, &second_offer.add, &[]).as_ref(), Ok(&second));
+	assert_eq!(recheck(&nodes, &[&first, &second]), Vec::new());
+	// The part held stands for one offer, not for every offer that is equal to it.
+	let twice = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first, &first]);
+	assert_eq!(twice, refused);
 
 	add_direct(&nodes, &second_offer);
 	expect_payment_claimable!(wallet, payment_hash, payment_secret, total_msat);
 }
 
 #[test]
-fn offered_htlc_accepted_before_and_no_longer_acceptable_is_left_out() {
+fn offered_htlc_accepted_before_and_no_longer_acceptable_is_named() {
 	// An offer that was accepted and has come too close to its expiry since would be failed
-	// if it were added, and does not count: an offer of the whole payment made after it is
-	// accepted, where it would be refused as coming after the total.
+	// if it were added. It does not count: an offer of the whole payment made after it is
+	// accepted, where it would be refused as coming after the total. And it is named, with
+	// the failure its HTLC then gets, whatever the answer to the offer being checked is.
 	network!(nodes, chanmon_cfgs);
 	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
 	let (_, payment_hash, payment_secret) = invoice(&nodes);
@@ -1296,15 +1419,30 @@ fn offered_htlc_accepted_before_and_no_longer_acceptable_is_left_out() {
 	send(&nodes, &route, payment_hash, secret_only(payment_secret), None);
 	let first_offer = forward(&nodes);
 	let first = check_offer_from(&nodes, PROVIDER, &first_offer.add, &[]).unwrap();
+	assert_eq!(recheck(&nodes, &[&first]), Vec::new());
 
 	let blocks = first.last_height() + 1 - wallet_height(&nodes);
 	connect_blocks(&nodes[PAYER], blocks);
 	connect_blocks(&nodes[WALLET], blocks);
-	assert!(check_offer_from(&nodes, PROVIDER, &first_offer.add, &[]).is_err());
+	let too_late = check_offer_from(&nodes, PROVIDER, &first_offer.add, &[]).unwrap_err();
+	assert_eq!(recheck(&nodes, &[&first]), vec![(0, too_late.clone())]);
+	// Beside a refusal, and beside one made when the offer is read.
+	let (again, no_longer_passing) =
+		check_offer_with(&nodes, PROVIDER, &first_offer.add, &[&first, &first]);
+	assert_eq!(again, Err(too_late.clone()));
+	assert_eq!(no_longer_passing, vec![(0, too_late.clone()), (1, too_late.clone())]);
 
 	let second_offer = send_direct(&nodes, payment_hash, secret_only(payment_secret), None);
 	assert!(second_offer.add.cltv_expiry > first_offer.add.cltv_expiry);
-	assert!(check_offer_from(&nodes, PAYER, &second_offer.add, &[&first]).is_ok());
+	let (second, no_longer_passing) = check_offer_with(&nodes, PAYER, &second_offer.add, &[&first]);
+	assert!(second.is_ok());
+	assert_eq!(no_longer_passing, vec![(0, too_late.clone())]);
+
+	// The first HTLC, added now, gets that failure.
+	add(&nodes, &first_offer);
+	let (failure, code, _) = take_failure(&nodes);
+	assert_eq!(too_late, failure);
+	assert_eq!(code, LocalHTLCFailureReason::PaymentClaimBuffer.failure_code());
 	add_direct(&nodes, &second_offer);
 	expect_payment_claimable!(nodes[WALLET], payment_hash, payment_secret, AMOUNT_MSAT);
 }
@@ -1626,10 +1764,13 @@ fn offered_htlc_accepted_as_a_trampoline_payment() {
 }
 
 #[test]
-fn offered_htlc_accepted_before_that_cannot_join_the_parts_held_is_left_out() {
-	// An offer was accepted alone. A part with another total has arrived since, so the
-	// offer's HTLC would now be failed. A further part of what is held is checked with that
-	// offer still passed: the offer's failure is not the answer, and the part is accepted.
+fn offered_htlc_accepted_before_that_cannot_join_the_parts_held_is_named() {
+	// The case of the re-check. An offer was accepted alone, as most of a payment. The payer
+	// then sends a small part with another total, which the wallet holds, so the offer's
+	// HTLC would now be failed. A further part of what is held is offered and checked with
+	// the first offer passed: it is accepted, and the first offer is named with the failure
+	// its HTLC gets. A caller that went on counting the first offer would buy for a payment
+	// that fails.
 	network!(nodes, chanmon_cfgs);
 	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
 	let (_, payment_hash, payment_secret) = invoice(&nodes);
@@ -1640,12 +1781,25 @@ fn offered_htlc_accepted_before_that_cannot_join_the_parts_held_is_left_out() {
 	let route = route_to_wallet(&nodes, AMOUNT_MSAT);
 	receive_first(&nodes, &route, payment_hash, fields(3 * AMOUNT_MSAT), None);
 	assert!(nodes[WALLET].node.get_and_clear_pending_events().is_empty());
-	assert!(check_offer_from(&nodes, PAYER, &stale_offer.add, &[]).is_err());
+	let cannot_join = check_offer_from(&nodes, PAYER, &stale_offer.add, &[]).unwrap_err();
 
 	send(&nodes, &route, payment_hash, fields(3 * AMOUNT_MSAT), None);
 	let offer = forward(&nodes);
 	let alone = check_offer_from(&nodes, PROVIDER, &offer.add, &[]).unwrap();
-	assert_eq!(check_offer_from(&nodes, PROVIDER, &offer.add, &[&stale]), Ok(alone));
+	let (checked, no_longer_passing) = check_offer_with(&nodes, PROVIDER, &offer.add, &[&stale]);
+	assert_eq!(checked.as_ref(), Ok(&alone));
+	assert_eq!(no_longer_passing, vec![(0, cannot_join.clone())]);
+	// Checked once more before the purchase, in either order.
+	assert_eq!(recheck(&nodes, &[&stale, &alone]), vec![(0, cannot_join.clone())]);
+	assert_eq!(recheck(&nodes, &[&alone, &stale]), vec![(1, cannot_join.clone())]);
+	assert_eq!(recheck(&nodes, &[&alone]), Vec::new());
+
+	// The HTLC of the first offer, added now, gets that failure.
+	add_direct(&nodes, &stale_offer);
+	let (failure, code, data) = take_failure_direct(&nodes);
+	assert_eq!(cannot_join, failure);
+	assert_eq!(code, LocalHTLCFailureReason::IncorrectPaymentDetails.failure_code());
+	assert_eq!(data, payment_details_data(AMOUNT_MSAT, wallet_height(&nodes)));
 }
 
 #[test]
@@ -1668,4 +1822,376 @@ fn offered_htlc_names_no_expiry_time_for_a_secret_that_is_the_senders() {
 	assert_eq!(offered.payment_secret, Some(payment_secret));
 	assert_eq!(offered.payment_expiry_time(), None);
 	assert_eq!(offered.last_height(), offer.add.cltv_expiry - HTLC_FAIL_BACK_BUFFER - 2);
+}
+
+/// Two offers of one payment that cannot be parts of it, the second having an even custom TLV
+/// the first lacks. `one_key`: the payer builds both onions from one session key, so that the
+/// wallet shares one secret with both. Either way each offer is refused when the other is
+/// passed, and the second with what its HTLC gets when both are added.
+fn do_two_offers_of_one_session_key(one_key: bool) {
+	use crate::ln::outbound_payment::RecipientCustomTlvs;
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = 2 * AMOUNT_MSAT;
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let plain = RecipientOnionFields::secret_only(payment_secret, total_msat);
+	let custom_tlvs = RecipientCustomTlvs::new(vec![(65536, vec![1])]).unwrap();
+	let with_tlv = plain.clone().with_custom_tlvs(custom_tlvs);
+	// The key is the second onion's own, so that the payer can read the second's failure.
+	let (second_offer, key) = send_direct_from(&nodes, PAYER, payment_hash, with_tlv, None, None);
+	let key = Some(key).filter(|_| one_key);
+	let (first_offer, _) = send_direct_from(&nodes, PROVIDER, payment_hash, plain, None, key);
+	let onion_key = |offer: &Offer| offer.add.onion_routing_packet.public_key;
+	assert_eq!(onion_key(&first_offer) == onion_key(&second_offer), one_key);
+
+	let first = check_offer_from(&nodes, PROVIDER, &first_offer.add, &[]).unwrap();
+	let second = check_offer_from(&nodes, PAYER, &second_offer.add, &[]).unwrap();
+	let second_checked = check_offer_from(&nodes, PAYER, &second_offer.add, &[&first]);
+	let first_checked = check_offer_from(&nodes, PROVIDER, &first_offer.add, &[&second]);
+	assert_eq!(first_checked, Err(wallet.node.offered_htlc_payment_details_failure(&first)));
+	let second_no_longer_passes = wallet.node.offered_htlc_payment_details_failure(&second);
+	assert_eq!(recheck(&nodes, &[&first, &second]), vec![(1, second_no_longer_passes)]);
+
+	add_direct_from(&nodes, PROVIDER, &first_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	add_direct(&nodes, &second_offer);
+	let (failure, code, data) = take_failure_direct(&nodes);
+	assert_eq!(second_checked, Err(failure));
+	assert_eq!(code, LocalHTLCFailureReason::IncorrectPaymentDetails.failure_code());
+	assert_eq!(data, payment_details_data(AMOUNT_MSAT, wallet_height(&nodes)));
+}
+
+#[test]
+fn offered_htlcs_of_two_session_keys_are_checked_against_each_other() {
+	do_two_offers_of_one_session_key(false);
+}
+
+#[test]
+fn offered_htlcs_of_one_session_key_are_checked_against_each_other() {
+	do_two_offers_of_one_session_key(true);
+}
+
+/// The wallet holds one half of a payment. An offer of the other half is accepted, and then a
+/// third part is offered, after the total. `one_key`: the second offer's onion is built from
+/// the session key of the part held. Either way the third is refused with the second passed,
+/// with what its HTLC gets when all three are added.
+fn do_offer_after_one_with_the_session_key_of_a_part_held(one_key: bool) {
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = 2 * AMOUNT_MSAT;
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let fields = RecipientOnionFields::secret_only(payment_secret, total_msat);
+	let (held_offer, key) =
+		send_direct_from(&nodes, PROVIDER, payment_hash, fields.clone(), None, None);
+	add_direct_from(&nodes, PROVIDER, &held_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let held = Some((AMOUNT_MSAT, total_msat, payment_secret));
+	assert_eq!(wallet.node.received_amount_msat(payment_hash), held);
+
+	let key = Some(key).filter(|_| one_key);
+	let (second_offer, _) =
+		send_direct_from(&nodes, PAYER, payment_hash, fields.clone(), None, key);
+	let second = check_offer_from(&nodes, PAYER, &second_offer.add, &[]).unwrap();
+	let (third_offer, _) = send_direct_from(&nodes, PROVIDER, payment_hash, fields, None, None);
+	let third_checked = check_offer_from(&nodes, PROVIDER, &third_offer.add, &[&second]);
+
+	add_direct(&nodes, &second_offer);
+	expect_payment_claimable!(wallet, payment_hash, payment_secret, total_msat);
+	add_direct_from(&nodes, PROVIDER, &third_offer);
+	let (failure, code, data) = take_failure_direct_from(&nodes, PROVIDER);
+	assert_eq!(third_checked, Err(failure));
+	assert_eq!(code, LocalHTLCFailureReason::IncorrectPaymentDetails.failure_code());
+	assert_eq!(data, payment_details_data(AMOUNT_MSAT, wallet_height(&nodes)));
+}
+
+#[test]
+fn offered_htlc_refused_after_an_offer_and_a_part_held_of_two_session_keys() {
+	do_offer_after_one_with_the_session_key_of_a_part_held(false);
+}
+
+#[test]
+fn offered_htlc_refused_after_an_offer_with_the_session_key_of_a_part_held() {
+	do_offer_after_one_with_the_session_key_of_a_part_held(true);
+}
+
+/// In what an offer differs from a part the wallet holds.
+#[derive(PartialEq)]
+enum Differs {
+	Nothing,
+	SessionKey,
+	Expiry,
+	Amount,
+	Sender,
+}
+
+/// The wallet holds one half of a payment, from the payer. An offer of the other half is
+/// equal to the part held in all but one thing. Then a third part is offered with the second
+/// passed. Only an offer that differs in nothing is taken for the HTLC that is held and not
+/// counted, so that the third is accepted; any other is counted, and the third comes after
+/// the total.
+fn do_offer_like_a_part_held(differs: Differs) {
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = 2 * AMOUNT_MSAT;
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let fields = RecipientOnionFields::secret_only(payment_secret, total_msat);
+	let (held_offer, held_key) =
+		send_direct_from(&nodes, PAYER, payment_hash, fields.clone(), None, None);
+	add_direct(&nodes, &held_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let held = Some((AMOUNT_MSAT, total_msat, payment_secret));
+	assert_eq!(wallet.node.received_amount_msat(payment_hash), held);
+
+	let height = held_offer.add.cltv_expiry - TEST_FINAL_CLTV;
+	let key = if differs == Differs::SessionKey { session_key(21) } else { held_key };
+	let second_height = if differs == Differs::Expiry { height + 1 } else { height };
+	let amount_msat = if differs == Differs::Amount { AMOUNT_MSAT + 1 } else { AMOUNT_MSAT };
+	let sender = if differs == Differs::Sender { PROVIDER } else { PAYER };
+	let second_add = offer_only(&nodes, payment_hash, &fields, amount_msat, &key, second_height);
+	assert_eq!(second_add.cltv_expiry == held_offer.add.cltv_expiry, differs != Differs::Expiry);
+	let second = check_offer_from(&nodes, sender, &second_add, &[]).unwrap();
+
+	let third_add =
+		offer_only(&nodes, payment_hash, &fields, AMOUNT_MSAT, &session_key(22), height);
+	let third = check_offer_from(&nodes, PAYER, &third_add, &[]).unwrap();
+	let third_checked = check_offer_from(&nodes, PAYER, &third_add, &[&second]);
+	if differs == Differs::Nothing {
+		// What remains: the wallet cannot tell this offer from the HTLC it holds.
+		assert_eq!(third_checked, Ok(third));
+	} else {
+		assert_eq!(third_checked, Err(wallet.node.offered_htlc_payment_details_failure(&third)));
+	}
+}
+
+#[test]
+fn offered_htlc_equal_to_a_part_held_is_taken_for_it() {
+	do_offer_like_a_part_held(Differs::Nothing);
+}
+
+#[test]
+fn offered_htlc_like_a_part_held_but_for_its_session_key_is_counted() {
+	do_offer_like_a_part_held(Differs::SessionKey);
+}
+
+#[test]
+fn offered_htlc_like_a_part_held_but_for_its_expiry_is_counted() {
+	do_offer_like_a_part_held(Differs::Expiry);
+}
+
+#[test]
+fn offered_htlc_like_a_part_held_but_for_its_amount_is_counted() {
+	do_offer_like_a_part_held(Differs::Amount);
+}
+
+#[test]
+fn offered_htlc_like_a_part_held_but_for_its_sender_is_counted() {
+	do_offer_like_a_part_held(Differs::Sender);
+}
+
+#[test]
+fn offered_htlc_like_a_part_held_of_another_payment_is_counted() {
+	// The wallet holds a part of one payment. An offer of another payment that is like it in
+	// all else, built from the same session key, is the whole of its payment. It is counted,
+	// and a further part of its payment is refused, also when an offer of the first payment
+	// is passed and that payment's parts are looked at.
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let (_, held_hash, held_secret) = get_payment_preimage_hash(wallet, Some(AMOUNT_MSAT), None);
+	let held_fields = RecipientOnionFields::secret_only(held_secret, 3 * AMOUNT_MSAT);
+	let (held_offer, held_key) =
+		send_direct_from(&nodes, PAYER, held_hash, held_fields.clone(), None, None);
+	add_direct(&nodes, &held_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let height = held_offer.add.cltv_expiry - TEST_FINAL_CLTV;
+
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let fields = secret_only(payment_secret);
+	let whole_add = offer_only(&nodes, payment_hash, &fields, AMOUNT_MSAT, &held_key, height);
+	let whole = check_offer_from(&nodes, PAYER, &whole_add, &[]).unwrap();
+	let other_add =
+		offer_only(&nodes, held_hash, &held_fields, AMOUNT_MSAT, &session_key(21), height);
+	let other = check_offer_from(&nodes, PAYER, &other_add, &[]).unwrap();
+	let further_add =
+		offer_only(&nodes, payment_hash, &fields, AMOUNT_MSAT, &session_key(22), height);
+	let further = check_offer_from(&nodes, PAYER, &further_add, &[]).unwrap();
+	let refused = Err(wallet.node.offered_htlc_payment_details_failure(&further));
+	assert_eq!(check_offer_from(&nodes, PAYER, &further_add, &[&whole]), refused);
+	assert_eq!(check_offer_from(&nodes, PAYER, &further_add, &[&other, &whole]), refused);
+	assert_eq!(check_offer_from(&nodes, PAYER, &further_add, &[&whole, &other]), refused);
+}
+
+#[test]
+fn offered_htlcs_equal_to_parts_held_are_taken_for_them_one_for_one() {
+	// Each part the wallet holds stands for one offer that is equal to it, no more. The
+	// payer sends the same HTLC twice, a third of a payment each time.
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = 3 * AMOUNT_MSAT;
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let fields = RecipientOnionFields::secret_only(payment_secret, total_msat);
+	let (held_offer, key) =
+		send_direct_from(&nodes, PAYER, payment_hash, fields.clone(), None, None);
+	let equal = check_offer_from(&nodes, PAYER, &held_offer.add, &[]).unwrap();
+	add_direct(&nodes, &held_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+
+	let height = held_offer.add.cltv_expiry - TEST_FINAL_CLTV;
+	let last_add = offer_only(&nodes, payment_hash, &fields, AMOUNT_MSAT, &session_key(21), height);
+	let last = check_offer_from(&nodes, PAYER, &last_add, &[]).unwrap();
+	let refused = Err(wallet.node.offered_htlc_payment_details_failure(&last));
+	// One part held, and the offer equal to it passed three times: one is that part, two
+	// are counted, and the total is reached before the offer being checked.
+	let checked = check_offer_from(&nodes, PAYER, &last_add, &[&equal, &equal, &equal]);
+	assert_eq!(checked, refused);
+	assert_eq!(check_offer_from(&nodes, PAYER, &last_add, &[&equal, &equal]), Ok(last.clone()));
+
+	// The same HTLC once more. Two parts held: two of the offers are those parts.
+	let (again_offer, _) = send_direct_from(&nodes, PAYER, payment_hash, fields, None, Some(key));
+	assert_eq!(again_offer.add.cltv_expiry, held_offer.add.cltv_expiry);
+	add_direct(&nodes, &again_offer);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	let held = Some((2 * AMOUNT_MSAT, total_msat, payment_secret));
+	assert_eq!(wallet.node.received_amount_msat(payment_hash), held);
+	assert_eq!(check_offer_from(&nodes, PAYER, &last_add, &[&equal, &equal]), Ok(last));
+	let checked = check_offer_from(&nodes, PAYER, &last_add, &[&equal, &equal, &equal]);
+	assert_eq!(checked, refused);
+}
+
+#[test]
+fn offered_htlcs_that_come_to_more_than_the_total_pass_in_the_order_of_the_parts() {
+	// Three offers of 600, 300 and 600 for a payment of 1000. The part that reaches the total
+	// is accepted though it goes beyond it, and a part after the total is refused. So the
+	// three pass in the order 600, 300, 600, and the 300 does not pass after the two 600s.
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = 1_000_000;
+	let (_, payment_hash, payment_secret) =
+		get_payment_preimage_hash(wallet, Some(total_msat), None);
+	let fields = RecipientOnionFields::secret_only(payment_secret, total_msat);
+	let height = wallet_height(&nodes) + 1;
+	let offer = |amount_msat, key| {
+		let add = offer_only(&nodes, payment_hash, &fields, amount_msat, &session_key(key), height);
+		let alone = check_offer_from(&nodes, PAYER, &add, &[]).unwrap();
+		(add, alone)
+	};
+	let (a_add, a) = offer(600_000, 21);
+	let (b_add, b) = offer(300_000, 22);
+	let (c_add, c) = offer(600_000, 23);
+	let check = |add, accepted: &[&OfferedHtlc]| check_offer_from(&nodes, PAYER, add, accepted);
+	let b_refused = wallet.node.offered_htlc_payment_details_failure(&b);
+
+	// As they are accepted one after the other.
+	assert_eq!(check(&b_add, &[&a]), Ok(b.clone()));
+	assert_eq!(check(&c_add, &[&a, &b]), Ok(c.clone()));
+	assert_eq!(recheck(&nodes, &[&a, &b, &c]), Vec::new());
+	// The last in each of the other orders.
+	assert_eq!(check(&c_add, &[&b, &a]), Ok(c.clone()));
+	assert_eq!(check(&a_add, &[&b, &c]), Ok(a.clone()));
+	assert_eq!(check(&a_add, &[&c, &b]), Ok(a.clone()));
+	assert_eq!(check(&b_add, &[&a, &c]), Err(b_refused.clone()));
+	assert_eq!(check(&b_add, &[&c, &a]), Err(b_refused.clone()));
+	assert_eq!(recheck(&nodes, &[&b, &a, &c]), Vec::new());
+	assert_eq!(recheck(&nodes, &[&b, &c, &a]), Vec::new());
+	assert_eq!(recheck(&nodes, &[&c, &b, &a]), Vec::new());
+	assert_eq!(recheck(&nodes, &[&a, &c, &b]), vec![(2, b_refused.clone())]);
+	assert_eq!(recheck(&nodes, &[&c, &a, &b]), vec![(2, b_refused.clone())]);
+	// An offer after two that are past the total is refused, and the two still pass.
+	let (d_add, d) = offer(100_000, 24);
+	assert_eq!(
+		check_offer_with(&nodes, PAYER, &d_add, &[&a, &c]),
+		(Err(wallet.node.offered_htlc_payment_details_failure(&d)), Vec::new())
+	);
+}
+
+#[test]
+fn offered_htlcs_that_come_to_all_the_bitcoin_there_is_are_refused() {
+	// Two offers of half of 21 million bitcoin each, for a payment of that total. Each is
+	// accepted alone. Together they reach the total, which would complete the payment, but
+	// parts that come to as much as there is are refused, as they are for parts held.
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let wallet = &nodes[WALLET];
+	let total_msat = msgs::MAX_VALUE_MSAT;
+	let half_msat = total_msat / 2;
+	assert_eq!(2 * half_msat, total_msat);
+	let (_, payment_hash, payment_secret) = get_payment_preimage_hash(wallet, None, None);
+	let fields = RecipientOnionFields::secret_only(payment_secret, total_msat);
+	let height = wallet_height(&nodes) + 1;
+	let offer = |amount_msat, key| {
+		let add = offer_only(&nodes, payment_hash, &fields, amount_msat, &session_key(key), height);
+		let alone = check_offer_from(&nodes, PAYER, &add, &[]).unwrap();
+		(add, alone)
+	};
+	let (first_add, first) = offer(half_msat, 21);
+	let (second_add, second) = offer(half_msat, 22);
+	let second_refused = wallet.node.offered_htlc_payment_details_failure(&second);
+	assert_eq!(check_offer_from(&nodes, PAYER, &second_add, &[&first]), Err(second_refused));
+	let first_refused = wallet.node.offered_htlc_payment_details_failure(&first);
+	assert_eq!(check_offer_from(&nodes, PAYER, &first_add, &[&second]), Err(first_refused));
+	// One msat less, and the two are parts of a payment that is not complete.
+	let (less_add, less) = offer(half_msat - 1, 23);
+	assert_eq!(check_offer_from(&nodes, PAYER, &less_add, &[&first]), Ok(less));
+}
+
+#[test]
+fn offered_htlc_to_forward_is_checked_as_coming_in_on_an_unannounced_channel() {
+	// A wallet that holds forwards between two announced channels for interception. Its
+	// channel with the provider is not announced, so an HTLC to forward to a peer that is
+	// offline is not held but failed, and the offer gets that failure. Were the channel taken
+	// to be announced, the HTLC would be held, and the offer refused for another reason.
+	use crate::routing::router::{Path, RouteHop};
+	use crate::types::features::{ChannelFeatures, NodeFeatures};
+	use crate::util::config::HTLCInterceptionFlags;
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let mut provider_config = test_default_channel_config();
+	provider_config.accept_forwards_to_priv_channels = true;
+	let mut wallet_config = test_default_channel_config();
+	wallet_config.htlc_interception_flags = HTLCInterceptionFlags::FromPublicToPublicChannels as u8;
+	let configs = [None, Some(provider_config), Some(wallet_config), None];
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &configs);
+	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+	const BEYOND: usize = 3;
+	create_announced_chan_between_nodes(&nodes, PAYER, PROVIDER);
+	create_unannounced_chan_between_nodes_with_value(&nodes, PROVIDER, WALLET, 100000, 10001);
+	create_announced_chan_between_nodes(&nodes, WALLET, BEYOND);
+	let scid_to = |from: usize, to: usize| {
+		let channels = nodes[from].node.list_channels();
+		let channel =
+			channels.iter().find(|channel| channel.counterparty.node_id == id(&nodes, to));
+		channel.unwrap().short_channel_id.unwrap()
+	};
+	let hop = |from: usize, to: usize, fee_msat: u64, cltv_expiry_delta: u32| RouteHop {
+		pubkey: id(&nodes, to),
+		node_features: NodeFeatures::empty(),
+		short_channel_id: scid_to(from, to),
+		channel_features: ChannelFeatures::empty(),
+		fee_msat,
+		cltv_expiry_delta,
+		maybe_announced_channel: true,
+	};
+	let route = Route {
+		paths: vec![Path {
+			hops: vec![
+				hop(PAYER, PROVIDER, 1000, 72),
+				hop(PROVIDER, WALLET, 1000, 72),
+				hop(WALLET, BEYOND, AMOUNT_MSAT, TEST_FINAL_CLTV),
+			],
+			blinded_tail: None,
+		}],
+		route_params: None,
+	};
+	let (_, payment_hash, payment_secret) =
+		get_payment_preimage_hash(&nodes[BEYOND], Some(AMOUNT_MSAT), None);
+	send(&nodes, &route, payment_hash, secret_only(payment_secret), None);
+	let offer = forward(&nodes);
+	nodes[WALLET].node.peer_disconnected(id(&nodes, BEYOND));
+	nodes[BEYOND].node.peer_disconnected(id(&nodes, WALLET));
+	assert_refused_as_the_htlc(&nodes, &offer, LocalHTLCFailureReason::PeerOffline);
 }
