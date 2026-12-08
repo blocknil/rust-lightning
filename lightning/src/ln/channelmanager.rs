@@ -7407,7 +7407,13 @@ impl<
 	/// fee, and we pay for the whole transaction at its feerate: the fee `contribution` was
 	/// built with, taken at the counterparty's feerate, where for a counterparty that pays its
 	/// share we pay for our own inputs and outputs only. The difference is about 600 weight
-	/// units' fee, out of our change; the bound above on the feerate applies to it as well.
+	/// units' fee. It comes out of our change when `contribution` has a change output. With
+	/// no change output, or one that the fee leaves under the dust limit, what `contribution`
+	/// holds beyond its fee goes to the amount sold, so there the difference comes out of the
+	/// amount sold: a covered counterparty is sold that much less than one that pays its
+	/// share. The amount is checked against the rate's range again at the counterparty's
+	/// feerate, and the accept is refused if it falls outside. The bound above on the feerate
+	/// applies to the difference as well.
 	///
 	/// **The amount sold is the caller's too.** What `splice_ack` says we fund is the
 	/// contribution's value at the counterparty's feerate. It is held to the rate's range but
