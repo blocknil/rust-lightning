@@ -162,9 +162,16 @@ fn expected_next_funding<'a, 'b, 'c>(
 		})
 }
 
-/// The background processor's write: count the queued monitor updates, write the
-/// `ChannelManager`, then flush that many updates and keep the result as the node's disk.
+/// The background processor's write, when the `ChannelManager` needs one: count the queued
+/// monitor updates, write the `ChannelManager`, then flush that many updates and keep the result
+/// as the node's disk.
 fn persist<'a, 'b, 'c>(nodes: &Vec<Node<'a, 'b, 'c>>, h: &Harness, node: usize) {
+	// As the background processor: nothing is written or flushed unless the `ChannelManager`
+	// asks to be written (but a node always has a first write).
+	let needs_persistence = nodes[node].node.get_and_clear_needs_persistence();
+	if !needs_persistence && h.disks.borrow()[node].is_some() {
+		return;
+	}
 	let chain_monitor = &nodes[node].chain_monitor;
 	let count = chain_monitor.chain_monitor.pending_operation_count();
 	let manager = nodes[node].node.encode();
@@ -504,6 +511,10 @@ struct KillCell {
 	/// At the kill point the connection is lost and comes back first, X writing nothing (finding
 	/// 4: a reconnection while X's update is in flight); then `restart` applies.
 	reconnect_before_kill: bool,
+	/// At K1 (X's initial `commitment_signed` held for its update in flight), the peer, which has
+	/// not signed, cancels and sends `tx_abort`; X handles it and then writes (review finding:
+	/// the reset drops what X held).
+	peer_aborts_during_hold: bool,
 }
 
 impl KillCell {
@@ -517,6 +528,7 @@ impl KillCell {
 			restart: Restart::Killed,
 			x_skips_writes: false,
 			reconnect_before_kill: false,
+			peer_aborts_during_hold: false,
 		}
 	}
 
@@ -532,6 +544,33 @@ enum Outcome {
 	Completed,
 	/// (ii) The round was dropped on both sides, cleanly.
 	Reset,
+}
+
+/// X holds its initial `commitment_signed` for its update in flight when the peer, which has not
+/// signed, cancels its contribution and sends `tx_abort`. X echoes it, then writes: the update
+/// completes and X sends nothing more for the dropped round.
+fn peer_aborts_during_hold<'a, 'b, 'c>(nodes: &Vec<Node<'a, 'b, 'c>>, h: &Harness, x: usize) {
+	let y = peer(x);
+	assert!(nodes[x].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[x].chain_monitor.chain_monitor.pending_operation_count() > 0);
+	handle_events(nodes, h, y);
+	h.to_sign.borrow_mut()[y] = None;
+	let x_id = nodes[x].node.get_our_node_id();
+	nodes[y].node.cancel_funding_contributed(&h.channel_id, &x_id).unwrap();
+	assert_eq!(h.tx_aborts_sent.get()[y], 0);
+	deliver(nodes, h, y, false);
+	assert_eq!(h.tx_aborts_sent.get()[y], 1);
+	// X's echo, and nothing else.
+	assert_eq!(deliver(nodes, h, x, false), 1);
+	assert_eq!(h.tx_aborts_sent.get()[x], 1);
+	deliver(nodes, h, y, false);
+	// X writes: its update completes, and the restore sends nothing.
+	persist(nodes, h, x);
+	handle_events(nodes, h, x);
+	let msg_events = nodes[x].node.get_and_clear_pending_msg_events();
+	assert!(msg_events.is_empty(), "{msg_events:?}");
+	assert!(h.to_sign.borrow()[x].is_none());
+	assert!(!h.commitment_signed_delivered.get()[x]);
 }
 
 /// Drives the nodes from the end of the interactive construction to the cell's kill point.
@@ -552,6 +591,10 @@ fn drive_to_kill<'a, 'b, 'c>(nodes: &Vec<Node<'a, 'b, 'c>>, h: &Harness, cell: &
 	// Whatever the construction left to send goes out before anything is written.
 	for node in [x, y] {
 		deliver(nodes, h, node, false);
+	}
+	if x_signs_at_tx_complete && cell.peer_aborts_during_hold {
+		peer_aborts_during_hold(nodes, h, x);
+		return;
 	}
 	if cell.kill == Kill::K0a || at_k3() {
 		return;
@@ -579,6 +622,9 @@ fn drive_to_kill<'a, 'b, 'c>(nodes: &Vec<Node<'a, 'b, 'c>>, h: &Harness, cell: &
 			x_signed.set(true);
 		}
 		if signer == x && cell.kill == Kill::K1 {
+			if cell.peer_aborts_during_hold {
+				peer_aborts_during_hold(nodes, h, x);
+			}
 			return;
 		}
 		if signer == x && cell.kill == Kill::K2 {
@@ -1192,6 +1238,7 @@ fn f9_0_no_contribution_acceptor_killed_after_tx_complete_with_no_round_written(
 		restart: Restart::Killed,
 		x_skips_writes: false,
 		reconnect_before_kill: false,
+		peer_aborts_during_hold: false,
 	};
 	let (outcome, signed_on_disk) = run_kill_cell(cell);
 	assert!(!signed_on_disk);
@@ -1514,6 +1561,166 @@ fn f9_0_commitment_signed_waits_behind_an_unrelated_update_in_flight() {
 	assert!(events[WALLET].iter().any(|event| matches!(
 		event,
 		Event::PaymentSent { payment_hash: sent, .. } if *sent == payment_hash
+	)));
+	blip36_assert_payments_flow(&nodes[PROVIDER], &nodes[WALLET]);
+}
+
+#[test]
+fn f9_0_peer_tx_abort_while_commitment_signed_held() {
+	// Review of F9-0, finding 1: the provider adds nothing to the wallet's splice, so it signs at
+	// `tx_complete` and holds its `commitment_signed` for an update not yet written. The wallet
+	// cancels before signing and sends `tx_abort`. The provider drops the round, and with it
+	// what it held: when its update completes it sends nothing, and the channel goes on with no
+	// close and a payment each way.
+	let mut cell = KillCell::plain(PROVIDER, Kill::K0a);
+	cell.peer_aborts_during_hold = true;
+	cell.restart = Restart::NoOne;
+	let (outcome, _) = run_kill_cell(cell);
+	assert_eq!(outcome, Outcome::Reset);
+}
+
+#[test]
+fn f9_0_kill_matrix_peer_aborts_during_hold() {
+	// Review of F9-0, finding 1, as matrix cells: X, the buyer or the seller, has signed first
+	// and holds its `commitment_signed` for its update in flight when the peer cancels; X then
+	// keeps running, or dies after its write.
+	let mut cells = Vec::new();
+	for restart in [Restart::NoOne, Restart::Killed] {
+		for killed in [PROVIDER, WALLET] {
+			for buyer_first in [true, false] {
+				for payment_type in [128, 130] {
+					let mut cell = KillCell::purchase(payment_type, buyer_first, killed, Kill::K1);
+					cell.peer_aborts_during_hold = true;
+					cell.restart = restart;
+					cells.push(cell);
+				}
+			}
+		}
+		// The provider adding nothing holds from `tx_complete`; the wallet cancels.
+		let mut cell = KillCell::plain(PROVIDER, Kill::K0a);
+		cell.peer_aborts_during_hold = true;
+		cell.restart = restart;
+		cells.push(cell);
+	}
+	for (cell, outcome) in run_kill_cells(cells) {
+		assert_eq!(outcome, Outcome::Reset, "{cell:?}");
+	}
+}
+
+#[test]
+fn f9_0_sent_commitment_signed_resent_behind_an_unrelated_update() {
+	// Review of F9-0, finding 4: the provider, adding nothing, has sent its `commitment_signed`
+	// and `tx_signatures` (its update completed, its signatures written), and both were lost.
+	// At the reconnection an unrelated update (the preimage of a payment it claims) is in
+	// flight. The wallet asks for the provider's `commitment_signed` again: the provider resends
+	// it at once, as nothing of the round is held for that update. Its `tx_signatures` are held
+	// by LDK's own rule while any update is in progress and are not resent when that update
+	// completes (upstream's behaviour), so the round completes at the next reconnection.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs_deferred(2, &chanmon_cfgs);
+	let reserve = Blip36Reserve::OnePercent;
+	let config = blip36_config(reserve, 0, 0);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let provider_id = nodes[PROVIDER].node.get_our_node_id();
+	let channel_id = blip36_open_channel_with_reserve(&nodes, reserve, 40_000_000);
+	let prev_funding_txid = blip36_funding_txid(&nodes[WALLET]);
+	let h = Harness::new(channel_id);
+	let (preimage, payment_hash, ..) =
+		route_payment(&nodes[WALLET], &[&nodes[PROVIDER]], 1_000_000);
+
+	let handshake = blip36_wallet_starts_splice(
+		&nodes[PROVIDER],
+		&nodes[WALLET],
+		channel_id,
+		Blip36WalletSplice::In,
+		None,
+	);
+	nodes[WALLET].node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	for node in [PROVIDER, WALLET] {
+		nodes[node].chain_monitor.pause_flush.store(true, Ordering::Release);
+		persist(&nodes, &h, node);
+	}
+	complete_interactive_funding_negotiation_for_both(
+		&nodes[WALLET],
+		&nodes[PROVIDER],
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		None,
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	h.round_txid.set(Some(blip36_being_signed_txid(&nodes[WALLET])));
+
+	// The provider's update completes: its `commitment_signed` goes out, and is lost.
+	persist(&nodes, &h, PROVIDER);
+	handle_events(&nodes, &h, PROVIDER);
+	let lost = nodes[PROVIDER].node.get_and_clear_pending_msg_events();
+	assert!(matches!(lost[..], [MessageSendEvent::UpdateHTLCs { .. }]), "{lost:?}");
+	// The wallet signs; its `commitment_signed` reaches the provider, whose `tx_signatures` go
+	// out once that is written, and are lost.
+	handle_events(&nodes, &h, WALLET);
+	assert!(sign_if_asked(&nodes, &h, WALLET));
+	persist(&nodes, &h, WALLET);
+	assert_eq!(deliver(&nodes, &h, WALLET, false), 1);
+	persist(&nodes, &h, PROVIDER);
+	handle_events(&nodes, &h, PROVIDER);
+	let lost = nodes[PROVIDER].node.get_and_clear_pending_msg_events();
+	assert!(matches!(lost[..], [MessageSendEvent::SendTxSignatures { .. }]), "{lost:?}");
+
+	// The provider claims the payment: an update in flight, not written.
+	nodes[PROVIDER].node.claim_funds(preimage);
+	assert_eq!(nodes[PROVIDER].chain_monitor.chain_monitor.pending_operation_count(), 1);
+
+	// The connection drops and comes back. The wallet asks for the provider's
+	// `commitment_signed`; the provider resends it at once.
+	disconnect(&nodes, &h);
+	reconnect(&nodes, &h);
+	let wallet_reestablish = core::mem::take(&mut h.held.borrow_mut()[WALLET]);
+	let wallet_id = nodes[WALLET].node.get_our_node_id();
+	match &wallet_reestablish[..] {
+		[MessageSendEvent::SendChannelReestablish { msg, .. }] => {
+			nodes[PROVIDER].node.handle_channel_reestablish(wallet_id, msg);
+		},
+		msg_events => panic!("{msg_events:?}"),
+	}
+	let resent = nodes[PROVIDER].node.get_and_clear_pending_msg_events();
+	assert!(
+		resent.iter().any(|msg_event| matches!(
+			msg_event,
+			MessageSendEvent::UpdateHTLCs { updates, .. } if updates.commitment_signed.len() == 1
+		)),
+		"{resent:?}"
+	);
+	// Its `tx_signatures` are held by LDK's own rule at the reestablish (upstream's, left as
+	// is): while any monitor update is in progress they are not resent, and nothing resends them
+	// when that update completes. The round waits for the next reconnection.
+	assert!(
+		!resent
+			.iter()
+			.any(|msg_event| matches!(msg_event, MessageSendEvent::SendTxSignatures { .. })),
+		"{resent:?}"
+	);
+	assert_eq!(nodes[PROVIDER].chain_monitor.chain_monitor.pending_operation_count(), 1);
+	h.held.borrow_mut()[PROVIDER].extend(resent);
+	assert!(!h.tx_signatures_delivered.get()[PROVIDER]);
+	pump(&nodes, &h);
+	assert!(!h.tx_signatures_delivered.get()[PROVIDER]);
+	assert_eq!(blip36_funding_txid(&nodes[WALLET]), prev_funding_txid);
+	disconnect(&nodes, &h);
+	reconnect(&nodes, &h);
+	pump(&nodes, &h);
+	assert!(h.tx_signatures_delivered.get()[PROVIDER]);
+	for node in [PROVIDER, WALLET] {
+		assert_eq!(blip36_funding_txid(&nodes[node]), h.round_txid.get().unwrap());
+		nodes[node].chain_source.remove_watched_by_txid(prev_funding_txid);
+		nodes[node].chain_monitor.pause_flush.store(false, Ordering::Release);
+		let _ = nodes[node].tx_broadcaster.txn_broadcast();
+	}
+	let events = core::mem::take(&mut *h.events.borrow_mut());
+	assert!(events[PROVIDER].iter().any(|event| matches!(
+		event,
+		Event::PaymentClaimed { payment_hash: claimed, .. } if *claimed == payment_hash
 	)));
 	blip36_assert_payments_flow(&nodes[PROVIDER], &nodes[WALLET]);
 }
