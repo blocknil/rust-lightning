@@ -28031,9 +28031,28 @@ fn blip36_purchase_answered_for<'a, 'b, 'c, 'd>(
 	buyer: Blip36Buyer, request: crate::ln::liquidity_ads::RequestFunds, min_funding_sats: u64,
 	provider_adds: Amount,
 ) -> Blip36Handshake {
+	let feerate = blip36_floor_feerate();
+	blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		buyer,
+		request,
+		min_funding_sats,
+		provider_adds,
+		feerate,
+	)
+}
+
+/// As [`blip36_purchase_answered_for`], with the splice at `feerate`.
+#[cfg(test)]
+fn blip36_purchase_answered_at<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	buyer: Blip36Buyer, request: crate::ln::liquidity_ads::RequestFunds, min_funding_sats: u64,
+	provider_adds: Amount, feerate: FeeRate,
+) -> Blip36Handshake {
 	let provider_id = provider.node.get_our_node_id();
 	let wallet_id = wallet.node.get_our_node_id();
-	let feerate = blip36_floor_feerate();
 	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
 	let wallet_contribution = match buyer {
 		Blip36Buyer::Zero => funding_template.nothing(feerate),
@@ -28110,9 +28129,10 @@ fn blip36_assert_buyer_aborts_at_splice_ack<'a, 'b, 'c, 'd>(
 /// the lock with no block mined: the transaction is built, the wallet is asked to sign and
 /// does, the signatures are exchanged and both sides lock. The transaction pays for itself at
 /// the feerate the wallet chose; the wallet's balance drops by its contribution's fee (nothing
-/// for a buyer that adds nothing) and by nothing else; the provider's grows by what it added;
-/// payments flow. `tx_signatures` are sent by `signs_first` first. Returns what the provider
-/// added.
+/// for a buyer that adds nothing) and by the liquidity fee its purchase moves inside the splice
+/// (types 0 and 130; nothing for 128), and by nothing else; the provider's grows by what it
+/// added and by that liquidity fee; payments flow. `tx_signatures` are sent by `signs_first`
+/// first. Returns what the provider added.
 #[cfg(test)]
 fn blip36_assert_purchase_locks<'a, 'b, 'c, 'd>(
 	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
@@ -28144,6 +28164,9 @@ fn blip36_assert_purchase_locks_checking<'a, 'b, 'c, 'd, F: FnOnce()>(
 	let wallet_fee = handshake.wallet_contribution.estimated_fee();
 	let provider_added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
 	let new_funding_script = handshake.new_funding_script();
+	// bLIP-36 G4a: the liquidity fee the seller's record moves to it inside the splice.
+	let fee_moved_msat = blip36_purchase_record(provider, wallet, channel_id)
+		.map_or(0, |record| u64::try_from(record.fee_shift_msat()).unwrap());
 
 	blip36_build_splice_transaction(provider, wallet, channel_id, handshake);
 	at_signing();
@@ -28179,11 +28202,11 @@ fn blip36_assert_purchase_locks_checking<'a, 'b, 'c, 'd, F: FnOnce()>(
 
 	assert_eq!(
 		blip36_balance_msat(wallet, provider, channel_id),
-		wallet_balance_before - wallet_fee.to_sat() * 1_000
+		wallet_balance_before - wallet_fee.to_sat() * 1_000 - fee_moved_msat
 	);
 	assert_eq!(
 		blip36_balance_msat(provider, wallet, channel_id),
-		provider_balance_before + provider_added * 1_000
+		provider_balance_before + provider_added * 1_000 + fee_moved_msat
 	);
 	for node in [provider, wallet] {
 		assert_eq!(node.node.list_channels()[0].channel_value_satoshis, new_channel_value);
@@ -32040,6 +32063,1439 @@ fn blip36_g5_buyer_without_a_record_refuses_by_its_request() {
 	assert!(locked.stfu.is_none());
 	assert_eq!(blip36_funding_txid(wallet), signed.splice_tx.compute_txid());
 	blip36_assert_payments_flow(provider, wallet);
+}
+
+// bLIP-36 stage G, step G4a: the liquidity fee of types 0 (`from_channel_balance`) and 130
+// (`from_channel_balance_for_future_htlc`) moves inside the splice, from the buyer's balance to
+// the seller's, in the commitments of the new funding only; who owns what in the splice
+// transaction still follows the contributions (stage G design §3, §8). The seller still refuses
+// these types and the buyer can't ask for them: these tests lift that with
+// `liquidity_ads::test_switches`, which exists in test builds only. The provider is node 0 and
+// sells; the wallet is node 1 and buys.
+
+/// The rates of the G4a tests: `rate`, with every payment type advertised.
+#[cfg(test)]
+fn blip36_g4a_rates(
+	rate: crate::ln::liquidity_ads::FundingRate,
+) -> crate::ln::liquidity_ads::WillFundRates {
+	let mut rates = blip36_will_fund_rates_of_every_payment_type();
+	rates.funding_rates = vec![rate];
+	rates
+}
+
+/// Which branch of the reserve the wallet is held to after the splice.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Blip36G4aReserve {
+	/// A zero-reserve channel: no reserve.
+	Zero,
+	/// A 1%-reserve channel on which the wallet's dust limit is above 1% of the new value.
+	DustLimit,
+	/// A 1%-reserve channel: 1% of the new value.
+	OnePercent,
+}
+
+/// The wallet's dust limit on the [`Blip36G4aReserve::DustLimit`] channel.
+#[cfg(test)]
+const BLIP36_G4A_WALLET_DUST_LIMIT_SAT: u64 = 5_000;
+
+/// The liquidity fee of [`blip36_request_funds`]'s 50,000 sats at [`blip36_funding_rate`] and
+/// the floor feerate: 169 sats of mining fee (668 weight at 253 sat/kw) and 500 of service fee
+/// (100 bp of 50,000). It is the same 669 as `liquidity_ads::tests::fees_fixed_table`'s row
+/// 11, but not that row: row 11 is 100,000 sats at 50 bp.
+#[cfg(test)]
+const BLIP36_G4A_FEE_SATS: u64 = 669;
+
+/// A network of a provider that sells at `$rate`, every payment type advertised, and a wallet
+/// with `$wallet_msat` on its side of the 100,000 sat channel, held to `$reserve`; both with
+/// production's depths.
+#[cfg(test)]
+macro_rules! blip36_g4a_network {
+	($nodes: ident, $provider: ident, $wallet: ident, $channel_id: ident, $reserve: expr,
+	 $wallet_msat: expr, $rate: expr) => {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let reserve = match $reserve {
+			Blip36G4aReserve::Zero => Blip36Reserve::Zero,
+			Blip36G4aReserve::DustLimit | Blip36G4aReserve::OnePercent => Blip36Reserve::OnePercent,
+		};
+		let provider_config = blip36_provider_config(reserve);
+		let wallet_config = blip36_wallet_config(reserve);
+		let node_chanmgrs =
+			create_node_chanmgrs(2, &node_cfgs, &[Some(provider_config), Some(wallet_config)]);
+		let $nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let ($provider, $wallet) = (&$nodes[0], &$nodes[1]);
+		blip36_set_will_fund_rates_to($provider, $wallet, blip36_g4a_rates($rate));
+		let $channel_id = blip36_open_channel_with_reserve(&$nodes, reserve, $wallet_msat);
+		if $reserve == Blip36G4aReserve::DustLimit {
+			blip36_g4a_set_wallet_dust_limit($provider, $wallet, $channel_id);
+		}
+	};
+}
+
+/// Sets the wallet's dust limit to [`BLIP36_G4A_WALLET_DUST_LIMIT_SAT`] on both nodes' views
+/// of the channel, as `open_liquidity_ads_channel` does.
+#[cfg(test)]
+fn blip36_g4a_set_wallet_dust_limit<'a, 'b, 'c>(
+	provider: &Node<'a, 'b, 'c>, wallet: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+) {
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(provider, wallet, per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().counterparty_dust_limit_satoshis = BLIP36_G4A_WALLET_DUST_LIMIT_SAT;
+	}
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(wallet, provider, per_peer_state_lock, peer_state_lock, channel_id);
+		chan.context_mut().holder_dust_limit_satoshis = BLIP36_G4A_WALLET_DUST_LIMIT_SAT;
+	}
+}
+
+/// A request for `requested_sats` at `rate`, paid with `payment_type` (0, 128 or 130), naming
+/// `hashes` payments for types 128 and 130.
+#[cfg(test)]
+fn blip36_g4a_request(
+	payment_type: u8, requested_sats: u64, rate: crate::ln::liquidity_ads::FundingRate, hashes: u8,
+) -> crate::ln::liquidity_ads::RequestFunds {
+	use crate::ln::liquidity_ads::PaymentDetails;
+	let payment_hashes =
+		(0..hashes).map(|idx| crate::types::payment::PaymentHash([7 + idx; 32])).collect();
+	let payment_details = match payment_type {
+		0 => PaymentDetails::FromChannelBalance,
+		128 => PaymentDetails::FromFutureHtlc { payment_hashes },
+		130 => PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes },
+		_ => unreachable!(),
+	};
+	crate::ln::liquidity_ads::RequestFunds { requested_sats, funding_rate: rate, payment_details }
+}
+
+/// The node's balance in msat in the funding of its round under negotiation, if it is built,
+/// and in each negotiated candidate.
+#[cfg(test)]
+fn blip36_g4a_pending_balances<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, peer: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+) -> (Option<u64>, Vec<u64>) {
+	let per_peer_lock;
+	let mut peer_state_lock;
+	let channel = get_channel_ref!(node, peer, per_peer_lock, peer_state_lock, channel_id);
+	channel.as_funded().unwrap().pending_splice_value_to_self_msat()
+}
+
+/// The node's part of the shared funding output, in sats, while the transaction is built.
+#[cfg(test)]
+fn blip36_g4a_local_owned<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, peer: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+) -> Option<u64> {
+	let per_peer_lock;
+	let mut peer_state_lock;
+	let channel = get_channel_ref!(node, peer, per_peer_lock, peer_state_lock, channel_id);
+	channel.as_funded().unwrap().pending_splice_shared_output_local_owned()
+}
+
+/// The node's debug-only balance pairs: of the channel's funding, and of its round's.
+#[cfg(all(test, debug_assertions))]
+fn blip36_g4a_debug_pairs<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, peer: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+) -> (((u64, u64), (u64, u64)), Option<((u64, u64), (u64, u64))>) {
+	let per_peer_lock;
+	let mut peer_state_lock;
+	let channel = get_channel_ref!(node, peer, per_peer_lock, peer_state_lock, channel_id);
+	channel.as_funded().unwrap().debug_balance_pairs()
+}
+
+/// Both sides' records of the purchase being negotiated agree, and move `fee_sat` from the
+/// wallet to the provider.
+#[cfg(test)]
+fn blip36_g4a_assert_records<'a, 'b, 'c>(
+	provider: &Node<'a, 'b, 'c>, wallet: &Node<'a, 'b, 'c>, channel_id: ChannelId, fee_sat: u64,
+	shifts: bool,
+) {
+	let seller = blip36_purchase_record(provider, wallet, channel_id).unwrap();
+	let buyer = blip36_purchase_record(wallet, provider, channel_id).unwrap();
+	assert_eq!(seller.fees(), buyer.fees());
+	assert_eq!(seller.fees().total_sat(), fee_sat);
+	let shift = if shifts { fee_sat as i64 * 1000 } else { 0 };
+	assert_eq!(seller.fee_shift_msat(), shift);
+	assert_eq!(buyer.fee_shift_msat(), -shift);
+}
+
+#[test]
+fn blip36_g4a_type_130_through_tx_complete() {
+	// Test 1 (design §8, step 2's T7 turned round). A type-130 purchase through `tx_complete`:
+	// each side's part of the shared output follows the contributions only (the wallet's old
+	// balance less its fee share; the provider's old balance plus what it adds), and adds up to
+	// the output; the funding each side builds for the new commitments carries the fee as well;
+	// both sides accept the transaction and verify each other's commitment, so both built the
+	// same commitments; the debug-only balance pairs move with the fee; the splice locks with
+	// exact balances.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		40_000_000,
+		rate
+	);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+	assert_eq!((wallet_before, provider_before), (40_000_000, 60_000_000));
+	#[cfg(debug_assertions)]
+	let (provider_pairs_before, wallet_pairs_before) = (
+		blip36_g4a_debug_pairs(provider, wallet, channel_id).0,
+		blip36_g4a_debug_pairs(wallet, provider, channel_id).0,
+	);
+
+	let request = blip36_g4a_request(130, 50_000, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	let share = handshake.wallet_contribution.estimated_fee().to_sat();
+	assert_eq!(share, BLIP36_FEE_ONLY_SATS);
+	// A few sats above the contribution's value: the fee our acceptor's part pays is less than
+	// the initiator's estimate it was built with, and the difference stays in the channel.
+	let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+	assert!(added >= 50_000 && added < 50_010, "{added}");
+	let fee = BLIP36_G4A_FEE_SATS;
+	let new_value = 100_000 - share + added;
+
+	// The provider built its round at accept.
+	assert_eq!(blip36_g4a_local_owned(provider, wallet, channel_id), Some(60_000 + added));
+	let provider_new = provider_before + added * 1000 + fee * 1000;
+	assert_eq!(
+		blip36_g4a_pending_balances(provider, wallet, channel_id),
+		(Some(provider_new), vec![])
+	);
+
+	// The wallet builds its round at `splice_ack`.
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	blip36_g4a_assert_records(provider, wallet, channel_id, fee, true);
+	assert_eq!(blip36_g4a_local_owned(wallet, provider, channel_id), Some(40_000 - share));
+	let wallet_new = wallet_before - share * 1000 - fee * 1000;
+	assert_eq!(
+		blip36_g4a_pending_balances(wallet, provider, channel_id),
+		(Some(wallet_new), vec![])
+	);
+	// The split is the shared output's whole value; the commitments' balances are the same
+	// value moved by the fee.
+	assert_eq!((40_000 - share) + (60_000 + added), new_value);
+	assert_eq!(wallet_new + provider_new, new_value * 1000);
+
+	// Test 7: the debug-only balance pairs of each new funding moved by the contributions and
+	// the fee, on both commitments.
+	#[cfg(debug_assertions)]
+	{
+		let moved = |pairs: ((u64, u64), (u64, u64)), ours: i64, theirs: i64| {
+			let pair = |(holder, counterparty): (u64, u64)| {
+				(
+					holder.checked_add_signed(ours).unwrap(),
+					counterparty.checked_add_signed(theirs).unwrap(),
+				)
+			};
+			(pair(pairs.0), pair(pairs.1))
+		};
+		let (fee, share, added) = (fee as i64 * 1000, share as i64 * 1000, added as i64 * 1000);
+		assert_eq!(
+			blip36_g4a_debug_pairs(provider, wallet, channel_id).1,
+			Some(moved(provider_pairs_before, added + fee, -share - fee))
+		);
+		assert_eq!(
+			blip36_g4a_debug_pairs(wallet, provider, channel_id).1,
+			Some(moved(wallet_pairs_before, -share - fee, added + fee))
+		);
+	}
+
+	// Both sides accept the transaction.
+	complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		handshake.provider_contribution.clone(),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	// No `tx_abort` from the wallet: had our part of the output been shifted by the fee as
+	// well, the wallet would count the provider's part as larger than what the provider put
+	// in, and abort here with "Total value of outputs exceeds total value of inputs".
+	let msg_events = wallet.node.get_and_clear_pending_msg_events();
+	assert!(msg_events.is_empty(), "{msg_events:?}");
+	blip36_sign_funding_transaction(provider);
+	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
+	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
+	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
+	check_added_monitors(wallet, 0);
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+
+	// Each verifies the other's commitment of the new funding: they agree on the fee.
+	let prev_funding_txid = blip36_funding_txid(wallet);
+	let signed = blip36_sign_splice_transaction_in_order(
+		provider,
+		wallet,
+		&handshake,
+		Blip36SignsFirst::Provider,
+	);
+	let splice_tx = &signed.splice_tx;
+	assert!(splice_tx.output.iter().any(|output| {
+		output.script_pubkey == handshake.new_funding_script() && output.value.to_sat() == new_value
+	}));
+	// Signed and not yet locked: the candidate carries the fee, the funding doesn't.
+	assert_eq!(
+		blip36_g4a_pending_balances(provider, wallet, channel_id),
+		(None, vec![provider_new])
+	);
+	assert_eq!(blip36_g4a_pending_balances(wallet, provider, channel_id), (None, vec![wallet_new]));
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_before);
+
+	wallet.node.handle_splice_locked(provider_id, &signed.provider_splice_locked.unwrap());
+	provider.node.handle_splice_locked(wallet_id, &signed.wallet_splice_locked.unwrap());
+	assert_eq!(blip36_relay_splice_locked(provider, wallet), (0, 0));
+	blip36_expect_splice_locked(provider, wallet, splice_tx, prev_funding_txid);
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_new);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_new);
+	// The provider's commitment pays the wallet exactly its balance: the wallet's output in it
+	// is the commitment's only output of that value.
+	let provider_commitment = get_local_commitment_txn!(provider, channel_id);
+	assert!(provider_commitment[0].output.iter().any(|o| o.value.to_sat() == wallet_new / 1000));
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g4a_types_0_and_130_lock_with_exact_balances() {
+	// Test 2. Types 0 and 130 run to the lock with no block mined. The wallet ends with its
+	// balance less its share of the on-chain fee and less the liquidity fee; the provider with
+	// its balance plus what it added and plus the fee. The fees are 669 sats for 50,000 at
+	// `blip36_funding_rate` (100 bp, 668 weight) and the floor feerate, 169 of mining fee and
+	// 500 of service fee: the same total as `liquidity_ads::tests::fees_fixed_table`'s row 11,
+	// which is 100,000 at 50 bp, not this request; and liquidity ads' worked example run as a
+	// splice, 3,543 sats (row 2: its 4,043 less the 500 of channel creation), at 2,500 sat/kw
+	// for 1,000,000 sats with the seller adding 1,100,000.
+	for payment_type in [0, 130] {
+		do_blip36_g4a_lock_with_exact_balances(payment_type, false);
+	}
+	do_blip36_g4a_lock_with_exact_balances(0, true);
+	do_blip36_g4a_lock_with_exact_balances(130, true);
+}
+
+#[cfg(test)]
+fn do_blip36_g4a_lock_with_exact_balances(payment_type: u8, worked_example: bool) {
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	// Liquidity ads' example rate (`07-routing-gossip.md`, "Computing liquidity fees"), with a
+	// range that holds its amounts.
+	let rate = if worked_example {
+		crate::ln::liquidity_ads::FundingRate {
+			min_funding_amount_sat: 100_000,
+			max_funding_amount_sat: 2_000_000,
+			funding_weight: 444,
+			funding_fee_basis: 22,
+			funding_fee_base_sat: 233,
+			channel_creation_fee_sat: 500,
+		}
+	} else {
+		blip36_funding_rate()
+	};
+	let (requested, adds, feerate, fee, signs_first) = if worked_example {
+		(1_000_000, 1_100_000, FeeRate::from_sat_per_kwu(2_500), 3_543, Blip36SignsFirst::Wallet)
+	} else {
+		(50_000, 50_000, blip36_floor_feerate(), BLIP36_G4A_FEE_SATS, Blip36SignsFirst::Provider)
+	};
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		40_000_000,
+		rate
+	);
+	if worked_example {
+		provide_utxo_reserves(&nodes, 1, Amount::from_sat(1_200_000));
+	}
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+	let request = blip36_g4a_request(payment_type, requested, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		requested,
+		Amount::from_sat(adds),
+		feerate,
+	);
+	let share = handshake.wallet_contribution.estimated_fee().to_sat();
+	let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+	assert!(added >= adds && added < adds + 10, "{added}");
+	let at_signing = || {
+		blip36_g4a_assert_records(provider, wallet, channel_id, fee, true);
+		let provider_new = provider_before + (added + fee) * 1000;
+		let wallet_new = wallet_before - (share + fee) * 1000;
+		assert_eq!(blip36_g4a_pending_balances(provider, wallet, channel_id).0, Some(provider_new));
+		assert_eq!(blip36_g4a_pending_balances(wallet, provider, channel_id).0, Some(wallet_new));
+	};
+	let locked = blip36_assert_purchase_locks_checking(
+		provider,
+		wallet,
+		channel_id,
+		&handshake,
+		signs_first,
+		at_signing,
+	);
+	assert_eq!(locked, added);
+	assert_eq!(
+		blip36_balance_msat(wallet, provider, channel_id),
+		wallet_before - (share + fee) * 1000
+	);
+	assert_eq!(
+		blip36_balance_msat(provider, wallet, channel_id),
+		provider_before + (added + fee) * 1000
+	);
+}
+
+#[test]
+fn blip36_g4a_type_130_with_htlcs_pending_both_ways() {
+	// Test 3 (review F12). An HTLC is committed each way when the splice starts, and the
+	// request names two payments. A committed outgoing HTLC is still part of its sender's
+	// balance until it resolves, so the new funding is the old one moved by the contributions
+	// and the fee. The HTLCs settle once the splice is signed and before it locks: both
+	// fundings move by the same amounts, the fee staying their difference. Then it locks.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		40_000_000,
+		rate
+	);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let (to_wallet, ..) = route_payment(provider, &[wallet], 5_000_000);
+	let (to_provider, ..) = route_payment(wallet, &[provider], 3_000_000);
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+	assert_eq!((wallet_before, provider_before), (40_000_000, 60_000_000));
+
+	let request = blip36_g4a_request(130, 50_000, rate, 2);
+	let handshake = blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	let share = handshake.wallet_contribution.estimated_fee().to_sat();
+	let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+	let fee = BLIP36_G4A_FEE_SATS;
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	blip36_g4a_assert_records(provider, wallet, channel_id, fee, true);
+	let wallet_new = wallet_before - (share + fee) * 1000;
+	let provider_new = provider_before + (added + fee) * 1000;
+	assert_eq!(blip36_g4a_pending_balances(wallet, provider, channel_id).0, Some(wallet_new));
+	assert_eq!(blip36_g4a_pending_balances(provider, wallet, channel_id).0, Some(provider_new));
+
+	let prev_funding_txid = blip36_funding_txid(wallet);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	assert_eq!(blip36_g4a_pending_balances(wallet, provider, channel_id), (None, vec![wallet_new]));
+	assert_eq!(
+		blip36_g4a_pending_balances(provider, wallet, channel_id),
+		(None, vec![provider_new])
+	);
+
+	// Both HTLCs settle while the splice is signed and not locked.
+	claim_payment(provider, &[wallet], to_wallet);
+	claim_payment(wallet, &[provider], to_provider);
+	let settled = 5_000_000 - 3_000_000;
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before + settled);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_before - settled);
+	assert_eq!(
+		blip36_g4a_pending_balances(wallet, provider, channel_id),
+		(None, vec![wallet_new + settled])
+	);
+	assert_eq!(
+		blip36_g4a_pending_balances(provider, wallet, channel_id),
+		(None, vec![provider_new - settled])
+	);
+
+	wallet.node.handle_splice_locked(provider_id, &signed.provider_splice_locked.unwrap());
+	provider.node.handle_splice_locked(wallet_id, &signed.wallet_splice_locked.unwrap());
+	assert_eq!(blip36_relay_splice_locked(provider, wallet), (0, 0));
+	blip36_expect_splice_locked(provider, wallet, &signed.splice_tx, prev_funding_txid);
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_new + settled);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_new - settled);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+/// How a test of the buyer's edge ends.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Blip36G4aEdge {
+	/// One sat short: the seller refuses at accept.
+	RefusedAtAccept,
+	/// One sat short: the seller is driven to accept (a smaller amount, written up to the
+	/// request's on its way), and the buyer aborts at `splice_ack`.
+	AbortedAtSpliceAck,
+	/// Exactly enough: the purchase locks.
+	Accepted,
+}
+
+#[test]
+fn blip36_g4a_buyer_one_sat_short_of_the_edge() {
+	// Test 4. A type-130 buyer one sat short of LDK's own edge: its balance pays its fee share
+	// and the liquidity fee and keeps its reserve after the splice, less one sat. The seller
+	// refuses at accept. A seller driven to accept anyway (it adds 40,000 sats, whose smaller
+	// fee the wallet can pay, and its `splice_ack` is rewritten to the 50,000 requested: the
+	// signature of `will_fund` covers the rate and the script, not the amount) gets `tx_abort`
+	// from the buyer at `splice_ack`, before any input is added. Either way both leave
+	// quiescence, nothing moved, and payments flow. One sat more, and the purchase locks with
+	// the wallet left exactly at its reserve.
+	//
+	// On each branch of the reserve: zero (the edge is the fee arithmetic's: the balance can't
+	// go below zero), the wallet's dust limit, and 1% of the new value.
+	for reserve in
+		[Blip36G4aReserve::Zero, Blip36G4aReserve::DustLimit, Blip36G4aReserve::OnePercent]
+	{
+		for edge in [
+			Blip36G4aEdge::RefusedAtAccept,
+			Blip36G4aEdge::AbortedAtSpliceAck,
+			Blip36G4aEdge::Accepted,
+		] {
+			do_blip36_g4a_buyer_at_the_edge(reserve, edge);
+		}
+	}
+}
+
+#[cfg(test)]
+fn do_blip36_g4a_buyer_at_the_edge(reserve: Blip36G4aReserve, edge: Blip36G4aEdge) {
+	use crate::ln::liquidity_ads::{can_buy, splice_reserve_sat};
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let share = BLIP36_FEE_ONLY_SATS;
+	let fee = BLIP36_G4A_FEE_SATS;
+	let requested = 50_000;
+	// The new channel value, the reserve LDK holds the wallet to in it, and so the edge.
+	let new_value = 100_000 - share + requested;
+	let ldk_reserve = match reserve {
+		Blip36G4aReserve::Zero => 0,
+		Blip36G4aReserve::DustLimit => BLIP36_G4A_WALLET_DUST_LIMIT_SAT,
+		Blip36G4aReserve::OnePercent => new_value / 100,
+	};
+	assert_eq!(new_value, 149_848);
+	let edge_sat = share + fee + ldk_reserve;
+	assert_eq!(
+		edge_sat,
+		match reserve {
+			Blip36G4aReserve::Zero => 821,
+			Blip36G4aReserve::DustLimit => 5_821,
+			Blip36G4aReserve::OnePercent => 2_319,
+		}
+	);
+	let wallet_sat = if edge == Blip36G4aEdge::Accepted { edge_sat } else { edge_sat - 1 };
+
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(nodes, provider, wallet, channel_id, reserve, wallet_sat * 1000, rate);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	assert_eq!(wallet_before, wallet_sat * 1000);
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+
+	// `can_buy` against LDK's edge (G3's `splice_balance_floor` is not on this base: the
+	// wallet's floor here is its balance, as it has no HTLC and doesn't pay the commitment fee).
+	// It takes the reserve of the channel's value plus the amount requested.
+	let (wallet_dust, _, _, selected_for_wallet) =
+		liquidity_ads_reserve_view(wallet, provider, channel_id);
+	let can_buy_reserve =
+		splice_reserve_sat(100_000 + requested, wallet_dust, selected_for_wallet == 0).unwrap();
+	let can_buy_edge = share + fee + can_buy_reserve;
+	assert!(can_buy(can_buy_edge * 1000, fee, share, can_buy_reserve));
+	assert!(!can_buy((can_buy_edge - 1) * 1000, fee, share, can_buy_reserve));
+	if reserve == Blip36G4aReserve::OnePercent {
+		// Stricter by the difference of the two reserves: 1,500 against 1,498.
+		assert_eq!(can_buy_edge - edge_sat, can_buy_reserve - ldk_reserve);
+		assert_eq!(can_buy_edge - edge_sat, 2);
+	} else {
+		assert_eq!(can_buy_edge, edge_sat);
+	}
+
+	let request = blip36_g4a_request(130, requested, rate, 1);
+	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	let wallet_contribution = funding_template
+		.fee_only(blip36_floor_feerate(), FeeRate::MAX)
+		.unwrap()
+		.with_funding_request(request.clone(), 40_000)
+		.unwrap();
+	assert_eq!(wallet_contribution.estimated_fee().to_sat(), share);
+	wallet
+		.node
+		.funding_contributed(&channel_id, &provider_id, wallet_contribution.clone(), None)
+		.unwrap();
+	let (_, splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	let feerate = blip36_floor_feerate();
+
+	// The wallet's balance after its share and the fee, as LDK's messages show it on the
+	// branches with a reserve (on the zero branch it would be below zero).
+	let after_sat = wallet_sat.saturating_sub(share + fee);
+	let btc = |sat: u64| format!("{}", Amount::from_sat(sat));
+	match edge {
+		Blip36G4aEdge::RefusedAtAccept => {
+			let value = Amount::from_sat(requested);
+			let contribution =
+				blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+			let why = if reserve == Blip36G4aReserve::Zero {
+				format!(
+					"Their balance in the channel after their contribution, {}sat, can't pay the liquidity fee of {fee}sat",
+					wallet_sat - share,
+				)
+			} else {
+				format!(
+					"Their post-splice channel balance {} is smaller than our selected v2 reserve {}",
+					btc(after_sat),
+					btc(ldk_reserve),
+				)
+			};
+			let reason = format!("Channel {channel_id} cannot be spliced as requested: {why}");
+			blip36_assert_accept_refused(
+				provider,
+				wallet,
+				channel_id,
+				request_id,
+				contribution,
+				&reason,
+				Some(request_id),
+			);
+			blip36_reject_funding_request(provider, wallet, channel_id, request_id);
+			let tx_abort =
+				blip36_wallet_gives_up(provider, wallet, channel_id, &wallet_contribution);
+			blip36_tx_abort_ends_funding_request(provider, wallet, channel_id, &tx_abort);
+			assert!(provider.node.get_and_clear_pending_events().is_empty());
+		},
+		Blip36G4aEdge::AbortedAtSpliceAck => {
+			let value = Amount::from_sat(40_000);
+			let contribution =
+				blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+			let mut splice_ack = blip36_accept_funding_request(
+				provider,
+				wallet,
+				channel_id,
+				request_id,
+				contribution,
+			);
+			let added = splice_ack.funding_contribution_satoshis;
+			assert!(added >= 40_000 && added < 40_010, "{added}");
+			splice_ack.funding_contribution_satoshis = requested as i64;
+
+			wallet.node.handle_splice_ack(provider_id, &splice_ack);
+			// `tx_abort` and nothing else: no input or output was added.
+			let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+			let abort_reason = tx_abort_data(&tx_abort);
+			let why = if reserve == Blip36G4aReserve::Zero {
+				format!(
+					"Our balance in the channel after our contribution, {}msat, can't pay the liquidity fee of {fee}sat",
+					(wallet_sat - share) * 1000,
+				)
+			} else {
+				format!(
+					"Our post-splice channel balance {} is smaller than their selected v2 reserve {}",
+					btc(after_sat),
+					btc(ldk_reserve),
+				)
+			};
+			assert!(abort_reason.contains(&why), "{abort_reason}");
+			let reason = NegotiationFailureReason::NegotiationError {
+				msg: format!("Abort: {abort_reason}"),
+			};
+			blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+			assert_eq!(blip36_purchase_record(wallet, provider, channel_id), None);
+			blip36_provider_echoes_tx_abort(provider, wallet, &tx_abort, true);
+		},
+		Blip36G4aEdge::Accepted => {
+			let value = Amount::from_sat(requested);
+			let contribution =
+				blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+			let splice_ack = blip36_accept_funding_request(
+				provider,
+				wallet,
+				channel_id,
+				request_id,
+				contribution.clone(),
+			);
+			let handshake = Blip36Handshake {
+				wallet_contribution,
+				provider_contribution: Some(contribution),
+				splice_init,
+				splice_ack,
+			};
+			let added = blip36_assert_purchase_locks(
+				provider,
+				wallet,
+				channel_id,
+				&handshake,
+				Blip36SignsFirst::Provider,
+			);
+			// The real value is a few sats above the one computed with the amount requested,
+			// and its reserve is the same.
+			let channel_value = wallet.node.list_channels()[0].channel_value_satoshis;
+			assert_eq!(channel_value, 100_000 - share + added);
+			if reserve == Blip36G4aReserve::OnePercent {
+				assert_eq!(channel_value / 100, ldk_reserve);
+			}
+			// The wallet is left with exactly its reserve.
+			assert_eq!(blip36_balance_msat(wallet, provider, channel_id), ldk_reserve * 1000);
+			assert_eq!(
+				blip36_balance_msat(provider, wallet, channel_id),
+				provider_before + (added + fee) * 1000
+			);
+			return;
+		},
+	}
+
+	// Nothing moved, neither side is quiescent or has a splice, and payments flow.
+	for (node, peer) in [(provider, wallet), (wallet, provider)] {
+		assert_eq!(blip36_quiescence(node, peer, &channel_id), ChannelQuiescence::NotQuiescent);
+		assert!(node.node.list_channels()[0].splice_details.is_none());
+		assert_eq!(node.node.list_channels()[0].channel_value_satoshis, 100_000);
+	}
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_before);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g4a_seller_adds_more_than_requested() {
+	// Test 5. The seller adds 1,000,000 sats for a request of 50,000: the fee is still 669
+	// sats, as it counts the amount requested, and the purchase locks with exact balances.
+	// A wallet whose balance keeps its reserve at 50,000 added but not at 1,000,000 (1% of the
+	// larger channel) aborts at `splice_ack` when told the larger amount; its seller, driven
+	// here by rewriting the amount, would have refused it at accept.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let rate = blip36_funding_rate();
+	{
+		blip36_g4a_network!(
+			nodes,
+			provider,
+			wallet,
+			channel_id,
+			Blip36G4aReserve::OnePercent,
+			40_000_000,
+			rate
+		);
+		provide_utxo_reserves(&nodes, 1, Amount::from_sat(1_100_000));
+		let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+		let request = blip36_g4a_request(130, 50_000, rate, 1);
+		let handshake = blip36_purchase_answered_at(
+			provider,
+			wallet,
+			channel_id,
+			Blip36Buyer::FeeOnly,
+			request,
+			50_000,
+			Amount::from_sat(1_000_000),
+			blip36_floor_feerate(),
+		);
+		let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+		assert!(added >= 1_000_000 && added < 1_000_010, "{added}");
+		let at_signing = || blip36_g4a_assert_records(provider, wallet, channel_id, 669, true);
+		let signs_first = Blip36SignsFirst::Wallet;
+		blip36_assert_purchase_locks_checking(
+			provider,
+			wallet,
+			channel_id,
+			&handshake,
+			signs_first,
+			at_signing,
+		);
+		let share = handshake.wallet_contribution.estimated_fee().to_sat();
+		assert_eq!(
+			blip36_balance_msat(wallet, provider, channel_id),
+			wallet_before - (share + 669) * 1000
+		);
+	}
+	{
+		blip36_g4a_network!(
+			nodes,
+			provider,
+			wallet,
+			channel_id,
+			Blip36G4aReserve::OnePercent,
+			5_000_000,
+			rate
+		);
+		let provider_id = provider.node.get_our_node_id();
+		let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+		let request = blip36_g4a_request(130, 50_000, rate, 1);
+		let mut handshake = blip36_purchase_answered_at(
+			provider,
+			wallet,
+			channel_id,
+			Blip36Buyer::FeeOnly,
+			request,
+			50_000,
+			Amount::from_sat(50_000),
+			blip36_floor_feerate(),
+		);
+		let added = handshake.splice_ack.funding_contribution_satoshis;
+		assert!(added >= 50_000 && added < 50_010, "{added}");
+		handshake.splice_ack.funding_contribution_satoshis = 1_000_000;
+		wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+		let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+		let abort_reason = tx_abort_data(&tx_abort);
+		// 5,000 less 152 and 669 is 4,179 sats, under 1% of 1,099,848.
+		let why = "Our post-splice channel balance 0.00004179 BTC is smaller than their selected v2 reserve 0.00010998 BTC";
+		assert!(abort_reason.contains(why), "{abort_reason}");
+		let reason =
+			NegotiationFailureReason::NegotiationError { msg: format!("Abort: {abort_reason}") };
+		let contribution = &handshake.wallet_contribution;
+		blip36_expect_fee_only_failed(wallet, &channel_id, contribution, reason);
+		blip36_provider_echoes_tx_abort(provider, wallet, &tx_abort, true);
+		assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before);
+		assert!(wallet.node.list_channels()[0].splice_details.is_none());
+		blip36_assert_payments_flow(provider, wallet);
+	}
+}
+
+#[test]
+fn blip36_g4a_type_128_moves_no_fee() {
+	// Test 6. A type-128 purchase moves nothing inside the splice: both records' shift is zero,
+	// the new funding is the old one moved by the contributions only, and the purchase locks
+	// with the wallet paying its fee share and nothing else (its fee is taken from the payments
+	// relayed later). What a type-128 round writes is unchanged too:
+	// `blip36_g2_the_record_is_all_a_purchase_adds_to_what_is_written` compares it with what
+	// was written before G2, byte for byte.
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		40_000_000,
+		rate
+	);
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+	let request = blip36_g4a_request(128, 50_000, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	let share = handshake.wallet_contribution.estimated_fee().to_sat();
+	let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+	let at_signing = || {
+		blip36_g4a_assert_records(provider, wallet, channel_id, BLIP36_G4A_FEE_SATS, false);
+		let provider_new = provider_before + added * 1000;
+		let wallet_new = wallet_before - share * 1000;
+		assert_eq!(blip36_g4a_pending_balances(provider, wallet, channel_id).0, Some(provider_new));
+		assert_eq!(blip36_g4a_pending_balances(wallet, provider, channel_id).0, Some(wallet_new));
+	};
+	let signs_first = Blip36SignsFirst::Provider;
+	blip36_assert_purchase_locks_checking(
+		provider,
+		wallet,
+		channel_id,
+		&handshake,
+		signs_first,
+		at_signing,
+	);
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before - share * 1000);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_before + added * 1000);
+}
+
+#[test]
+fn blip36_g4a_reload_while_awaiting_signatures() {
+	// Both nodes restart while a type-130 purchase awaits signatures: the transaction is built,
+	// the provider has signed and sent its `commitment_signed`, the wallet has been asked to
+	// sign. The shifted funding and each side's record were written with the round; the
+	// provider's `commitment_signed` comes again at the reconnect, built from the same funding,
+	// and verifies; the splice completes with exact balances.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let reserve = Blip36Reserve::OnePercent;
+	let provider_config = blip36_provider_config(reserve);
+	let wallet_config = blip36_wallet_config(reserve);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(provider_config), Some(wallet_config)]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let rate = blip36_funding_rate();
+	blip36_set_will_fund_rates_to(&nodes[0], &nodes[1], blip36_g4a_rates(rate));
+	let channel_id = blip36_open_channel_with_reserve(&nodes, reserve, 40_000_000);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	let wallet_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
+	let provider_before = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
+
+	let request = blip36_g4a_request(130, 50_000, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	let share = handshake.wallet_contribution.estimated_fee().to_sat();
+	let added = u64::try_from(handshake.splice_ack.funding_contribution_satoshis).unwrap();
+	let fee = BLIP36_G4A_FEE_SATS;
+	let wallet_new = wallet_before - (share + fee) * 1000;
+	let provider_new = provider_before + (added + fee) * 1000;
+	blip36_build_splice_transaction(&nodes[0], &nodes[1], channel_id, &handshake);
+	// The wallet's event asking it to sign is raised again after its restart.
+	let _signing_event = get_event!(nodes[1], Event::FundingTransactionReadyForSigning);
+
+	let provider_ser = nodes[0].node.encode();
+	let provider_monitor = get_monitor!(nodes[0], channel_id).encode();
+	let wallet_ser = nodes[1].node.encode();
+	let wallet_monitor = get_monitor!(nodes[1], channel_id).encode();
+	nodes[0].node.peer_disconnected(wallet_id);
+	nodes[1].node.peer_disconnected(provider_id);
+	reload_node!(
+		nodes[0],
+		&provider_ser,
+		&[&provider_monitor],
+		provider_persister,
+		provider_chain_monitor,
+		provider_reload
+	);
+	nodes[0].node.set_will_fund_rates(Some(blip36_g4a_rates(rate)));
+	reload_node!(
+		nodes[1],
+		&wallet_ser,
+		&[&wallet_monitor],
+		wallet_persister,
+		wallet_chain_monitor,
+		wallet_reload
+	);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	// What was read back: the records, and each side's funding with the fee in it.
+	blip36_g4a_assert_records(provider, wallet, channel_id, fee, true);
+	assert_eq!(blip36_g4a_pending_balances(provider, wallet, channel_id).0, Some(provider_new));
+	assert_eq!(blip36_g4a_pending_balances(wallet, provider, channel_id).0, Some(wallet_new));
+
+	let mut reconnect_args = ReconnectArgs::new(provider, wallet);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_interactive_tx_commit_sig = (false, true);
+	reconnect_nodes(reconnect_args);
+
+	let prev_funding_txid = blip36_funding_txid(wallet);
+	let signed = blip36_sign_splice_transaction(provider, wallet, &handshake);
+	wallet.node.handle_splice_locked(provider_id, &signed.provider_splice_locked.unwrap());
+	provider.node.handle_splice_locked(wallet_id, &signed.wallet_splice_locked.unwrap());
+	assert_eq!(blip36_relay_splice_locked(provider, wallet), (0, 0));
+	blip36_expect_splice_locked(provider, wallet, &signed.splice_tx, prev_funding_txid);
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_new);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_new);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g4a_fee_mismatch_aborts_the_round_and_keeps_the_channel() {
+	// The fee mismatch (design §8a). The wallet's fee is one sat above the provider's
+	// (`test_switches::skew_buyer_fee`), so each side signs the other's first commitment of
+	// the new funding as it computes it, and neither signature verifies. Both drop the round
+	// through C2's path: `tx_abort`, a warning and a disconnect, no close. Neither has a round
+	// left, the reconnection is clean, nothing moved, and a payment goes through. With
+	// `reload`, both nodes restart after the abort from what they would have written.
+	do_blip36_g4a_fee_mismatch(false);
+	do_blip36_g4a_fee_mismatch(true);
+}
+
+#[cfg(test)]
+fn do_blip36_g4a_fee_mismatch(reload: bool) {
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let _skew = crate::ln::liquidity_ads::test_switches::skew_buyer_fee(1);
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let rate = blip36_funding_rate();
+	blip36_set_will_fund_rates_to(&nodes[0], &nodes[1], blip36_g4a_rates(rate));
+	let channel_id = blip36_open_channel(&nodes);
+	let provider_id = nodes[0].node.get_our_node_id();
+	let wallet_id = nodes[1].node.get_our_node_id();
+	let wallet_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
+	let provider_before = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
+
+	let request = blip36_g4a_request(130, 50_000, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	nodes[1].node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	// The two records disagree by one sat; the transaction, whose split doesn't count the fee,
+	// is still built.
+	let seller = blip36_purchase_record(&nodes[0], &nodes[1], channel_id).unwrap();
+	let buyer = blip36_purchase_record(&nodes[1], &nodes[0], channel_id).unwrap();
+	assert_eq!(seller.fees().total_sat(), BLIP36_G4A_FEE_SATS);
+	assert_eq!(buyer.fees().total_sat(), BLIP36_G4A_FEE_SATS + 1);
+	complete_interactive_funding_negotiation_for_both(
+		&nodes[1],
+		&nodes[0],
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		handshake.provider_contribution.clone(),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	// Both sign before either has the other's `commitment_signed`. No signature is tampered
+	// with.
+	blip36_sign_funding_transaction(&nodes[0]);
+	let provider_commit_sig = get_htlc_update_msgs(&nodes[0], &wallet_id);
+	blip36_sign_funding_transaction(&nodes[1]);
+	let wallet_commit_sig = get_htlc_update_msgs(&nodes[1], &provider_id);
+
+	nodes[0].node.handle_commitment_signed(wallet_id, &wallet_commit_sig.commitment_signed[0]);
+	let provider_tx_abort = expect_invalid_initial_commitment_signed_abort(&nodes[0], channel_id);
+	nodes[1].node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
+	let wallet_tx_abort = expect_invalid_initial_commitment_signed_abort(&nodes[1], channel_id);
+	let reason = invalid_initial_commitment_signed_reason();
+	blip36_expect_round_with_coin_failed(&nodes[0], reason.clone());
+	blip36_expect_fee_only_failed(&nodes[1], &channel_id, &handshake.wallet_contribution, reason);
+	for (node, peer) in [(0, 1), (1, 0)] {
+		assert_eq!(blip36_purchase_record(&nodes[node], &nodes[peer], channel_id), None);
+		assert_eq!(
+			blip36_g4a_pending_balances(&nodes[node], &nodes[peer], channel_id),
+			(None, vec![])
+		);
+	}
+	handle_tx_abort_for_dropped_splice(&nodes[0], wallet_id, &wallet_tx_abort);
+	handle_tx_abort_for_dropped_splice(&nodes[1], provider_id, &provider_tx_abort);
+
+	if reload {
+		let provider_ser = nodes[0].node.encode();
+		let provider_monitor = get_monitor!(nodes[0], channel_id).encode();
+		let wallet_ser = nodes[1].node.encode();
+		let wallet_monitor = get_monitor!(nodes[1], channel_id).encode();
+		nodes[0].node.peer_disconnected(wallet_id);
+		nodes[1].node.peer_disconnected(provider_id);
+		reload_node!(
+			nodes[0],
+			&provider_ser,
+			&[&provider_monitor],
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload
+		);
+		nodes[0].node.set_will_fund_rates(Some(blip36_g4a_rates(rate)));
+		reload_node!(
+			nodes[1],
+			&wallet_ser,
+			&[&wallet_monitor],
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload
+		);
+	} else {
+		nodes[0].node.peer_disconnected(wallet_id);
+		nodes[1].node.peer_disconnected(provider_id);
+	}
+	for (node, peer) in [(0, 1), (1, 0)] {
+		assert_eq!(blip36_purchase_record(&nodes[node], &nodes[peer], channel_id), None);
+		assert!(blip36_candidate_records(&nodes[node], &nodes[peer], channel_id).is_empty());
+		assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	}
+	// Neither names the round at the reconnection (`reconnect_nodes` asserts that no
+	// `commitment_signed` and no `tx_abort` is sent).
+	blip36_reconnect(&nodes[0], &nodes[1], true);
+	for node in [&nodes[0], &nodes[1]] {
+		assert_channel_open_without_splice(node, 100_000);
+		assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+		check_added_monitors(node, 0);
+	}
+	assert_eq!(blip36_balance_msat(&nodes[1], &nodes[0], channel_id), wallet_before);
+	assert_eq!(blip36_balance_msat(&nodes[0], &nodes[1], channel_id), provider_before);
+	blip36_assert_payments_flow(&nodes[0], &nodes[1]);
+}
+
+#[test]
+fn blip36_g4a_one_sided_bad_commitment_signed_still_closes() {
+	// C2's limit, on a type-130 purchase (design §8a): when only one side's first
+	// `commitment_signed` is bad (a signer's fault; a fee mismatch is bad on both sides), the
+	// other side has committed the new funding with the fee to its monitor and sent its
+	// `tx_signatures`. The wallet, which found the provider's signature bad, drops the round
+	// and sends `tx_abort`; that closes the channel at the provider.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let rate = blip36_funding_rate();
+	blip36_set_will_fund_rates_to(&nodes[0], &nodes[1], blip36_g4a_rates(rate));
+	let channel_id = blip36_open_channel(&nodes);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+
+	let request = blip36_g4a_request(130, 50_000, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		handshake.provider_contribution.clone(),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+	);
+	blip36_sign_funding_transaction(provider);
+	let mut provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
+	blip36_sign_funding_transaction(wallet);
+	let wallet_commit_sig = get_htlc_update_msgs(wallet, &provider_id);
+
+	// The wallet's signature is good: the provider commits the new funding and, as its coin
+	// is worth less than the previous funding output, sends its `tx_signatures` first.
+	provider.node.handle_commitment_signed(wallet_id, &wallet_commit_sig.commitment_signed[0]);
+	check_added_monitors(provider, 1);
+	let _tx_signatures = get_event_msg!(provider, MessageSendEvent::SendTxSignatures, wallet_id);
+	expect_splice_commitments_signed_event(provider, &wallet_id);
+
+	// The provider's is bad: the wallet drops the round.
+	corrupt_commitment_signed_signature(&mut provider_commit_sig.commitment_signed[0]);
+	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
+	let tx_abort = expect_invalid_initial_commitment_signed_abort(wallet, channel_id);
+	let reason = invalid_initial_commitment_signed_reason();
+	blip36_expect_fee_only_failed(wallet, &channel_id, &handshake.wallet_contribution, reason);
+
+	// Its `tx_abort` closes the channel at the provider.
+	provider.node.handle_tx_abort(wallet_id, &tx_abort);
+	let err = "Received tx_abort while awaiting tx_signatures exchange".to_owned();
+	let msg_events = provider.node.get_and_clear_pending_msg_events();
+	assert!(
+		msg_events.iter().any(|event| match event {
+			MessageSendEvent::HandleError {
+				action: msgs::ErrorAction::SendErrorMessage { ref msg },
+				..
+			} => msg.data.contains(&err),
+			_ => false,
+		}),
+		"{msg_events:?}"
+	);
+	let reason = ClosureReason::ProcessingError { err };
+	let events = provider.node.get_and_clear_pending_events();
+	assert!(
+		events.iter().any(|event| matches!(
+			event,
+			Event::ChannelClosed { reason: closed_reason, .. } if *closed_reason == reason
+		)),
+		"{events:?}"
+	);
+	check_added_monitors(provider, 1);
+	assert!(provider.node.list_channels().is_empty());
+}
+
+#[test]
+fn blip36_g4a_buyer_that_adds_nothing_is_held_to_its_reserve() {
+	// Item 2 (design §8): the reserve check runs for a side whose balance the fee lowers, even
+	// when it contributes nothing. A wallet that adds nothing at all and pays with type 130
+	// (no seller of ours accepts that: `validate_splice_init` refuses a zero contribution but
+	// for type 128) is driven here: its `splice_init` reaches the provider as a fee-only one,
+	// the provider adds 10,000 sats, and its `splice_ack` reaches the wallet with the 50,000
+	// requested. The wallet's 2,000 sats less the 669 sat fee are under 1% of the new channel:
+	// it aborts at `splice_ack`, though its own contribution is zero.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		2_000_000,
+		rate
+	);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	let request = blip36_g4a_request(130, 50_000, rate, 1);
+	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	let wallet_contribution = funding_template
+		.nothing(blip36_floor_feerate())
+		.unwrap()
+		.with_funding_request(request.clone(), 10_000)
+		.unwrap();
+	wallet
+		.node
+		.funding_contributed(&channel_id, &provider_id, wallet_contribution.clone(), None)
+		.unwrap();
+	let (_, mut splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
+	assert_eq!(splice_init.funding_contribution_satoshis, 0);
+	splice_init.funding_contribution_satoshis = -(BLIP36_FEE_ONLY_SATS as i64);
+	provider.node.handle_splice_init(wallet_id, &splice_init);
+	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
+	let feerate = blip36_floor_feerate();
+	let value = Amount::from_sat(10_000);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
+	let mut splice_ack =
+		blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+	splice_ack.funding_contribution_satoshis = 50_000;
+
+	wallet.node.handle_splice_ack(provider_id, &splice_ack);
+	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	let abort_reason = tx_abort_data(&tx_abort);
+	// 2,000 less 669 is 1,331 sats, under 1% of 150,000.
+	let why = "Our post-splice channel balance 0.00001331 BTC is smaller than their selected v2 reserve 0.00001500 BTC";
+	assert!(abort_reason.contains(why), "{abort_reason}");
+	let reason =
+		NegotiationFailureReason::NegotiationError { msg: format!("Abort: {abort_reason}") };
+	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
+	blip36_provider_echoes_tx_abort(provider, wallet, &tx_abort, true);
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before);
+	assert!(wallet.node.list_channels()[0].splice_details.is_none());
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g4a_seller_aborts_a_buyer_that_underpays_its_share() {
+	// The seller's part of the shared output follows the contributions only, not the fee it is
+	// paid (design §3): the buyer's inputs must still cover its outputs and its fee share on
+	// chain. In a type-130 purchase the wallet slips in an output of 546 sats to itself before
+	// its `tx_complete`, paying it from the 152 sats of fee share it brought: it owns 546 sats
+	// more than its part allows. The provider aborts. Had the provider counted the 669 sat fee
+	// in its own part, the wallet's part would be 669 sats less, and the output plus the fee
+	// share (546 + 173 or so) would fit in the 152 + 669 the wallet is left with.
+	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		40_000_000,
+		rate
+	);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+
+	let request = blip36_g4a_request(130, 50_000, rate, 1);
+	let handshake = blip36_purchase_answered_at(
+		provider,
+		wallet,
+		channel_id,
+		Blip36Buyer::FeeOnly,
+		request,
+		50_000,
+		Amount::from_sat(50_000),
+		blip36_floor_feerate(),
+	);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+
+	// The negotiation as usual, up to the wallet's `tx_complete`.
+	let wallet_tx_complete = loop {
+		let msg_events = wallet.node.get_and_clear_pending_msg_events();
+		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+		match &msg_events[0] {
+			MessageSendEvent::SendTxAddInput { msg, .. } => {
+				provider.node.handle_tx_add_input(wallet_id, msg)
+			},
+			MessageSendEvent::SendTxAddOutput { msg, .. } => {
+				provider.node.handle_tx_add_output(wallet_id, msg)
+			},
+			MessageSendEvent::SendTxComplete { msg, .. } => break msg.clone(),
+			other => panic!("Unexpected message event: {other:?}"),
+		}
+		let msg_events = provider.node.get_and_clear_pending_msg_events();
+		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+		match &msg_events[0] {
+			MessageSendEvent::SendTxAddInput { msg, .. } => {
+				wallet.node.handle_tx_add_input(provider_id, msg)
+			},
+			MessageSendEvent::SendTxAddOutput { msg, .. } => {
+				wallet.node.handle_tx_add_output(provider_id, msg)
+			},
+			MessageSendEvent::SendTxComplete { msg, .. } => {
+				wallet.node.handle_tx_complete(provider_id, msg)
+			},
+			other => panic!("Unexpected message event: {other:?}"),
+		}
+	};
+	// The wallet's output, with an even serial id as the initiator's are; the provider has
+	// nothing more to add.
+	let underpaid_output = msgs::TxAddOutput {
+		channel_id,
+		serial_id: 1_000_000,
+		sats: 546,
+		script: wallet.wallet_source.get_change_script().unwrap(),
+	};
+	provider.node.handle_tx_add_output(wallet_id, &underpaid_output);
+	let _ = get_event_msg!(provider, MessageSendEvent::SendTxComplete, wallet_id);
+	provider.node.handle_tx_complete(wallet_id, &wallet_tx_complete);
+
+	let tx_abort = get_event_msg!(provider, MessageSendEvent::SendTxAbort, wallet_id);
+	let abort_reason = tx_abort_data(&tx_abort);
+	let why = "Total value of outputs exceeds total value of inputs";
+	assert!(abort_reason.contains(why), "{abort_reason}");
+	let events = provider.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(matches!(events[0], Event::DiscardFunding { .. }), "{events:?}");
+	assert!(matches!(events[1], Event::SpliceNegotiationFailed { .. }), "{events:?}");
+	wallet.node.handle_tx_abort(provider_id, &tx_abort);
+	let reason =
+		NegotiationFailureReason::CounterpartyAborted { msg: UntrustedString(abort_reason) };
+	blip36_expect_fee_only_failed(wallet, &channel_id, &handshake.wallet_contribution, reason);
+	let tx_abort_echo = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
+	provider.node.handle_tx_abort(wallet_id, &tx_abort_echo);
+	assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(provider.node.get_and_clear_pending_events().is_empty());
+	for (node, peer) in [(provider, wallet), (wallet, provider)] {
+		assert_eq!(blip36_purchase_record(node, peer, channel_id), None);
+		assert!(node.node.list_channels()[0].splice_details.is_none());
+		assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+		check_added_monitors(node, 0);
+	}
+	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before);
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_before);
+	blip36_assert_payments_flow(provider, wallet);
+}
+
+#[test]
+fn blip36_g4a_seller_holds_the_buyer_to_its_reserve_when_the_fee_moves() {
+	// Item 2 (design §8), the seller's side: the reserve check runs for the counterparty when
+	// the fee moves to us (`fee_shift_msat > 0`), even when neither side contributes. No
+	// purchase reaches this (`validate_splice_init` refuses a zero contribution but for type
+	// 128, which moves no fee), so `validate_splice_contributions` is called directly on the
+	// provider's channel, where the wallet holds 1,500 sats and the reserve is 1% of 100,000.
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		1_500_000,
+		rate
+	);
+	fn validate<'a, 'b, 'c>(
+		node: &Node<'a, 'b, 'c>, peer: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+		fee_shift_msat: i64,
+	) -> Result<(), String> {
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let channel = get_channel_ref!(node, peer, per_peer_lock, peer_state_lock, channel_id);
+		channel.as_funded().unwrap().validate_splice_contributions_for_test(
+			SignedAmount::ZERO,
+			SignedAmount::ZERO,
+			fee_shift_msat,
+		)
+	}
+	let fee_msat = BLIP36_G4A_FEE_SATS as i64 * 1000;
+	// 1,500 less 669 is 831 sats, under the 1,000 the provider selected.
+	let why = "Their post-splice channel balance 0.00000831 BTC is smaller than our selected v2 reserve 0.00001000 BTC";
+	assert_eq!(validate(provider, wallet, channel_id, fee_msat), Err(why.to_owned()));
+	// The same round as the wallet sees it.
+	let why = "Our post-splice channel balance 0.00000831 BTC is smaller than their selected v2 reserve 0.00001000 BTC";
+	assert_eq!(validate(wallet, provider, channel_id, -fee_msat), Err(why.to_owned()));
+	// A fee that leaves the wallet at its reserve, and none, pass.
+	assert_eq!(validate(provider, wallet, channel_id, 500_000), Ok(()));
+	assert_eq!(validate(wallet, provider, channel_id, -500_000), Ok(()));
+	assert_eq!(validate(provider, wallet, channel_id, 0), Ok(()));
+}
+
+#[test]
+fn blip36_g4a_test_switch_lets_the_buyer_ask_for_types_0_and_130() {
+	// The test switch, as the buyer sees it: off, a request paid with type 0 or 130 is refused
+	// (the standing refusal, as `blip36_with_funding_request_refusals_and_bounds` shows); on,
+	// both are taken, and type 130's payment hashes are held to type 128's rules. Dropping the
+	// guard turns it off again, and dropping a nested one leaves it on.
+	use crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal;
+	let rate = blip36_funding_rate();
+	blip36_g4a_network!(
+		nodes,
+		provider,
+		wallet,
+		channel_id,
+		Blip36G4aReserve::OnePercent,
+		40_000_000,
+		rate
+	);
+	let provider_id = provider.node.get_our_node_id();
+	let fee_only = || {
+		let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+		funding_template.fee_only(blip36_floor_feerate(), FeeRate::MAX).unwrap()
+	};
+	let asks = |payment_type: u8, hashes: u8| {
+		let request = blip36_g4a_request(payment_type, 50_000, rate, hashes);
+		fee_only().with_funding_request(request, 50_000).is_ok()
+	};
+	assert!(!asks(0, 0));
+	assert!(!asks(130, 1));
+	assert!(asks(128, 1));
+	{
+		let _sold = lift_fee_from_channel_balance_refusal();
+		assert!(asks(0, 0));
+		assert!(asks(130, 1));
+		assert!(asks(130, 2));
+		assert!(!asks(130, 0));
+		let mut request = blip36_g4a_request(130, 50_000, rate, 1);
+		if let crate::ln::liquidity_ads::PaymentDetails::FromChannelBalanceForFutureHtlc {
+			payment_hashes,
+		} = &mut request.payment_details
+		{
+			payment_hashes.push(payment_hashes[0]);
+		}
+		assert!(fee_only().with_funding_request(request, 50_000).is_err());
+		// A guard nested in another puts back the switch as it found it: still on.
+		drop(lift_fee_from_channel_balance_refusal());
+		assert!(asks(0, 0));
+		assert!(asks(130, 1));
+	}
+	assert!(!asks(0, 0));
+	assert!(!asks(130, 1));
 }
 
 // bLIP-36: an invalid first `commitment_signed` in a round that buys funds. Such a

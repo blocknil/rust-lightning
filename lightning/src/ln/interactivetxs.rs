@@ -2297,6 +2297,20 @@ impl InteractiveTxConstructor {
 		self.is_initiator
 	}
 
+	/// Blocknil patch (bLIP-36 G4a): the part of the shared funding output we own, in sats,
+	/// while the transaction is negotiated, for tests.
+	#[cfg(test)]
+	pub(super) fn shared_output_local_owned(&self) -> Option<u64> {
+		let context = match &self.state_machine {
+			StateMachine::SentChangeMsg(state) => &state.0,
+			StateMachine::ReceivedChangeMsg(state) => &state.0,
+			StateMachine::SentTxComplete(state) => &state.0,
+			StateMachine::ReceivedTxComplete(state) => &state.0,
+			_ => return None,
+		};
+		Some(context.shared_funding_output.local_owned)
+	}
+
 	fn maybe_send_message(&mut self) -> Result<InteractiveTxMessageSend, AbortReason> {
 		let channel_id = self.channel_id;
 
