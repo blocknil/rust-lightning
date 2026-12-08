@@ -12973,6 +12973,21 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 		&self, err: InteractiveTxMsgError, channel_id: ChannelId, counterparty_node_id: &PublicKey,
 		user_channel_id: u128,
 	) -> MsgHandleErrInternal {
+		let err = self.report_interactive_tx_msg_err(
+			err,
+			channel_id,
+			counterparty_node_id,
+			user_channel_id,
+		);
+		MsgHandleErrInternal::from_chan_no_close(err, channel_id)
+	}
+
+	/// Raises the events for the contributions of ours that failed with `err`, if any, and
+	/// returns the underlying error for the caller to handle.
+	fn report_interactive_tx_msg_err(
+		&self, err: InteractiveTxMsgError, channel_id: ChannelId, counterparty_node_id: &PublicKey,
+		user_channel_id: u128,
+	) -> ChannelError {
 		let (err, splice_failure) = err.into_parts();
 		if let Some((splice_funding_failed, reason)) = splice_failure {
 			let pending_events = &mut self.pending_events.lock().unwrap();
@@ -12989,7 +13004,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				);
 			}
 		}
-		MsgHandleErrInternal::from_chan_no_close(err, channel_id)
+		err
 	}
 
 	fn internal_tx_msg<
@@ -14621,13 +14636,29 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			)),
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
-					let splice_ack_res = funded_channel.splice_ack(
-						msg,
-						&self.entropy_source,
-						&self.get_our_node_id(),
-						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
-						&self.logger,
-					);
+					let user_channel_id = funded_channel.context.get_user_id();
+					// Blocknil patch (Fix F7): an answer that makes us abort ends the round we
+					// started, and the contribution that failed with it is reported here.
+					let splice_ack_res = funded_channel
+						.splice_ack(
+							msg,
+							&self.entropy_source,
+							&self.get_our_node_id(),
+							self.config
+								.read()
+								.unwrap()
+								.channel_handshake_limits
+								.min_funding_satoshis,
+							&self.logger,
+						)
+						.map_err(|err| {
+							self.report_interactive_tx_msg_err(
+								err,
+								msg.channel_id,
+								counterparty_node_id,
+								user_channel_id,
+							)
+						});
 					let tx_msg_opt =
 						try_channel_entry!(self, peer_state, splice_ack_res, chan_entry);
 					if let Some(tx_msg) = tx_msg_opt {
@@ -14666,13 +14697,29 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			)),
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(ref mut funded_channel) = chan_entry.get_mut().as_funded_mut() {
-					let tx_ack_rbf_res = funded_channel.tx_ack_rbf(
-						msg,
-						&self.entropy_source,
-						&self.get_our_node_id(),
-						self.config.read().unwrap().channel_handshake_limits.min_funding_satoshis,
-						&self.logger,
-					);
+					let user_channel_id = funded_channel.context.get_user_id();
+					// Blocknil patch (Fix F7): an answer that makes us abort ends the round we
+					// started, and the contribution that failed with it is reported here.
+					let tx_ack_rbf_res = funded_channel
+						.tx_ack_rbf(
+							msg,
+							&self.entropy_source,
+							&self.get_our_node_id(),
+							self.config
+								.read()
+								.unwrap()
+								.channel_handshake_limits
+								.min_funding_satoshis,
+							&self.logger,
+						)
+						.map_err(|err| {
+							self.report_interactive_tx_msg_err(
+								err,
+								msg.channel_id,
+								counterparty_node_id,
+								user_channel_id,
+							)
+						});
 					let tx_msg_opt =
 						try_channel_entry!(self, peer_state, tx_ack_rbf_res, chan_entry);
 					if let Some(tx_msg) = tx_msg_opt {
