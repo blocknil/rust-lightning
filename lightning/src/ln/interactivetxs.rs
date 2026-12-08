@@ -381,15 +381,27 @@ impl ConstructedTransaction {
 
 		if context.whole_transaction_fee_rule {
 			// Blocknil patch (bLIP-36 4/6): the counterparty was allowed to add nothing (a
-			// buyer of liquidity that pays from the payment to come; bLIP-36: the seller
-			// "SHOULD allow the sender to contribute nothing"), so it can't be held to paying
-			// for its own weight. What is checked in place of that is the transaction: its fee
-			// is at least half of what the agreed feerate asks for its weight (eclair's rule
-			// for this payment type, which we follow). We pay for the
+			// buyer of liquidity that pays from the payment to come), so it can't be held to
+			// paying for its own weight. A BOLT 2 rule is set aside for it: in interactive
+			// transaction construction, the receiver of `tx_complete` MUST fail the
+			// negotiation if "the peer's paid feerate does not meet or exceed the agreed
+			// feerate (based on the minimum fee)", the check in the other branch below.
+			// bLIP-36 asks for that: for this payment type the seller "SHOULD allow the sender
+			// to contribute nothing" (its rule for `open_channel2`, which it applies to
+			// splices).
+			//
+			// What is checked in place of that rule is the transaction: its fee is at least
+			// half of what the agreed feerate asks for its weight. That is eclair's rule for
+			// this payment type as we read it, taken by the owner's decision (stage F design,
+			// Q5); it is not verified against eclair's source here. We pay for the
 			// counterparty's weight ourselves, so this fails only if we didn't. The weight is
-			// the whole one, witnesses included, where eclair takes the unsigned transaction's:
-			// the stricter of the two. The rule above still holds: the counterparty's inputs
-			// cover its outputs, so it adds no output of its own for us to pay for.
+			// the whole one, witnesses included. The rule above still holds: the
+			// counterparty's inputs cover its outputs, so it adds no output of its own for us
+			// to pay for.
+			//
+			// This rule and "the counterparty may add no input but the shared one" stay
+			// together: it does not ask the counterparty to pay for weight it adds, so it is
+			// sound only while the counterparty can add none.
 			let total_outputs_value = tx
 				.tx
 				.output
@@ -1061,6 +1073,12 @@ impl NegotiationContext {
 		tx_locktime: AbsoluteLockTime, feerate_sat_per_kw: u32,
 		counterparty_adds_shared_input_only: bool, whole_transaction_fee_rule: bool,
 	) -> Self {
+		// Blocknil patch (bLIP-36 4/6): the whole-transaction fee rule does not ask the
+		// counterparty to pay for the weight it adds, so it is only used where the counterparty
+		// may add no input of its own (and its outputs are held to its inputs' value). A change
+		// that lets the counterparty add inputs must keep the two tied, or give that weight a
+		// fee rule of its own.
+		debug_assert!(!whole_transaction_fee_rule || counterparty_adds_shared_input_only);
 		NegotiationContext {
 			holder_node_id,
 			counterparty_node_id,
@@ -2135,7 +2153,9 @@ pub(super) struct InteractiveTxConstructorArgs<'a, ES: EntropySource> {
 	/// at least half of what the agreed feerate asks for the transaction's weight) and not on
 	/// the counterparty's part of it (its fee is at least 95% of what its own weight asks).
 	/// Set by a seller of liquidity for a splice whose buyer was allowed to add exactly
-	/// nothing, and whose weight the seller therefore pays for.
+	/// nothing, and whose weight the seller therefore pays for. Only with
+	/// [`Self::counterparty_adds_shared_input_only`]: the rule does not ask the counterparty to
+	/// pay for weight it adds, so the counterparty must not be able to add any.
 	pub whole_transaction_fee_rule: bool,
 }
 
@@ -2615,7 +2635,8 @@ mod tests {
 					session.shared_output_b.1,
 				),
 				outputs_to_contribute: session.outputs_b,
-				counterparty_adds_shared_input_only: false,
+				// The two go together: see `NegotiationContext::new`.
+				counterparty_adds_shared_input_only: b_whole_transaction_fee_rule,
 				whole_transaction_fee_rule: b_whole_transaction_fee_rule,
 			}));
 		let mut message_send_b = None;

@@ -15006,8 +15006,12 @@ where
 		// fields, the shared input and the shared output), and as the acceptor we would pay
 		// for our own inputs and outputs only, the buyer paying the rest. A buyer whose
 		// contribution is exactly zero pays nothing, so there we keep the initiator's fee: the
-		// transaction is at the feerate agreed, and the difference comes out of our change, or
-		// the accept is refused. A buyer that contributes anything else pays its whole share.
+		// transaction is at the feerate agreed. The difference comes out of our change when
+		// the contribution has a change output; with none (or one the fee leaves under the
+		// dust limit) it comes out of the amount sold, which is whatever the contribution
+		// holds beyond its fee, and which the second check of the rate's range below holds to
+		// the rate. If the contribution can't pay the initiator's fee, the accept is refused.
+		// A buyer that contributes anything else pays its whole share.
 		let buyer_adds_nothing = msg.funding_contribution_satoshis == 0;
 		let net_value_at_feerate = if buyer_adds_nothing {
 			contribution.net_value_for_initiator_at_feerate(feerate, holder_balance)

@@ -20829,6 +20829,11 @@ fn blip36_floor_feerate() -> FeeRate {
 #[cfg(test)]
 const BLIP36_FEE_ONLY_SATS: u64 = 152;
 
+/// What the provider pays, as the acceptor of a splice at the floor feerate, for one of its
+/// coins and its change output: 395 weight units.
+#[cfg(test)]
+const BLIP36_ACCEPTOR_FEE_SATS: u64 = 100;
+
 /// The reserve each side keeps on the channel a fee-only test runs on.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24177,7 +24182,7 @@ fn do_blip36_accept_funding_request_locks(reserve: Blip36Reserve) {
 	// The transaction: the shared input and the provider's coin in; the new funding and the
 	// provider's change out.
 	let splice_tx = &signed.splice_tx;
-	let (provider_inputs, _) = provider_contribution.into_tx_parts();
+	let (provider_inputs, _) = provider_contribution.clone().into_tx_parts();
 	assert_eq!(provider_inputs.len(), 1);
 	let provider_coin = &provider_inputs[0].utxo;
 	assert_eq!(splice_tx.input.len(), 2);
@@ -24193,6 +24198,27 @@ fn do_blip36_accept_funding_request_locks(reserve: Blip36Reserve) {
 	let total_fee = Amount::from_sat(100_000) + provider_coin.output.value - total_out;
 	let fee_at_floor = blip36_floor_feerate().fee_wu(splice_tx.weight()).unwrap();
 	assert!(total_fee >= fee_at_floor, "{total_fee} < {fee_at_floor}");
+	// The fee split, from its review (M1): a buyer that pays is not covered. The provider
+	// paid an acceptor's share out of its coin, for its own input and change only (395
+	// weight units at the floor feerate), which is less than the fee its contribution was
+	// built with, an initiator's; the wallet paid its own share; and the two are the whole
+	// fee.
+	let change = splice_tx
+		.output
+		.iter()
+		.find(|output| output.script_pubkey != new_funding_script)
+		.map(|output| output.value)
+		.unwrap();
+	let provider_paid = provider_coin.output.value - change - Amount::from_sat(provider_added);
+	let as_acceptor =
+		provider_contribution.clone().for_acceptor_at_feerate(feerate, Amount::ZERO).unwrap();
+	assert_eq!(provider_paid, as_acceptor.estimated_fee());
+	assert_eq!(provider_paid, Amount::from_sat(BLIP36_ACCEPTOR_FEE_SATS));
+	assert!(provider_paid < provider_contribution.estimated_fee());
+	assert_eq!(total_fee, provider_paid + wallet_fee);
+	// With a change output to take the difference, the provider added exactly the value its
+	// contribution was built with.
+	assert_eq!(provider_added as i64, provider_contribution.net_value().to_sat());
 
 	// Both lock when the signatures are exchanged: the provider added the only coin, and the
 	// wallet needs no confirmation.
@@ -25068,6 +25094,92 @@ fn blip36_accept_refused_for_a_feerate_the_contributions_change_cannot_pay() {
 	);
 }
 
+/// [`blip36_funding_requested_at_feerate`] for a wallet that adds nothing, which chooses the
+/// feerate itself.
+#[cfg(test)]
+fn blip36_zero_buyer_funding_requested_at_feerate<'a, 'b, 'c, 'd>(
+	provider: &'a Node<'b, 'c, 'd>, wallet: &'a Node<'b, 'c, 'd>, channel_id: ChannelId, times: u64,
+) -> [u8; 32] {
+	let feerate = FeeRate::from_sat_per_kwu(FEERATE_FLOOR_SATS_PER_KW as u64 * times);
+	let (_, splice_init) = blip36_zero_buyer_splice_init_at(provider, wallet, channel_id, feerate);
+	provider.node.handle_splice_init(wallet.node.get_our_node_id(), &splice_init);
+	blip36_expect_funding_requested(provider, wallet, &splice_init)
+}
+
+#[test]
+fn blip36_accept_refused_for_a_zero_buyer_above_the_contributions_maximum() {
+	// F5, from its review (L1): the covering path has the same bound. The provider builds its
+	// contribution at the floor with the floor as its maximum, and the buyer's splice is at
+	// twice the floor. For a buyer that pays its share the provider's fee, an acceptor's, is
+	// still under what the contribution set aside, and the accept goes through. For a buyer
+	// that adds nothing the provider's fee is an initiator's, for the whole transaction, and
+	// passes it: refused, the request still pending, the coin released.
+	let floor = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	{
+		blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+		let request_id = blip36_funding_requested_at_feerate(provider, wallet, channel_id, 2);
+		let contribution =
+			blip36_provider_contribution_up_to(provider, wallet, channel_id, value, floor, floor);
+		let splice_ack =
+			blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+		assert!(splice_ack.funding_contribution_satoshis >= 50_000);
+	}
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request_id =
+		blip36_zero_buyer_funding_requested_at_feerate(provider, wallet, channel_id, 2);
+	let contribution =
+		blip36_provider_contribution_up_to(provider, wallet, channel_id, value, floor, floor);
+	let reason = format!(
+		"Channel {channel_id} funding request's feerate (506) does not suit the contribution: Target feerate 506 exceeds our maximum 253 and target fee 0.00000502 BTC exceeds original fee estimate 0.00000251 BTC"
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
+#[test]
+fn blip36_accept_refused_for_a_zero_buyer_whose_whole_fee_the_change_cannot_pay() {
+	// F5, from its review (L1). With no maximum on the contribution, the bound is what the
+	// contribution holds beyond its value: its fee estimate and its change, 9,998 sats here.
+	// At a hundred times the floor that pays an acceptor's fee, so a buyer that pays its
+	// share is accepted; it does not pay an initiator's, so a buyer that adds nothing is
+	// refused, the request still pending, the coin released.
+	let floor = blip36_floor_feerate();
+	let value = Amount::from_sat(50_000);
+	{
+		blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+		let request_id = blip36_funding_requested_at_feerate(provider, wallet, channel_id, 100);
+		let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, floor);
+		let splice_ack =
+			blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+		assert!(splice_ack.funding_contribution_satoshis >= 50_000);
+	}
+	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	let request_id =
+		blip36_zero_buyer_funding_requested_at_feerate(provider, wallet, channel_id, 100);
+	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, floor);
+	assert_eq!(contribution.max_feerate(), FeeRate::MAX);
+	let reason = format!(
+		"Channel {channel_id} funding request's feerate (25300) would cost us 0.00021961 BTC in fees, more than the 0.00009998 BTC the contribution holds for them"
+	);
+	blip36_assert_accept_refused(
+		provider,
+		wallet,
+		channel_id,
+		request_id,
+		contribution,
+		&reason,
+		Some(request_id),
+	);
+}
+
 #[test]
 fn blip36_accept_refused_when_the_signer_fails() {
 	// F3, from its review (L4). The node signer can't sign the purchase: the accept is
@@ -25221,12 +25333,17 @@ fn blip36_accept_then_reload_while_awaiting_signatures() {
 	// it is resumed as for any splice: after the reconnect the provider's `commitment_signed`
 	// comes again, the wallet signs, and the splice completes with the provider's coin in it.
 	// The request is not stored: none is pending after the restart and its id is refused.
-	do_blip36_accept_then_reload_while_awaiting_signatures(false);
-	do_blip36_accept_then_reload_while_awaiting_signatures(true);
+	//
+	// From F5's review: the same for a buyer that adds nothing, whose round the provider
+	// covers. The provider's restart at signing changes nothing for it either.
+	for zero_buyer in [false, true] {
+		do_blip36_accept_then_reload_while_awaiting_signatures(false, zero_buyer);
+		do_blip36_accept_then_reload_while_awaiting_signatures(true, zero_buyer);
+	}
 }
 
 #[cfg(test)]
-fn do_blip36_accept_then_reload_while_awaiting_signatures(reload_wallet: bool) {
+fn do_blip36_accept_then_reload_while_awaiting_signatures(reload_wallet: bool, zero_buyer: bool) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let provider_persister;
@@ -25244,8 +25361,13 @@ fn do_blip36_accept_then_reload_while_awaiting_signatures(reload_wallet: bool) {
 	let wallet_balance_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
 
 	let request = blip36_request_funds();
-	let (wallet_contribution, splice_init, request_id) =
-		blip36_funding_requested(&nodes[0], &nodes[1], channel_id, request);
+	let (wallet_contribution, splice_init, request_id) = if zero_buyer {
+		blip36_zero_buyer_funding_requested(&nodes[0], &nodes[1], channel_id, request)
+	} else {
+		blip36_funding_requested(&nodes[0], &nodes[1], channel_id, request)
+	};
+	let wallet_fee = wallet_contribution.estimated_fee().to_sat();
+	assert_eq!(wallet_fee, if zero_buyer { 0 } else { BLIP36_FEE_ONLY_SATS });
 	let feerate = blip36_floor_feerate();
 	let value = Amount::from_sat(50_000);
 	let provider_contribution =
@@ -25323,8 +25445,17 @@ fn do_blip36_accept_then_reload_while_awaiting_signatures(reload_wallet: bool) {
 	assert!(locked.stfu.is_none());
 	assert_eq!(
 		blip36_balance_msat(wallet, provider, channel_id),
-		wallet_balance_before - BLIP36_FEE_ONLY_SATS * 1_000
+		wallet_balance_before - wallet_fee * 1_000
 	);
+	// The transaction pays for itself at the feerate agreed, whoever paid: the provider
+	// alone for a buyer that adds nothing.
+	let provider_coin_value = provider_inputs[0].utxo.output.value;
+	let total_out = signed.splice_tx.output.iter().map(|output| output.value).sum::<Amount>();
+	let total_fee = Amount::from_sat(100_000) + provider_coin_value - total_out;
+	assert!(total_fee >= feerate.fee_wu(signed.splice_tx.weight()).unwrap(), "{total_fee}");
+	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
+	let channel_value = wallet.node.list_channels()[0].channel_value_satoshis;
+	assert_eq!(channel_value, 100_000 - wallet_fee + provider_added);
 	blip36_assert_payments_flow(provider, wallet);
 }
 
@@ -26414,17 +26545,25 @@ fn blip36_buyer_one_sat_from_zero_pays_its_whole_share() {
 	provider.node.handle_splice_init(wallet_id, &splice_init);
 	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
 
+	// The provider's two coins are worth 120,000 sats, and what the value leaves of them is
+	// too little for a change output. So nothing but the amount sold can take the difference
+	// between an acceptor's fee and an initiator's, and the amount shows which was paid.
 	let feerate = blip36_floor_feerate();
-	let value = Amount::from_sat(110_000);
+	let value = Amount::from_sat(119_500);
 	let provider_contribution =
 		blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
 	assert_eq!(provider_contribution.inputs().len(), 2);
-	let acceptor_fee = {
-		let (inputs, outputs) = provider_contribution.clone().into_tx_parts();
-		let coins = inputs.iter().map(|input| input.utxo.output.value).sum::<Amount>();
-		let change = outputs.iter().map(|output| output.value).sum::<Amount>();
-		coins - change - value
-	};
+	assert!(provider_contribution.change_output().is_none());
+	let initiator_fee = provider_contribution.estimated_fee();
+	let as_acceptor =
+		provider_contribution.net_value_for_acceptor_at_feerate(feerate, Amount::ZERO).unwrap();
+	let as_initiator =
+		provider_contribution.net_value_for_initiator_at_feerate(feerate, Amount::ZERO).unwrap();
+	// Priced as an initiator's it is the value as built; as an acceptor's it is more, by
+	// the fee of the weight only an initiator pays for (597 weight units at the floor).
+	assert_eq!(as_initiator, provider_contribution.net_value());
+	let difference = (as_acceptor - as_initiator).to_sat();
+	assert!((BLIP36_FEE_ONLY_SATS as i64 - difference).abs() <= 1, "{difference}");
 	let splice_ack = blip36_accept_funding_request(
 		provider,
 		wallet,
@@ -26433,10 +26572,15 @@ fn blip36_buyer_one_sat_from_zero_pays_its_whole_share() {
 		provider_contribution,
 	);
 	// The provider is not covering: it pays an acceptor's part, less than what its
-	// contribution held for an initiator's, and the rest went into the channel.
+	// contribution held for an initiator's, and the rest went into the channel. From its
+	// review (M1), to the sat: what it adds is its contribution's value priced as an
+	// acceptor's, not as an initiator's, which is the value as built.
 	let provider_added = splice_ack.funding_contribution_satoshis;
-	assert!(provider_added > 110_000, "{provider_added}");
-	assert!(provider_added as u64 - 110_000 < acceptor_fee.to_sat());
+	assert_eq!(provider_added, as_acceptor.to_sat());
+	assert!(provider_added > as_initiator.to_sat(), "{provider_added}");
+	// And what it keeps for the fee is an acceptor's: less than its contribution held.
+	let acceptor_fee = Amount::from_sat(120_000 - provider_added as u64);
+	assert!(acceptor_fee < initiator_fee, "{acceptor_fee} >= {initiator_fee}");
 
 	wallet.node.handle_splice_ack(provider_id, &splice_ack);
 	let new_funding_script = chan_utils::make_funding_redeemscript(
