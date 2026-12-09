@@ -8795,6 +8795,10 @@ impl<
 			// proposed to as a batch.
 			self.forward_htlcs(htlc_forwards);
 			for (htlc_fail, failure_type, failure_reason) in htlc_fails.drain(..) {
+				let prev_htlc_id = match &htlc_fail {
+					HTLCFailureMsg::Relay(fail_htlc) => fail_htlc.htlc_id,
+					HTLCFailureMsg::Malformed(fail_malformed_htlc) => fail_malformed_htlc.htlc_id,
+				};
 				let failure = match htlc_fail {
 					HTLCFailureMsg::Relay(fail_htlc) => HTLCForwardInfo::FailHTLC {
 						htlc_id: fail_htlc.htlc_id,
@@ -8819,6 +8823,7 @@ impl<
 						prev_channel_ids: vec![incoming_channel_id],
 						failure_type,
 						failure_reason: Some(failure_reason),
+						prev_htlc_ids: vec![prev_htlc_id],
 					},
 					None,
 				));
@@ -10560,6 +10565,7 @@ impl<
 						prev_channel_ids: vec![*channel_id],
 						failure_type,
 						failure_reason: Some(onion_error.into()),
+						prev_htlc_ids: vec![*htlc_id],
 					},
 					None,
 				));
@@ -10628,6 +10634,7 @@ impl<
 							.collect(),
 						failure_type,
 						failure_reason: Some(onion_error.into()),
+						prev_htlc_ids: previous_hop_data.iter().map(|prev| prev.htlc_id).collect(),
 					},
 					None,
 				));

@@ -363,3 +363,8 @@ fn test_htlc_bad_no_chan() {
 		do_test_htlc_interception_flags(flag as u8, flag, Some(ForwardingMod::CLTVBelowMin));
 	}
 }
+
+/// Blocknil patch (LDK API, bLIP-36 F10): the failed HTLCs' ids on `HTLCHandlingFailed`.
+#[cfg(test)]
+#[path = "interception_blip36_f10_tests.rs"]
+mod blip36_f10_tests;
