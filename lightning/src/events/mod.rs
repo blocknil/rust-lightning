@@ -2191,6 +2191,16 @@ pub enum Event {
 		///
 		/// This field will be `None` only for objects serialized prior to LDK 0.2.0.
 		failure_reason: Option<HTLCHandlingFailureReason>,
+		/// The id of each HTLC failed back, within its channel, in the order of
+		/// `prev_channel_ids`: with them, the HTLCs are known exactly, as
+		/// [`InboundHTLCLocator::htlc_id`] names them for [`Event::PaymentForwarded`].
+		///
+		/// Empty for an event serialized by a version without this field.
+		///
+		/// Blocknil patch (LDK API, bLIP-36 F10): a seller of liquidity relays a held payment's
+		/// parts after its funding locks and must know which part failed after the relay, by
+		/// identity, not by amounts: two parts may carry the same amount on the same channel.
+		prev_htlc_ids: Vec<u64>,
 	},
 	/// Indicates that a transaction originating from LDK needs to have its fee bumped. This event
 	/// requires confirmed external funds to be readily available to spend.
@@ -2787,6 +2797,7 @@ impl Writeable for Event {
 				ref prev_channel_ids,
 				ref failure_type,
 				ref failure_reason,
+				ref prev_htlc_ids,
 			} => {
 				25u8.write(writer)?;
 				// Legacy field is written for backwards compatibility. We don't want to fail writes
@@ -2802,6 +2813,8 @@ impl Writeable for Event {
 					(1, failure_reason, option),
 					(2, failure_type, required),
 					(3, *prev_channel_ids, required),
+					// Blocknil patch (LDK API, bLIP-36 F10): odd, so a reader without it skips it.
+					(5, *prev_htlc_ids, optional_vec),
 				})
 			},
 			&Event::BumpTransaction(ref event) => {
@@ -3467,6 +3480,7 @@ impl MaybeReadable for Event {
 					let mut failure_reason = None;
 					let mut failure_type_opt = UpgradableRequired(None);
 					let mut prev_channel_ids = vec![];
+					let mut prev_htlc_ids: Option<Vec<u64>> = None;
 					read_tlv_fields!(reader, {
 						(0, prev_channel_id_legacy, required),
 						(1, failure_reason, option),
@@ -3474,6 +3488,7 @@ impl MaybeReadable for Event {
 						(3, prev_channel_ids, (default_value, vec![
 							prev_channel_id_legacy,
 						])),
+						(5, prev_htlc_ids, optional_vec),
 					});
 
 					// If a legacy HTLCHandlingFailureType::UnknownNextHop was written, upgrade
@@ -3494,6 +3509,7 @@ impl MaybeReadable for Event {
 							upgradable_required
 						),
 						failure_reason,
+						prev_htlc_ids: prev_htlc_ids.unwrap_or_default(),
 					}))
 				};
 				f()
