@@ -35406,3 +35406,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 #[cfg(test)]
 #[path = "splicing_kill_tests.rs"]
 mod kill_tests;
+
+/// Blocknil patch (bLIP-36 G6): a purchase never becomes the channel's funding, and the two
+/// cases where its fee is paid.
+#[cfg(test)]
+#[path = "splicing_blip36_g6_tests.rs"]
+mod blip36_g6_tests;
