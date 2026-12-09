@@ -1291,6 +1291,10 @@ impl InteractiveTxMsgError {
 		(err, splice_failure)
 	}
 
+	/// Blocknil patch (bLIP-36 G7): an abort on an invalid contribution is reported as
+	/// `NegotiationError` with the text "Abort: Invalid contribution: " and its cause, which a
+	/// buyer's wallet reads to tell it apart (Esra, 2026-12-09, option (a')); pinned by
+	/// `tests::blip36_invalid_contribution_abort_text`.
 	fn reason_from_channel_error(err: &ChannelError) -> NegotiationFailureReason {
 		NegotiationFailureReason::NegotiationError { msg: format!("{:?}", err) }
 	}
@@ -23598,4 +23602,22 @@ mod tests {
 			other => panic!("a purchase without a round was read: {:?}", other.map(|_| ())),
 		}
 	}
+
+	/// Blocknil patch (bLIP-36 G7, Esra, 2026-12-09, option (a')): the text an abort on an
+	/// invalid contribution reaches `Event::SpliceNegotiationFailed` with. ldk-node's
+	/// `payment_type::INVALID_CONTRIBUTION` matches its prefix; a change here changes it there.
+	#[test]
+	fn blip36_invalid_contribution_abort_text() {
+		use crate::events::NegotiationFailureReason;
+		use crate::ln::channel::{ChannelError, InteractiveTxMsgError};
+		use crate::ln::interactivetxs::AbortReason;
+		let err = ChannelError::Abort(AbortReason::InvalidContribution("x".to_owned()));
+		assert_eq!(
+			InteractiveTxMsgError::reason_from_channel_error(&err),
+			NegotiationFailureReason::NegotiationError {
+				msg: "Abort: Invalid contribution: x".to_owned()
+			}
+		);
+	}
+
 }
