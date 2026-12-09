@@ -28166,6 +28166,11 @@ fn do_blip36_initiator_aborts_at_ack(rbf: bool, after: Blip36AfterAbortAtAck) {
 			..
 		} => {
 			assert_eq!(msg, &format!("Abort: {abort_reason}"));
+			// Blocknil patch (bLIP-36 G7): the text the buyer's wallet reads to know it could
+			// not pay at the amounts the seller answered with (ldk-node's
+			// `payment_type::INVALID_CONTRIBUTION`; Esra, 2026-12-09, option (a')). This test
+			// pins it: a change to it changes ldk-node's constant with it.
+			assert!(msg.starts_with("Abort: Invalid contribution: "), "{msg}");
 			let failed = failed.as_ref().map(|failed| failed.contribution());
 			assert_eq!(failed, Some(&contribution));
 		},
