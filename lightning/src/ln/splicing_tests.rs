@@ -35819,3 +35819,9 @@ fn blip36_g4b_buyer_asks_for_types_0_and_130_on_a_fee_only_contribution() {
 #[cfg(test)]
 #[path = "splicing_kill_tests.rs"]
 mod kill_tests;
+
+/// Blocknil patch (bLIP-36 G6): a purchase never becomes the channel's funding, and the two
+/// cases where its fee is paid.
+#[cfg(test)]
+#[path = "splicing_blip36_g6_tests.rs"]
+mod blip36_g6_tests;
