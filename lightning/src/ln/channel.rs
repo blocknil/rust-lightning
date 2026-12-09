@@ -14230,8 +14230,9 @@ where
 		// whenever a signing session is open and has not received `tx_signatures`, also before we
 		// sent `commitment_signed` for it, where BOLT 2 says the sender MUST NOT include it. The
 		// Blocknil patch (Fix, F9-0) that holds a splice's initial `commitment_signed` for a
-		// monitor update makes that state common; between LDK nodes it is harmless. Recorded in
-		// the patch inventory row "`Fix:` F9-0 (option B)".
+		// monitor update makes that state common; between LDK nodes it is harmless. Accepted by
+		// Esra (2026-12-08), no fork patch; on the upstream triage list. Recorded in the patch
+		// inventory row "`Fix:` F9-0 (option B)" and in `bitcoin-wallet/docs/specs.md`.
 		// The sending node:
 		//   - if it has sent `commitment_signed` for an interactive transaction construction but
 		//     it has not received `tx_signatures`:
