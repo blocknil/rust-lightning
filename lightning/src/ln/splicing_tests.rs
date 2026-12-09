@@ -756,23 +756,33 @@ pub fn sign_interactive_funding_tx<'a, 'b, 'c, 'd>(
 		None
 	};
 
-	check_added_monitors(&initiator, 1);
-	check_added_monitors(&acceptor, 1);
+	// Blocknil patch (Fix, F9-0): each side's initial `commitment_signed` waits for a monitor
+	// update to complete: the update of the counterparty's `commitment_signed` if it is buffered
+	// when the side signs, or else one with no steps. The initiator signs before it has the
+	// acceptor's; an acceptor that adds nothing signs at `tx_complete`, before it has the
+	// initiator's; one that adds something has the initiator's buffered when it signs.
+	check_added_monitors(&initiator, 2);
+	check_added_monitors(&acceptor, if acceptor_has_contribution { 1 } else { 2 });
 
 	let tx = {
 		let mut initiator_txn = initiator.tx_broadcaster.txn_broadcast_with_types();
 		if let Some(unconfirmed_funding_txid) = unconfirmed_funding_txid {
 			// The initiator (re-)broadcasts its still-unconfirmed funding alongside the splice;
 			// remove it so only the splice (InteractiveFunding) remains to compare against the acceptor.
-			assert_eq!(initiator_txn.len(), 2);
-			let pos = initiator_txn
-				.iter()
-				.position(|(tx, tx_type)| {
-					tx.compute_txid() == unconfirmed_funding_txid
-						&& matches!(tx_type, TransactionType::Funding { .. })
-				})
-				.expect("the unconfirmed funding should be (re-)broadcast");
-			initiator_txn.remove(pos);
+			// It does so each time a monitor update completes: for the update with no steps its
+			// `commitment_signed` waits for (Blocknil patch, Fix, F9-0), and for the acceptor's
+			// `commitment_signed`.
+			assert_eq!(initiator_txn.len(), 3);
+			for _ in 0..2 {
+				let pos = initiator_txn
+					.iter()
+					.position(|(tx, tx_type)| {
+						tx.compute_txid() == unconfirmed_funding_txid
+							&& matches!(tx_type, TransactionType::Funding { .. })
+					})
+					.expect("the unconfirmed funding should be (re-)broadcast");
+				initiator_txn.remove(pos);
+			}
 		}
 		assert_eq!(initiator_txn.len(), 1);
 		let mut acceptor_txn = acceptor.tx_broadcaster.txn_broadcast_with_types();
@@ -2814,6 +2824,9 @@ fn do_test_splice_reestablish(reload: bool, async_monitor_update: bool) {
 	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	// Node 1's `commitment_signed` waited for a monitor update with no steps (Blocknil patch,
+	// Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[1], 1);
 	let acceptor_commitment_signed = get_htlc_update_msgs(&nodes[1], &node_id_0);
 	if !reload {
 		// Buffer the peer's initial `commitment_signed` before disconnecting. Since we haven't
@@ -2827,7 +2840,7 @@ fn do_test_splice_reestablish(reload: bool, async_monitor_update: bool) {
 	}
 
 	// Disconnect them, and handle the signing event on the initiator side.
-	if reload {
+	let persisters = if reload {
 		let encoded_monitor_0 = get_monitor!(nodes[0], channel_id).encode();
 		reload_node!(
 			nodes[0],
@@ -2866,25 +2879,26 @@ fn do_test_splice_reestablish(reload: bool, async_monitor_update: bool) {
 			SpliceCandidateStatus::AwaitingSignatures { .. }
 		));
 		assert!(details.candidates[0].contribution.is_some());
-
-		if async_monitor_update {
-			persister_0a.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
-			persister_1a.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
-		}
+		[&persister_0a, &persister_1a]
 	} else {
 		nodes[0].node.peer_disconnected(node_id_1);
 		nodes[1].node.peer_disconnected(node_id_0);
-		if async_monitor_update {
-			chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
-			chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
-		}
-	}
+		[&chanmon_cfgs[0].persister, &chanmon_cfgs[1].persister]
+	};
 
 	if let Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } = signing_event {
 		let tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
 		nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, tx).unwrap();
 	}
-	check_added_monitors(&nodes[0], 0);
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849). It completes here: the updates made asynchronous below are
+	// the ones for the counterparty's `commitment_signed`, as before.
+	check_added_monitors(&nodes[0], 1);
+	if async_monitor_update {
+		for persister in persisters {
+			persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+		}
+	}
 
 	// Since they're not connected, no messages should be sent.
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
@@ -3194,7 +3208,9 @@ fn test_reestablish_sends_tx_signatures_before_splice_locked() {
 
 	let commitment_update_0 = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &commitment_update_0.commitment_signed[0]);
-	check_added_monitors(&nodes[1], 1);
+	// Also the monitor update with no steps that the `commitment_signed` of nodes[1], which
+	// adds nothing and signed at `tx_complete`, waited for (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
@@ -3203,7 +3219,9 @@ fn test_reestablish_sends_tx_signatures_before_splice_locked() {
 		assert!(updates.update_add_htlcs.is_empty());
 		assert_eq!(updates.commitment_signed.len(), 1);
 		nodes[0].node.handle_commitment_signed(node_id_1, &updates.commitment_signed[0]);
-		check_added_monitors(&nodes[0], 1);
+		// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+		// signed before it had this one (Blocknil patch, Fix, F9-0).
+		check_added_monitors(&nodes[0], 2);
 		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	} else {
 		panic!("Unexpected event {:?}", msg_events[0]);
@@ -3355,7 +3373,9 @@ fn do_test_splice_confirmed_before_tx_signatures_exchange_completes(
 
 	let commitment_update_0 = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &commitment_update_0.commitment_signed[0]);
-	check_added_monitors(&nodes[1], 1);
+	// Also the monitor update with no steps that the `commitment_signed` of nodes[1], which
+	// adds nothing and signed at `tx_complete`, waited for (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
@@ -3364,7 +3384,9 @@ fn do_test_splice_confirmed_before_tx_signatures_exchange_completes(
 		assert!(updates.update_add_htlcs.is_empty());
 		assert_eq!(updates.commitment_signed.len(), 1);
 		nodes[0].node.handle_commitment_signed(node_id_1, &updates.commitment_signed[0]);
-		check_added_monitors(&nodes[0], 1);
+		// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+		// signed before it had this one (Blocknil patch, Fix, F9-0).
+		check_added_monitors(&nodes[0], 2);
 		expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	} else {
 		panic!("Unexpected event {:?}", msg_events[0]);
@@ -3707,6 +3729,9 @@ fn test_splice_reestablish_waits_for_holder_tx_signatures_before_commitment_sign
 	// `channel_reestablish` should request it again, while node 1's `channel_reestablish` should
 	// not make node 0 retransmit a `commitment_signed` before holder transaction signatures are
 	// available.
+	// It waited for a monitor update with no steps (Blocknil patch, Fix, F9-0: BOLT 2, bolt02
+	// L1849).
+	check_added_monitors(&nodes[1], 1);
 	let _ = get_htlc_update_msgs(&nodes[1], &node_id_0);
 	nodes[0].node.peer_disconnected(node_id_1);
 	nodes[1].node.peer_disconnected(node_id_0);
@@ -3793,13 +3818,17 @@ fn test_splice_reestablish_sends_commitment_signed_before_tx_signatures() {
 	};
 	let tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
 	nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, tx).unwrap();
-	check_added_monitors(&nodes[0], 0);
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(&nodes[0], 1);
 
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1]
 		.node
 		.handle_commitment_signed_batch_test(node_id_0, &initiator_commit_sig.commitment_signed);
-	check_added_monitors(&nodes[1], 1);
+	// Also the update with no steps that the `commitment_signed` of nodes[1], which adds nothing
+	// and signed at `tx_complete`, waited for (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Drop node 1's `tx_signatures`. At this point node 0 has not received node 1's
@@ -3818,6 +3847,9 @@ fn test_splice_reestablish_sends_commitment_signed_before_tx_signatures() {
 	assert!(next_funding.should_retransmit(msgs::NextFundingFlag::CommitmentSigned));
 
 	nodes[1].node.handle_channel_reestablish(node_id_0, &reestablish_0);
+	// The reconnection that sends node 1's `commitment_signed` again, with node 0's processed,
+	// reports the exchange again (Blocknil patch, Fix, F9-0); handlers take it more than once.
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
 	let commitment_update_idx = msg_events
 		.iter()
@@ -4520,6 +4552,9 @@ fn disconnect_on_unexpected_interactive_tx_message() {
 	negotiate_splice_tx(initiator, acceptor, channel_id, contribution);
 
 	let _ = get_event!(initiator, Event::FundingTransactionReadyForSigning);
+	// The acceptor, which adds nothing, signed at `tx_complete`; its `commitment_signed` waited
+	// for a monitor update with no steps (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(acceptor, 1);
 	let _ = get_htlc_update_msgs(acceptor, &node_id_initiator);
 
 	let tx_complete = msgs::TxComplete { channel_id };
@@ -4754,6 +4789,9 @@ fn acceptor_with_local_contribution_can_cancel_funding_contributed_before_fundin
 	} else {
 		unreachable!();
 	}
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(initiator, 1);
 
 	let msg_events = initiator.node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
@@ -4958,6 +4996,9 @@ fn do_cancel_funding_contributed_before_funding_transaction_signed(state: u8) {
 			// discarded with the splice.
 			let _signing_event = get_event!(initiator, Event::FundingTransactionReadyForSigning);
 			assert!(acceptor.node.get_and_clear_pending_events().is_empty());
+			// Its `commitment_signed` waited for a monitor update with no steps (Blocknil patch,
+			// Fix, F9-0: BOLT 2, bolt02 L1849).
+			check_added_monitors(acceptor, 1);
 			let acceptor_commit_sig = get_htlc_update_msgs(acceptor, &node_id_initiator);
 			initiator.node.handle_commitment_signed(
 				node_id_acceptor,
@@ -5068,6 +5109,9 @@ fn cancel_funding_contributed_then_inflight_commitment_signed_does_not_close_cha
 	// The acceptor has no funding contribution, so it can send its initial
 	// `commitment_signed` immediately. Hold that message to model it racing with
 	// the local caller's decision to cancel instead of sign.
+	// It waited for a monitor update with no steps (Blocknil patch, Fix, F9-0: BOLT 2, bolt02
+	// L1849).
+	check_added_monitors(acceptor, 1);
 	let acceptor_commit_sig = get_htlc_update_msgs(acceptor, &node_id_initiator);
 	assert_eq!(acceptor_commit_sig.commitment_signed.len(), 1);
 
@@ -5129,6 +5173,9 @@ fn cannot_cancel_funding_contributed_after_funding_transaction_signed() {
 		new_funding_script,
 	);
 	assert!(acceptor.node.get_and_clear_pending_events().is_empty());
+	// It waited for a monitor update with no steps (Blocknil patch, Fix, F9-0: BOLT 2, bolt02
+	// L1849).
+	check_added_monitors(acceptor, 1);
 	let _acceptor_commit_sig = get_htlc_update_msgs(acceptor, &node_id_initiator);
 
 	let event = get_event!(initiator, Event::FundingTransactionReadyForSigning);
@@ -5147,6 +5194,9 @@ fn cannot_cancel_funding_contributed_after_funding_transaction_signed() {
 	} else {
 		unreachable!();
 	}
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(initiator, 1);
 
 	let res = initiator.node.cancel_funding_contributed(&channel_id, &node_id_acceptor);
 	match res {
@@ -5376,7 +5426,9 @@ fn do_test_free_holding_cell_on_tx_signatures_quiescence_exit(update_from_initia
 			unreachable!();
 		}
 	}
-	check_added_monitors(acceptor, 1);
+	// An acceptor that adds nothing signed at `tx_complete`, and its `commitment_signed` waited
+	// for a monitor update with no steps (Blocknil patch, Fix, F9-0).
+	check_added_monitors(acceptor, if update_from_initiator { 2 } else { 1 });
 	expect_splice_commitments_signed_event(acceptor, &node_id_initiator);
 
 	let acceptor_msg_events = acceptor.node.get_and_clear_pending_msg_events();
@@ -5390,7 +5442,9 @@ fn do_test_free_holding_cell_on_tx_signatures_quiescence_exit(update_from_initia
 		assert_eq!(updates.commitment_signed.len(), 1);
 		let commitment_signed = &updates.commitment_signed[0];
 		initiator.node.handle_commitment_signed(node_id_acceptor, commitment_signed);
-		check_added_monitors(&initiator, 1);
+		// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+		// signed before it had this one (Blocknil patch, Fix, F9-0).
+		check_added_monitors(&initiator, 2);
 		expect_splice_commitments_signed_event(initiator, &node_id_acceptor);
 	} else {
 		panic!("Unexpected event {:?}", &acceptor_msg_events[0]);
@@ -5863,6 +5917,9 @@ fn cancel_funding_contributed_aborts_carried_contribution_and_queued_bump() {
 	} else {
 		unreachable!();
 	}
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[0], 1);
 	let msg_events = nodes[0].node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
 	let commitment_signed = if let MessageSendEvent::UpdateHTLCs { updates, .. } = &msg_events[0] {
@@ -6136,6 +6193,9 @@ fn do_fail_splice_awaiting_signatures_on_channel_close(
 	} else {
 		panic!("Expected FundingTransactionReadyForSigning event");
 	}
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(acceptor, 1);
 	// Withhold the acceptor's commitment until the initiator has signed.
 	let acceptor_msg_events = acceptor.node.get_and_clear_pending_msg_events();
 	let acceptor_commitment_signed = match acceptor_msg_events.as_slice() {
@@ -6165,6 +6225,8 @@ fn do_fail_splice_awaiting_signatures_on_channel_close(
 		} else {
 			panic!("Expected FundingTransactionReadyForSigning event");
 		};
+	// Likewise for the initiator (Blocknil patch, Fix, F9-0).
+	check_added_monitors(initiator, 1);
 	let _ = get_htlc_update_msgs(initiator, &node_id_acceptor);
 
 	if counterparty_committed {
@@ -6650,7 +6712,9 @@ fn test_splice_buffer_commitment_signed_until_funding_tx_signed() {
 	} else {
 		panic!("Expected SendTxSignatures message");
 	}
-	check_added_monitors(&nodes[1], 1);
+	// Also the update with no steps that the `commitment_signed` of nodes[1], which adds nothing
+	// and signed at `tx_complete`, waited for (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	let msg_events = nodes[0].node.get_and_clear_pending_msg_events();
@@ -6871,6 +6935,10 @@ fn do_test_splice_buffer_invalid_commitment_signed_aborts_and_disconnects(
 	);
 	assert_channel_open_without_splice(&nodes[0], initial_channel_value_sat);
 
+	// The acceptor's own `commitment_signed`, made at `tx_complete` as it adds nothing, waited
+	// for a monitor update with no steps (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[1], 1);
+
 	if tx_abort_delivered {
 		// The acceptor, which got no `commitment_signed`, has committed nothing. It drops the
 		// splice on the initiator's `tx_abort` and echoes it.
@@ -6947,6 +7015,11 @@ fn do_test_splice_invalid_initial_commitment_signed_on_both_sides_keeps_channel(
 
 	// The initiator signs, and so sends its own initial `commitment_signed`.
 	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+	// The monitor updates with no steps each side's initial `commitment_signed` waited for
+	// (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849): the acceptor's at `tx_complete`, as
+	// it adds nothing, and the initiator's at signing.
+	check_added_monitors(&nodes[1], 1);
+	check_added_monitors(&nodes[0], 1);
 	let mut initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	assert_eq!(initiator_commit_sig.commitment_signed.len(), 1);
 
@@ -7066,6 +7139,11 @@ fn test_splice_invalid_retransmitted_initial_commitment_signed_does_not_loop() {
 	let (initiator_contribution, signing_event, _) =
 		negotiate_splice_out_to_initial_commitment_signed(&nodes, channel_id);
 	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+	// The monitor updates with no steps each side's initial `commitment_signed` waited for
+	// (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849): the acceptor's at `tx_complete`, as
+	// it adds nothing, and the initiator's at signing.
+	check_added_monitors(&nodes[1], 1);
+	check_added_monitors(&nodes[0], 1);
 	let _ = get_htlc_update_msgs(&nodes[0], &node_id_1);
 
 	// Neither `commitment_signed` is delivered. Both nodes restart with the splice written.
@@ -7179,6 +7257,11 @@ fn do_test_splice_invalid_initial_commitment_signed_on_one_side_still_closes(
 		negotiate_splice_out_to_initial_commitment_signed(&nodes, channel_id);
 
 	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
+	// The monitor updates with no steps each side's initial `commitment_signed` waited for
+	// (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849): the acceptor's at `tx_complete`, as
+	// it adds nothing, and the initiator's at signing.
+	check_added_monitors(&nodes[1], 1);
+	check_added_monitors(&nodes[0], 1);
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	assert_eq!(initiator_commit_sig.commitment_signed.len(), 1);
 
@@ -7292,7 +7375,9 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
-	check_added_monitors(&nodes[1], 1);
+	// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+	// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Leave the monitor update for node 0's processing of the initial `commitment_signed` pending.
@@ -7314,7 +7399,9 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 		};
 
 	nodes[0].node.handle_commitment_signed(node_id_1, &counterparty_commit_sig);
-	check_added_monitors(&nodes[0], 1);
+	// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+	// signed before it had this one (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[0], 2);
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 
 	nodes[0].node.handle_tx_signatures(node_id_1, &counterparty_tx_signatures);
@@ -7412,7 +7499,9 @@ fn test_monitor_restore_sends_tx_signatures_before_splice_locked() {
 	} else {
 		panic!("Unexpected event {:?}", msg_events[0]);
 	}
-	check_added_monitors(&nodes[0], 1);
+	// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+	// signed before it had this one (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[0], 2);
 	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 
 	// Node 0 contributed no inputs, so it is the first signer: it sends its tx_signatures
@@ -7424,7 +7513,9 @@ fn test_monitor_restore_sends_tx_signatures_before_splice_locked() {
 		// the RenegotiatedFunding monitor update in flight.
 		chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
 		nodes[1].node.handle_commitment_signed(node_id_0, &updates.commitment_signed[0]);
-		check_added_monitors(&nodes[1], 1);
+		// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+		// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+		check_added_monitors(&nodes[1], 2);
 		assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
 	} else {
 		panic!("Unexpected event {:?}", msg_events[0]);
@@ -7551,7 +7642,9 @@ fn retransmit_completed_tx_signatures_during_monitor_update_after_reestablish() 
 
 	let update = get_htlc_update_msgs(initiator, &node_id_acceptor);
 	acceptor.node.handle_commitment_signed(node_id_initiator, &update.commitment_signed[0]);
-	check_added_monitors(&acceptor, 1);
+	// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+	// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&acceptor, 2);
 	expect_splice_commitments_signed_event(acceptor, &node_id_initiator);
 
 	// The acceptor sends `tx_signatures` first since it contributed no inputs.
@@ -7560,7 +7653,9 @@ fn retransmit_completed_tx_signatures_during_monitor_update_after_reestablish() 
 	if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = &msg_events[0] {
 		let commitment_signed = &updates.commitment_signed[0];
 		initiator.node.handle_commitment_signed(node_id_acceptor, commitment_signed);
-		check_added_monitors(&initiator, 1);
+		// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+		// signed before it had this one (Blocknil patch, Fix, F9-0).
+		check_added_monitors(&initiator, 2);
 		expect_splice_commitments_signed_event(initiator, &node_id_acceptor);
 	} else {
 		panic!("Unexpected event {:?}", &msg_events[0]);
@@ -8079,6 +8174,9 @@ fn do_test_funding_contributed_active_funding_negotiation(state: u8) {
 		let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
 		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
 		assert!(matches!(msg_events[0], MessageSendEvent::UpdateHTLCs { .. }));
+		// It waited for a monitor update with no steps (Blocknil patch, Fix, F9-0: BOLT 2,
+		// bolt02 L1849).
+		check_added_monitors(&nodes[1], 1);
 	}
 }
 
@@ -10585,6 +10683,9 @@ fn do_test_aborted_rbf_ignores_inflight_commitment_signed(confirmation_aborts_rb
 		},
 		other => panic!("Unexpected event {other:?}"),
 	}
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[1], 1);
 	let crossing_commitment_signed = get_htlc_update_msgs(&nodes[1], &node_id_0).commitment_signed;
 
 	let counterparty_abort_reason = if confirmation_aborts_rbf {
@@ -10726,7 +10827,9 @@ fn do_test_splice_confirmation_completes_rbf_after_signing_begins(async_signer: 
 	}
 	let commitment_signed = get_htlc_update_msgs(&nodes[0], &node_id_1).commitment_signed;
 	nodes[1].node.handle_commitment_signed_batch_test(node_id_0, &commitment_signed);
-	check_added_monitors(&nodes[1], 1);
+	// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+	// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Node 1 has now processed commitment_signed for the RBF. Confirmation of the earlier splice
@@ -10753,7 +10856,9 @@ fn do_test_splice_confirmation_completes_rbf_after_signing_begins(async_signer: 
 	// Finish the signature exchange after observing that confirmation did not abort this advanced
 	// signing state.
 	nodes[0].node.handle_commitment_signed_batch_test(node_id_1, &acceptor_commitment_signed);
-	check_added_monitors(&nodes[0], 1);
+	// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+	// signed before it had this one (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[0], 2);
 	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
 	nodes[0].node.handle_tx_signatures(node_id_1, &acceptor_tx_signatures);
 	let initiator_tx_signatures =
@@ -10833,6 +10938,9 @@ fn test_pending_rbf_signer_cleared_on_abort() {
 		},
 		other => panic!("Unexpected event {other:?}"),
 	}
+	// The monitor update with no steps its `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[0], 1);
 
 	let _ = get_event!(nodes[1], Event::FundingTransactionReadyForSigning);
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
@@ -11873,6 +11981,11 @@ fn test_overlapping_tx_init_rbf_disconnects() {
 	let partially_signed_tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
 	nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, partially_signed_tx).unwrap();
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	// The monitor updates with no steps each side's `commitment_signed` waited for (Blocknil
+	// patch, Fix, F9-0: BOLT 2, bolt02 L1849): node 1, which adds nothing, signed at
+	// `tx_complete`.
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
 
 	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 	reconnect_args.send_announcement_sigs = (true, true);
@@ -12857,6 +12970,10 @@ fn do_test_splice_locked_deferred_during_rbf_signing(
 
 	let initiator_commitment_signed = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	let acceptor_commitment_signed = get_htlc_update_msgs(&nodes[1], &node_id_0);
+	// Each side's `commitment_signed` waited for a monitor update with no steps: neither had the
+	// other's when it signed (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
 
 	// Both sides are already in `AwaitingSignatures` when the earlier candidate confirms, so the
 	// advanced RBF signing round remains intact.
@@ -12945,6 +13062,10 @@ fn do_test_splice_locked_deferred_during_rbf_signing(
 		reconnect_args.send_interactive_tx_commit_sig = (true, false);
 		reconnect_args.send_interactive_tx_sigs = (true, false);
 		reconnect_nodes(reconnect_args);
+		// The reconnection that sends node 1's `commitment_signed` again, with node 0's
+		// processed, reports the exchange again (Blocknil patch, Fix, F9-0); handlers take it
+		// more than once.
+		expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 	} else {
 		nodes[0].node.handle_commitment_signed_batch_test(
 			node_id_1,
@@ -15924,6 +16045,9 @@ fn test_async_splice_receives_tx_signatures_while_unrelated_monitor_update_pendi
 			.unwrap();
 	}
 
+	// The monitor update with no steps A's `commitment_signed` waits for (Blocknil patch, Fix,
+	// F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(initiator, 1);
 	let initiator_commit_sig = get_htlc_update_msgs(initiator, &acceptor_node_id);
 
 	// B accepts A's splice commitment, but the monitor update remains pending.
@@ -15933,7 +16057,9 @@ fn test_async_splice_receives_tx_signatures_while_unrelated_monitor_update_pendi
 	acceptor
 		.node
 		.handle_commitment_signed(initiator_node_id, &initiator_commit_sig.commitment_signed[0]);
-	check_added_monitors(acceptor, 1);
+	// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+	// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+	check_added_monitors(acceptor, 2);
 	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
 
 	// Unblock only the signer side first. B can now produce its splice
@@ -15946,23 +16072,28 @@ fn test_async_splice_receives_tx_signatures_while_unrelated_monitor_update_pendi
 	);
 	acceptor.node.signer_unblocked(None);
 
+	// Blocknil patch (Fix, F9-0): B's splice `commitment_signed` also waits for the monitor
+	// update in progress (BOLT 2, bolt02 L1849), so the unblocked signer sends nothing yet.
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	// Completing B's splice monitor update releases B's `commitment_signed`, then its
+	// `tx_signatures`. This is the update for which `monitor_pending_tx_signatures` is
+	// expected to be set.
+	acceptor.chain_monitor.complete_sole_pending_chan_update(&channel_id);
+
 	let msg_events = acceptor.node.get_and_clear_pending_msg_events();
-	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
 	if let MessageSendEvent::UpdateHTLCs { updates, .. } = &msg_events[0] {
 		initiator.node.handle_commitment_signed(acceptor_node_id, &updates.commitment_signed[0]);
 		check_added_monitors(initiator, 1);
 		expect_splice_commitments_signed_event(initiator, &acceptor_node_id);
 	} else {
-		panic!("Unexpected event");
+		panic!("Unexpected event {:?}", msg_events[0]);
 	}
-
-	// Completing B's splice monitor update releases B's `tx_signatures`. This
-	// is the update for which `monitor_pending_tx_signatures` is expected to be
-	// set.
-	acceptor.chain_monitor.complete_sole_pending_chan_update(&channel_id);
-
-	let acceptor_tx_signatures =
-		get_event_msg!(acceptor, MessageSendEvent::SendTxSignatures, initiator_node_id);
+	let acceptor_tx_signatures = match &msg_events[1] {
+		MessageSendEvent::SendTxSignatures { msg, .. } => msg.clone(),
+		ev => panic!("Unexpected event {ev:?}"),
+	};
 	expect_splice_commitments_signed_event(acceptor, &initiator_node_id);
 	initiator.node.handle_tx_signatures(acceptor_node_id, &acceptor_tx_signatures);
 
@@ -17642,8 +17773,12 @@ fn test_splice_locked_retransmitted_after_tx_signatures_on_reestablish() {
 	} else {
 		panic!("Unexpected event {:?}", &msg_events[1]);
 	}
-	check_added_monitors(&nodes[0], 1);
-	check_added_monitors(&nodes[1], 1);
+	// Also the monitor update with no steps its own `commitment_signed` waited for, as it
+	// signed before it had this one (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[0], 2);
+	// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+	// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 
 	// Node 0's signing session is now complete: it responds with its `tx_signatures` and, since
@@ -19168,9 +19303,15 @@ fn test_opener_broadcasts_next_splice_signed_during_monitor_restore_after_0conf_
 	} else {
 		panic!("Expected FundingTransactionReadyForSigning event");
 	}
+	// Node 0's `commitment_signed` waited for a monitor update with no steps (Blocknil patch,
+	// Fix, F9-0: BOLT 2, bolt02 L1849), whose restore offers round 1 again.
+	check_added_monitors(&nodes[0], 1);
+	assert_eq!(nodes[0].tx_broadcaster.txn_broadcast(), vec![round_1_tx.clone()]);
 	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
 	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
-	check_added_monitors(&nodes[1], 1);
+	// Also the monitor update with no steps that its own `commitment_signed` waited for: it
+	// adds nothing and signed at `tx_complete` (Blocknil patch, Fix, F9-0).
+	check_added_monitors(&nodes[1], 2);
 	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
 	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
 	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
@@ -19633,8 +19774,10 @@ fn blip36_own_splice_in_with_locktime<'a, 'b, 'c>(
 		[MessageSendEvent::SendSpliceLocked { .. }] => true,
 		other => panic!("{other:?}"),
 	};
-	check_added_monitors(initiator, 1);
-	check_added_monitors(acceptor, 1);
+	// Each side's also has the monitor update with no steps its initial `commitment_signed`
+	// waited for (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(initiator, 2);
+	check_added_monitors(acceptor, 2);
 	expect_splice_pending_event(initiator, &acceptor_id);
 	assert!(acceptor.node.get_and_clear_pending_events().is_empty());
 
@@ -19896,6 +20039,10 @@ fn do_blip36_event_at_commitment_signed(provider_part: Blip36ProviderPart) {
 		assert!(provider.node.get_and_clear_pending_msg_events().is_empty());
 		blip36_sign_funding_transaction(provider);
 	}
+	// The provider signed with nothing of the wallet's (at `tx_complete` if it adds nothing):
+	// its `commitment_signed` waited for a monitor update with no steps (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(provider, 1);
 	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
 	assert!(provider.node.get_and_clear_pending_events().is_empty());
@@ -20000,6 +20147,10 @@ fn blip36_splice_to_wallet_commitment_signed<'a, 'b, 'c, 'd>(
 		0,
 		handshake.new_funding_script(),
 	);
+	// The provider signed with nothing of the wallet's (at `tx_complete` if it adds nothing):
+	// its `commitment_signed` waited for a monitor update with no steps (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(provider, 1);
 	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
 	blip36_sign_funding_transaction(wallet);
@@ -20246,6 +20397,9 @@ fn do_blip36_seller_cancels_at_funding_transaction_ready_for_signing(wallet_sign
 
 	if wallet_signed {
 		blip36_sign_funding_transaction(wallet);
+		// Its `commitment_signed` waited for a monitor update with no steps (Blocknil patch,
+		// Fix, F9-0: BOLT 2, bolt02 L1849).
+		check_added_monitors(wallet, 1);
 		let wallet_commit_sig = get_htlc_update_msgs(wallet, &provider_id);
 		provider.node.handle_commitment_signed(wallet_id, &wallet_commit_sig.commitment_signed[0]);
 		check_added_monitors(provider, 0);
@@ -20402,6 +20556,10 @@ fn do_blip36_buyer_cancels_after_seller_signed(commit_sig_arrives_before_cancel:
 	// The provider signs. Its `commitment_signed` goes out, and its `tx_signatures` are ready
 	// to follow the wallet's `commitment_signed`.
 	blip36_sign_funding_transaction(provider);
+	// The provider signed with nothing of the wallet's (at `tx_complete` if it adds nothing):
+	// its `commitment_signed` waited for a monitor update with no steps (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(provider, 1);
 	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
 	assert!(provider.node.get_and_clear_pending_events().is_empty());
@@ -21454,6 +21612,10 @@ fn blip36_build_splice_transaction<'a, 'b, 'c, 'd>(
 	if handshake.provider_contribution.is_some() {
 		blip36_sign_funding_transaction(provider);
 	}
+	// The provider signed with nothing of the wallet's (at `tx_complete` if it adds nothing):
+	// its `commitment_signed` waited for a monitor update with no steps (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(provider, 1);
 	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
 	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
@@ -30795,6 +30957,13 @@ fn blip36_g2_channel_hash<'a, 'b, 'c>(
 /// the same flows with the records dropped, as [`blip36_g2_drop_records`] does), and keep the
 /// assertion they make: a channel with its records dropped writes the bytes of one that never
 /// had any.
+///
+/// Blocknil patch (Fix, F9-0): the provider's hashes were taken again. Its initial
+/// `commitment_signed` now waits for a monitor update with no steps, which moves its channel's
+/// latest monitor update id by one in both flows; nothing else it writes changed. Checked once,
+/// before retaking them: with that id moved back by one, the provider's channel hashed to the
+/// values these replace (`f26bda61…`, `4af4a2cd…`, `e399097f…`, `29741b93…`), and the wallet's
+/// hashes are unchanged.
 #[cfg(test)]
 struct Blip36G2Before {
 	awaiting_signatures: [&'static str; 2],
@@ -30804,11 +30973,11 @@ struct Blip36G2Before {
 #[cfg(test)]
 const BLIP36_G2_BEFORE_PURCHASE: Blip36G2Before = Blip36G2Before {
 	awaiting_signatures: [
-		"f26bda618106fa32d29ae56cdc81371641e818331bd98bad0b43c5bc52f54c2c",
+		"f92b6b34d55d405b09d920b324d9f6d51e4af11f143732b67f42f9dcb5455b46",
 		"d58dbfa60d8265d23f52b99a03b17184ff057243dc9545a1058be522449598e0",
 	],
 	signed: [
-		"4af4a2cd79e2787aab564915a2f20e93967618bbae1dc251b0ee6df2b1577762",
+		"3ab9e7c6f6b823aafc6ebfb1b6130b691283d79b7b57324c099b626cec0adda0",
 		"73d1116790d857a8efd60ffa8c7af934064c9b2189ee601f5ccfc8fc5900eace",
 	],
 };
@@ -30816,11 +30985,11 @@ const BLIP36_G2_BEFORE_PURCHASE: Blip36G2Before = Blip36G2Before {
 #[cfg(test)]
 const BLIP36_G2_BEFORE_SPLICE_IN: Blip36G2Before = Blip36G2Before {
 	awaiting_signatures: [
-		"e399097f40a122c24a681533df039e56d3c007c312d3495662d1501a5347158f",
+		"5c92a46e5958de6e3efc357cca41e352855dc3d4626ff3c4bcb34d8015328396",
 		"eae1695526b1e4d079c06ad3edf4bd1cb6b97f45b29388c796404162b50cbee6",
 	],
 	signed: [
-		"29741b93e364ddef656337a68a3afacc5c0e5d8ccdc9cb070c474d47655c2e34",
+		"f268fcbace922835176df1aea37533ffa4a448aff92a01c33aebb27226a07105",
 		"c43114cdb1115498690d427cb204932ab06a0694453a868a9f318de502f90019",
 	],
 };
@@ -31335,6 +31504,10 @@ fn do_blip36_g2_record_dropped_with_invalid_commitment_signed(reload: bool) {
 	let mut provider_commit_sig = get_htlc_update_msgs(&nodes[0], &wallet_id);
 	blip36_sign_funding_transaction(&nodes[1]);
 	let mut wallet_commit_sig = get_htlc_update_msgs(&nodes[1], &provider_id);
+	// The monitor updates with no steps each side's initial `commitment_signed` waits for
+	// (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
 	for (node, peer) in [(0, 1), (1, 0)] {
 		assert!(blip36_purchase_record(&nodes[node], &nodes[peer], channel_id).is_some());
 	}
@@ -31437,6 +31610,10 @@ fn blip36_g2_record_dropped_with_a_replacement_round_whose_commitment_signed_is_
 	let signing_event = get_event!(nodes[0], Event::FundingTransactionReadyForSigning);
 	sign_splice_funding_at_initiator(&nodes, channel_id, signing_event);
 	let _ = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	// The monitor updates with no steps each side's initial `commitment_signed` waits for
+	// (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
 	assert_eq!(blip36_purchase_record(&nodes[0], &nodes[1], channel_id), Some(record));
 
 	corrupt_commitment_signed_signature(&mut acceptor_commit_sig.commitment_signed[0]);
@@ -32336,6 +32513,10 @@ fn blip36_g4a_type_130_through_tx_complete() {
 	let msg_events = wallet.node.get_and_clear_pending_msg_events();
 	assert!(msg_events.is_empty(), "{msg_events:?}");
 	blip36_sign_funding_transaction(provider);
+	// The provider signed with nothing of the wallet's (at `tx_complete` if it adds nothing):
+	// its `commitment_signed` waited for a monitor update with no steps (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(provider, 1);
 	let provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	assert_eq!(provider_commit_sig.commitment_signed.len(), 1);
 	wallet.node.handle_commitment_signed(provider_id, &provider_commit_sig.commitment_signed[0]);
@@ -33086,6 +33267,10 @@ fn do_blip36_g4a_fee_mismatch(reload: bool) {
 	let provider_commit_sig = get_htlc_update_msgs(&nodes[0], &wallet_id);
 	blip36_sign_funding_transaction(&nodes[1]);
 	let wallet_commit_sig = get_htlc_update_msgs(&nodes[1], &provider_id);
+	// The monitor updates with no steps each side's initial `commitment_signed` waits for
+	// (Blocknil patch, Fix, F9-0: BOLT 2, bolt02 L1849).
+	check_added_monitors(&nodes[0], 1);
+	check_added_monitors(&nodes[1], 1);
 
 	nodes[0].node.handle_commitment_signed(wallet_id, &wallet_commit_sig.commitment_signed[0]);
 	let provider_tx_abort = expect_invalid_initial_commitment_signed_abort(&nodes[0], channel_id);
@@ -33191,8 +33376,14 @@ fn blip36_g4a_one_sided_bad_commitment_signed_still_closes() {
 		handshake.new_funding_script(),
 	);
 	blip36_sign_funding_transaction(provider);
+	// The provider signed with nothing of the wallet's (at `tx_complete` if it adds nothing):
+	// its `commitment_signed` waited for a monitor update with no steps (Blocknil patch, Fix,
+	// F9-0).
+	check_added_monitors(provider, 1);
 	let mut provider_commit_sig = get_htlc_update_msgs(provider, &wallet_id);
 	blip36_sign_funding_transaction(wallet);
+	// The wallet signed with nothing of the provider's: likewise.
+	check_added_monitors(wallet, 1);
 	let wallet_commit_sig = get_htlc_update_msgs(wallet, &provider_id);
 
 	// The wallet's signature is good: the provider commits the new funding and, as its coin
@@ -34120,7 +34311,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 	// when it signs, and stores nothing.
 	let signs_with_nothing_set_aside = |node: &Node, peer_id: PublicKey| {
 		sign(node);
-		check_added_monitors(node, 0);
+		// Nothing but the monitor update with no steps that its `commitment_signed` waits for
+		// (Blocknil patch, Fix, F9-0).
+		check_added_monitors(node, 1);
 		let (commitment_signed, tx_signatures) = commitment_signed_of(node, peer_id);
 		assert_eq!(tx_signatures, None);
 		assert!(node.node.get_and_clear_pending_events().is_empty());
@@ -34158,6 +34351,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			// wallet signs: it processes that message, stores the new funding, and sends
 			// its own `commitment_signed`, with its `tx_signatures` if it is first.
 			sign(provider);
+			// With nothing set aside, its `commitment_signed` waits for a monitor update
+			// with no steps (Blocknil patch, Fix, F9-0).
+			check_added_monitors(provider, 1);
 			let (provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			sets_aside(wallet, provider_id, &provider_commit_sig);
@@ -34185,6 +34381,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			// The provider signs. The wallet sets its `commitment_signed` aside, and finds
 			// it invalid when it signs.
 			sign(provider);
+			// With nothing set aside, its `commitment_signed` waits for a monitor update
+			// with no steps (Blocknil patch, Fix, F9-0).
+			check_added_monitors(provider, 1);
 			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			corrupt_commitment_signed_signature(&mut provider_commit_sig);
@@ -34196,6 +34395,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			// processes the wallet's: it stores the new funding, and sends its
 			// `tx_signatures` if it is first.
 			sign(provider);
+			// With nothing set aside, its `commitment_signed` waits for a monitor update
+			// with no steps (Blocknil patch, Fix, F9-0).
+			check_added_monitors(provider, 1);
 			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			let wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
@@ -34218,6 +34420,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			// Both sign before either has the other's `commitment_signed`, and each finds
 			// the other's invalid.
 			sign(provider);
+			// With nothing set aside, its `commitment_signed` waits for a monitor update
+			// with no steps (Blocknil patch, Fix, F9-0).
+			check_added_monitors(provider, 1);
 			let (mut provider_commit_sig, none) = commitment_signed_of(provider, wallet_id);
 			assert_eq!(none, None);
 			let mut wallet_commit_sig = signs_with_nothing_set_aside(wallet, provider_id);
@@ -34827,3 +35032,8 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 		100_000 - wallet_fee + provider_added
 	);
 }
+
+/// Blocknil patch (Fix, F9-0): kill tests for a splice's signing step.
+#[cfg(test)]
+#[path = "splicing_kill_tests.rs"]
+mod kill_tests;
