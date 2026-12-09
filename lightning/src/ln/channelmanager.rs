@@ -8370,9 +8370,12 @@ impl<
 	/// channel balance: [`liquidity_ads::can_buy`] on the buyer's
 	/// [`ChannelDetails::splice_balance_floor`], the fee [`liquidity_ads::fees`] gives for
 	/// `requested_sats` asked for at `rate` and `funding_feerate_per_kw` with `added_sat` added
-	/// by the seller, the buyer's `onchain_share_sat` of the splice transaction's fee, and the
-	/// buyer's reserve from [`liquidity_ads::splice_reserve_sat`] on the channel's value plus
-	/// `added_sat`. The buyer is us if `buyer_is_us`, else `counterparty_node_id`. Read-only.
+	/// by the seller, the buyer's `onchain_share_sat` of the splice transaction's fee, and what
+	/// the buyer must keep: its reserve from [`liquidity_ads::splice_reserve_sat`] on the
+	/// channel's value plus `added_sat`, and never less than its dust limit. On a zero-reserve
+	/// channel that is stricter than the splice's own check: the buyer is never left a balance
+	/// too small for an output of its own. The buyer is us if `buyer_is_us`, else
+	/// `counterparty_node_id`. Read-only.
 	///
 	/// `Ok(None)` while the floor can't be computed (see
 	/// [`ChannelDetails::splice_balance_floor`]); `Ok(Some(false))` when the fee or the reserve

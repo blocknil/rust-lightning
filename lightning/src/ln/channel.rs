@@ -16475,9 +16475,15 @@ where
 	/// `added_sat` at `rate` (`requested_sats` asked for, at `funding_feerate_per_kw`) can pay
 	/// its fee from its channel balance, by [`liquidity_ads::can_buy`] on the buyer's
 	/// [`Self::splice_balance_floor`], the fee of [`liquidity_ads::fees`], `onchain_share_sat`
-	/// and the buyer's reserve of [`liquidity_ads::splice_reserve_sat`] on the channel's value
-	/// plus `added_sat`, with the buyer's dust limit and whether its reserve is zero today.
-	/// The buyer is us if `buyer_is_holder`, else our counterparty.
+	/// and what the buyer must keep: its reserve of [`liquidity_ads::splice_reserve_sat`] on
+	/// the channel's value plus `added_sat`, with the buyer's dust limit and whether its reserve
+	/// is zero today, and never less than that dust limit. The buyer is us if
+	/// `buyer_is_holder`, else our counterparty.
+	///
+	/// On a zero-reserve channel this is stricter than the splice's own check, which lets the
+	/// buyer's balance reach zero: a buyer is taken as able to pay only if its dust limit is
+	/// left after the fee, so the purchase never leaves it a balance too small for an output
+	/// of its own (Esra, 2026-12-08, stage G design §14 item 3 (a)).
 	///
 	/// `None` when the floor can't be computed; `Some(false)` when the fee or the reserve
 	/// can't be (an amount over the bitcoin supply, a value under the buyer's dust limit), as
@@ -16515,7 +16521,8 @@ where
 				liquidity_ads::splice_reserve_sat(post_value_sat, dust_limit_sat, is_0reserve)
 			},
 		) {
-			Some(reserve_sat) => reserve_sat,
+			// The dust limit, on a zero-reserve channel; otherwise the reserve is at least it.
+			Some(reserve_sat) => cmp::max(reserve_sat, dust_limit_sat),
 			None => return Some(false),
 		};
 		Some(liquidity_ads::can_buy(floor_msat, fee_sat, onchain_share_sat, reserve_sat))
