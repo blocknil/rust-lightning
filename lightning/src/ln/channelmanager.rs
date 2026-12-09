@@ -8365,6 +8365,41 @@ impl<
 		Ok(())
 	}
 
+	/// Whether outbound HTLCs of `amounts_msat` would all fit on the channel once a splice of
+	/// ours adds `added_sat` to it and locks, by LDK's own limits on our next outbound HTLC (the
+	/// balance after the reserve and the commitment fee, the dust exposure, the in-flight
+	/// maximum as it is after the lock, the counterparty's HTLC count), each added in order with
+	/// the ones before it pending. Read-only: nothing is spliced or sent.
+	///
+	/// Blocknil patch (LDK API, bLIP-36 F8): a seller of liquidity checks, before it sells, that
+	/// the funds it adds let through the payments it holds for the buyer. [`ChannelDetails`]
+	/// carries neither the counterparty's HTLC count nor its in-flight maximum, and the fee and
+	/// dust rules are LDK's to apply.
+	///
+	/// # Errors
+	///
+	/// Returns [`APIError::ChannelUnavailable`] when no funded channel with the given
+	/// `channel_id` exists with the given `counterparty_node_id`, and
+	/// [`APIError::APIMisuseError`] when the splice could not be made (an amount too large, a
+	/// value under the dust limits).
+	pub fn outbound_htlcs_fit_after_splice_in(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, added_sat: u64,
+		amounts_msat: &[u64],
+	) -> Result<bool, APIError> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state
+			.get(counterparty_node_id)
+			.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))?;
+		let peer_state = peer_state_mutex.lock().unwrap();
+		let chan = peer_state
+			.channel_by_id
+			.get(channel_id)
+			.and_then(|channel| channel.as_funded())
+			.ok_or_else(|| APIError::no_such_channel_for_peer(channel_id, counterparty_node_id))?;
+		chan.outbound_htlcs_fit_after_splice_in(added_sat, amounts_msat, &self.fee_estimator)
+			.map_err(|err| APIError::APIMisuseError { err })
+	}
+
 	/// Returns whether the intercepted HTLC indicated by `intercept_id` is still held, i.e., has
 	/// neither been forwarded nor failed back yet.
 	#[doc(hidden)]

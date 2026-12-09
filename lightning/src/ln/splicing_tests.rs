@@ -35825,3 +35825,8 @@ mod kill_tests;
 #[cfg(test)]
 #[path = "splicing_blip36_g6_tests.rs"]
 mod blip36_g6_tests;
+
+/// Blocknil patch (LDK API, bLIP-36 F8): the room after a splice-in, for a seller of liquidity.
+#[cfg(test)]
+#[path = "splicing_blip36_f8_tests.rs"]
+mod blip36_f8_tests;
