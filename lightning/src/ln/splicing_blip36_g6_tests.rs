@@ -29,6 +29,12 @@
 //!
 //! Each is run again with both nodes restarted between the signing and the event.
 //!
+//! What the outcome checks do not see: a record copied onto the candidate at the exchange of
+//! `tx_signatures` and left on the round as well (instead of moved) is caught only by the
+//! check that the round holds none once the signatures are exchanged
+//! (`assert_candidate_carries_the_purchase`). In outcome terms it is equivalent: the round's
+//! copy goes with the pending splice at the lock, or with the channel.
+//!
 //! Design: infra `docs/notes/blip36-stage-g-design.md` §10 G6 (and §6, §7's "Uncertain").
 
 use super::*;
@@ -223,10 +229,14 @@ fn pays(tx: &Transaction) -> Vec<u64> {
 }
 
 /// What the node's monitor reports from here to the end of a close: the values of its
-/// `SpendableOutputs`, one output each. A request to bump a commitment transaction's fee (made
-/// again at blocks in some connect styles) and the release of the provider's coin are left out.
-fn spendable_sats<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, channel_id: &ChannelId) -> Vec<u64> {
+/// `SpendableOutputs`, one output each, and the coins and change scripts of each
+/// `DiscardFunding`. A request to bump a commitment transaction's fee (made again at blocks in
+/// some connect styles) is left out.
+fn close_reports<'a, 'b, 'c>(
+	node: &Node<'a, 'b, 'c>, channel_id: &ChannelId,
+) -> (Vec<u64>, Vec<(Vec<bitcoin::OutPoint>, Vec<ScriptBuf>)>) {
 	let mut spendable = Vec::new();
+	let mut discarded = Vec::new();
 	for event in node.chain_monitor.chain_monitor.get_and_clear_pending_events() {
 		match event {
 			Event::SpendableOutputs { outputs, channel_id: spendable_for, .. } => {
@@ -244,13 +254,30 @@ fn spendable_sats<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, channel_id: &ChannelId) -
 				spendable.push(value.to_sat());
 			},
 			Event::BumpTransaction(BumpTransactionEvent::ChannelClose { .. }) => {},
-			Event::DiscardFunding { channel_id: discarded_for, .. } => {
-				assert_eq!(discarded_for, *channel_id)
+			Event::DiscardFunding {
+				channel_id: discarded_for,
+				funding_info: FundingInfo::Contribution { inputs, outputs },
+			} => {
+				assert_eq!(discarded_for, *channel_id);
+				discarded.push((inputs, outputs));
 			},
 			event => panic!("Unexpected event {event:?}"),
 		}
 	}
-	spendable
+	(spendable, discarded)
+}
+
+/// The provider's coin in the purchase and its change script, as its monitor names them when
+/// it releases them: the old funding was spent for good by a transaction that is not the
+/// splice, so the splice can never confirm.
+fn provider_coin_released(
+	handshake: &Blip36Handshake,
+) -> Vec<(Vec<bitcoin::OutPoint>, Vec<ScriptBuf>)> {
+	let contribution = handshake.provider_contribution.clone().unwrap();
+	let (coins, change) = contribution.into_contributed_inputs_and_outputs();
+	assert_eq!(coins.len(), 1);
+	assert_eq!(change.len(), 1);
+	vec![(coins, change)]
 }
 
 /// Both nodes restart from what they would write now (into `$restarted`, declared before the
@@ -605,15 +632,18 @@ fn do_blip36_g6_force_close(payment_type: u8, splice_confirms: bool, closer: Clo
 	assert_eq!(blip36_claimable_sats(provider), provider_sats);
 	assert_eq!(blip36_claimable_sats(wallet), wallet_sats);
 
-	// The close matures: each side's monitor reports its output as spendable, once.
-	let mut spendable = [Vec::new(), Vec::new()];
+	// The close matures: each side's monitor reports its output as spendable, once. On the old
+	// funding, the provider's monitor also releases the coin it put in the splice, once; the
+	// wallet added none. Once the splice confirmed, that coin is spent, and nothing is released.
+	let mut reports = Vec::new();
 	connect_blocks(provider, BREAKDOWN_TIMEOUT as u32);
 	connect_blocks(wallet, BREAKDOWN_TIMEOUT as u32);
-	for (idx, node) in [provider, wallet].into_iter().enumerate() {
-		spendable[idx].extend(spendable_sats(node, &channel_id));
+	for node in [provider, wallet] {
+		reports.push(close_reports(node, &channel_id));
 		assert!(node.node.get_and_clear_pending_events().is_empty());
 	}
-	assert_eq!(spendable, [vec![provider_sats], vec![wallet_sats]]);
+	let released = if splice_confirms { vec![] } else { provider_coin_released(&handshake) };
+	assert_eq!(reports, [(vec![provider_sats], released), (vec![wallet_sats], vec![])]);
 	for node in [provider, wallet] {
 		assert_eq!(blip36_claimable_sats(node), 0);
 		// The funding the commitment transaction did not spend is no longer watched for.
@@ -747,18 +777,217 @@ fn do_blip36_g6_force_close_while_being_signed(closer: Closer, reload: bool) {
 	assert_eq!(blip36_claimable_sats(provider), provider_sats);
 	assert_eq!(blip36_claimable_sats(wallet), wallet_sats);
 
-	let mut spendable = [Vec::new(), Vec::new()];
+	// Each side's output is spendable, once, and the provider's coin in the splice is
+	// released, once.
+	let mut reports = Vec::new();
 	connect_blocks(provider, BREAKDOWN_TIMEOUT as u32);
 	connect_blocks(wallet, BREAKDOWN_TIMEOUT as u32);
-	for (idx, node) in [provider, wallet].into_iter().enumerate() {
-		spendable[idx].extend(spendable_sats(node, &channel_id));
+	for node in [provider, wallet] {
+		reports.push(close_reports(node, &channel_id));
 		assert!(node.node.get_and_clear_pending_events().is_empty());
 	}
-	assert_eq!(spendable, [vec![provider_sats], vec![wallet_sats]]);
+	let released = provider_coin_released(&handshake);
+	assert_eq!(reports, [(vec![provider_sats], released), (vec![wallet_sats], vec![])]);
 	for node in [provider, wallet] {
 		assert_eq!(blip36_claimable_sats(node), 0);
 		node.chain_source.remove_watched_by_txid(funding_txid);
 	}
+}
+
+#[test]
+fn blip36_g6_force_close_with_an_htlc_in_flight() {
+	// From G6's review. Cases 2 and 3, type 130, with a 2,000 sat HTLC from the wallet to the
+	// provider committed on both fundings at the force close, by either side. Its output takes
+	// 43 sats more of commitment fee from the provider, who opened the channel. On the old
+	// funding the commitment transaction pays the HTLC, the wallet 40,000 less it and the
+	// provider its balance before the purchase: no fee. On the new funding, once the splice
+	// confirmed, it pays the HTLC, the wallet 37,179 (less its share of 152 and the fee of 669)
+	// and the provider 109,684 (what it added and the fee). Again with both nodes restarted
+	// with the HTLC in flight.
+	for splice_confirms in [false, true] {
+		for closer in [Closer::Wallet, Closer::Provider] {
+			for reload in [false, true] {
+				do_blip36_g6_force_close_with_an_htlc_in_flight(splice_confirms, closer, reload);
+			}
+		}
+	}
+}
+
+fn do_blip36_g6_force_close_with_an_htlc_in_flight(
+	splice_confirms: bool, closer: Closer, reload: bool,
+) {
+	println!("splice_confirms {splice_confirms}, closer {closer:?}, reload {reload}");
+	let payment_type = 130;
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g5_network(&nodes, payment_type);
+	let before = before(&nodes, channel_id);
+	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
+	let moves = moves(&handshake, payment_type);
+	assert_eq!((moves.added, moves.share, moves.fee), (50_002, 152, 669));
+	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
+	let funding_txid = signed.splice_tx.compute_txid();
+	// An HTLC from the wallet, committed on both fundings.
+	let _ = route_payment(&nodes[1], &[&nodes[0]], 2_000_000);
+	if reload {
+		blip36_g2_restart_both!(
+			nodes,
+			channel_id,
+			provider_persister,
+			provider_chain_monitor,
+			provider_reload,
+			wallet_persister,
+			wallet_chain_monitor,
+			wallet_reload,
+			blip36_g5_rates(payment_type)
+		);
+		// With the HTLC committed, neither side sends `announcement_signatures` again.
+		reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	if splice_confirms {
+		mine_transaction(provider, &signed.splice_tx);
+		mine_transaction(wallet, &signed.splice_tx);
+	}
+
+	let (closer_node, peer_node, peer_id) = match closer {
+		Closer::Wallet => (wallet, provider, provider_id),
+		Closer::Provider => (provider, wallet, wallet_id),
+	};
+	let message = "G6".to_owned();
+	closer_node
+		.node
+		.force_close_broadcasting_latest_txn(&channel_id, &peer_id, message.clone())
+		.unwrap();
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(closer_node, 1, reason, &[peer_id], 100_000);
+	check_closed_broadcast(closer_node, 1, true);
+	check_added_monitors(closer_node, 1);
+	let mut bumped = blip36_monitor_asks_for_a_bump(closer_node, &channel_id);
+	assert_eq!(bumped.len(), 1);
+	let commitment_tx = bumped.remove(0);
+	assert_eq!(commitment_tx.input.len(), 1);
+	let spent = commitment_tx.input[0].previous_output.txid;
+	if splice_confirms {
+		assert_eq!(spent, funding_txid);
+		assert_eq!(pays(&commitment_tx), vec![2_000, 37_179, 109_684]);
+	} else {
+		assert_eq!(spent, before.funding_txid);
+		assert_eq!(before.provider_claimable, 59_056);
+		assert_eq!(pays(&commitment_tx), vec![2_000, 38_000, 59_013]);
+	}
+
+	mine_transaction(provider, &commitment_tx);
+	mine_transaction(wallet, &commitment_tx);
+	let closer_id = closer_node.node.get_our_node_id();
+	check_closed_event(peer_node, 1, ClosureReason::CommitmentTxConfirmed, &[closer_id], 100_000);
+	check_closed_broadcast(peer_node, 1, true);
+	check_added_monitors(peer_node, 1);
+}
+
+#[test]
+fn blip36_g6_force_close_races_the_splice() {
+	// From G6's review. Type 130, by either side. The force close comes first, with its
+	// commitment transaction on the old funding not yet confirmed, and the splice transaction
+	// confirms instead: the closer's monitor moves to the new funding's commitment transaction,
+	// which pays the fee (39,179 to the wallet, 109,727 to the provider). And the other way:
+	// the splice confirms, the force close is on the new funding, and the splice's block is
+	// reorganized out: the closer's monitor moves back to the old funding's commitment
+	// transaction, which pays the balances before the purchase (40,000 and 59,056), no fee.
+	// Again with both nodes restarted between the signatures and the close.
+	for closer in [Closer::Wallet, Closer::Provider] {
+		for reorg in [false, true] {
+			for reload in [false, true] {
+				do_blip36_g6_force_close_races_the_splice(closer, reorg, reload);
+			}
+		}
+	}
+}
+
+fn do_blip36_g6_force_close_races_the_splice(closer: Closer, reorg: bool, reload: bool) {
+	println!("closer {closer:?}, reorg {reorg}, reload {reload}");
+	let payment_type = 130;
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (provider_persister, wallet_persister);
+	let (provider_chain_monitor, wallet_chain_monitor);
+	let (provider_reload, wallet_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let channel_id = blip36_g5_network(&nodes, payment_type);
+	let before = before(&nodes, channel_id);
+	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
+	let moves = moves(&handshake, payment_type);
+	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
+	let funding_txid = signed.splice_tx.compute_txid();
+	if reload {
+		restart_both_and_reconnect!(
+			nodes,
+			channel_id,
+			payment_type,
+			false,
+			(
+				provider_persister,
+				provider_chain_monitor,
+				provider_reload,
+				wallet_persister,
+				wallet_chain_monitor,
+				wallet_reload
+			)
+		);
+	}
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let (closer_node, peer_id) = match closer {
+		Closer::Wallet => (wallet, provider_id),
+		Closer::Provider => (provider, wallet_id),
+	};
+	let (provider_new, wallet_new) = new_claimable(&before, &moves);
+	assert_eq!((wallet_new, provider_new), (39_179, 109_727));
+	let on_old = (before.funding_txid, vec![before.wallet_claimable, before.provider_claimable]);
+	assert_eq!(on_old.1, vec![40_000, 59_056]);
+	let on_new = (funding_txid, vec![wallet_new, provider_new]);
+	if reorg {
+		mine_transaction(provider, &signed.splice_tx);
+		mine_transaction(wallet, &signed.splice_tx);
+	}
+
+	let message = "G6".to_owned();
+	closer_node
+		.node
+		.force_close_broadcasting_latest_txn(&channel_id, &peer_id, message.clone())
+		.unwrap();
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(closer_node, 1, reason, &[peer_id], 100_000);
+	check_closed_broadcast(closer_node, 1, true);
+	check_added_monitors(closer_node, 1);
+	let spends_and_pays = |tx: &Transaction| (tx.input[0].previous_output.txid, pays(tx));
+	let bumped = blip36_monitor_asks_for_a_bump(closer_node, &channel_id);
+	let first = if reorg { &on_new } else { &on_old };
+	assert_eq!(bumped.iter().map(spends_and_pays).collect::<Vec<_>>(), vec![first.clone()]);
+
+	if reorg {
+		// The splice's block is reorganized out.
+		disconnect_blocks(closer_node, 1);
+	} else {
+		// The splice transaction confirms instead of the commitment transaction.
+		mine_transaction(closer_node, &signed.splice_tx);
+	}
+	// The closer's monitor now asks to bump the commitment transaction of the funding that is
+	// left (some connect styles also ask again for the one before, as at any block).
+	let then = if reorg { &on_old } else { &on_new };
+	let bumped = blip36_monitor_asks_for_a_bump(closer_node, &channel_id);
+	let bumped = bumped.iter().map(spends_and_pays).collect::<Vec<_>>();
+	assert_eq!(bumped.last(), Some(then), "{bumped:?}");
+	assert!(bumped.iter().all(|b| b == first || b == then), "{bumped:?}");
 }
 
 // Case 4: a cooperative close while the purchase is signed and not locked.
@@ -836,6 +1065,53 @@ fn do_blip36_g6_cooperative_close(payment_type: u8, wallet_starts: bool, reload:
 		assert!(node.node.get_and_clear_pending_msg_events().is_empty());
 		assert_eq!(node.node.list_channels().len(), 1);
 		assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+	}
+	// Nor across reconnections, with timer ticks while disconnected: each side sends
+	// `channel_reestablish` and its `shutdown` again, and no `closing_signed`.
+	for reconnection in 0..3 {
+		provider.node.peer_disconnected(wallet_id);
+		wallet.node.peer_disconnected(provider_id);
+		for _ in 0..3 {
+			provider.node.timer_tick_occurred();
+			wallet.node.timer_tick_occurred();
+		}
+		connect_nodes(provider, wallet);
+		let mut sent = [Vec::new(), Vec::new()];
+		loop {
+			let mut relayed = false;
+			for (idx, (node, peer)) in
+				[(provider, wallet), (wallet, provider)].into_iter().enumerate()
+			{
+				let node_id = node.node.get_our_node_id();
+				for msg_event in node.node.get_and_clear_pending_msg_events() {
+					relayed = true;
+					match msg_event {
+						MessageSendEvent::SendChannelReestablish { msg, .. } => {
+							sent[idx].push("channel_reestablish");
+							peer.node.handle_channel_reestablish(node_id, &msg);
+						},
+						MessageSendEvent::SendShutdown { msg, .. } => {
+							sent[idx].push("shutdown");
+							peer.node.handle_shutdown(node_id, &msg);
+						},
+						MessageSendEvent::SendChannelUpdate { .. }
+						| MessageSendEvent::BroadcastChannelUpdate { .. } => {},
+						msg_event => panic!("Unexpected event {msg_event:?} ({reconnection})"),
+					}
+				}
+			}
+			if !relayed {
+				break;
+			}
+		}
+		assert_eq!(
+			sent,
+			[["channel_reestablish", "shutdown"], ["channel_reestablish", "shutdown"]]
+		);
+		for node in [provider, wallet] {
+			assert!(node.tx_broadcaster.txn_broadcast().is_empty());
+			assert_eq!(node.node.list_channels().len(), 1);
+		}
 	}
 	assert_candidate_carries_the_purchase(&nodes, channel_id, payment_type, &before, &moves);
 
