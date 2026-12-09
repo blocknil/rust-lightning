@@ -15717,14 +15717,15 @@ where
 		// adds an input, and an input that isn't ours makes this a splice we wait
 		// confirmations for, while the payment the funds are bought for times out.
 		//
-		// A MUST not met, for good: liquidity ads (lightning/bolts#1153) has the seller send
-		// `will_fund` for a rate it offers ("Otherwise: MUST send `will_fund`"), and bLIP-36
-		// has it answer a valid request with `provide_funding` (line 163, through line 187),
-		// whatever the buyer adds. Blocknil patch (bLIP-36 G4b): this refusal is permanent,
-		// for payment types 128 and 130 alike (Esra, 2026-12-08, stage G design §13 item 7
-		// and §14 item 6), and so for type 0, which is refused by the same check. A buyer
-		// that pays from its channel balance (types 0 and 130) does so with a fee-only
-		// contribution: it adds no input.
+		// A MUST not met: liquidity ads (lightning/bolts#1153) has the seller send `will_fund`
+		// for a rate it offers ("Otherwise: MUST send `will_fund`"), and bLIP-36 has it answer
+		// a valid request with `provide_funding` (line 163, through line 187), whatever the
+		// buyer adds. Blocknil patch (bLIP-36 G4b): refused for payment types 0, 128 and 130
+		// (Esra, 2026-12-08 (128, 130) and 2026-12-09 (type 0): permanent; a written
+		// divergence from liquidity ads' "Otherwise: MUST send `will_fund`"; stage G design
+		// §13 item 7, §14 item 6). Only value added is refused: a buyer that splices out is
+		// sold to. A buyer that pays from its channel balance (types 0 and 130) does so with
+		// a fee-only contribution: it adds no input.
 		if msg.funding_contribution_satoshis > 0 {
 			refuse!(
 				"Channel {} funding request comes with a contribution of the buyer's own ({} sats)",
@@ -15798,7 +15799,9 @@ where
 		// `request_funds` and `will_fund` have been exchanged, the buyer agrees to pay fees to
 		// the seller for the funding they provide". It is built from what is on the wire only,
 		// as the buyer builds its own: the request, the feerate of `splice_init`, and what
-		// `splice_ack` will say we add (positive, as just checked). It moves no balance yet.
+		// `splice_ack` will say we add (positive, as just checked). For types 0 and 130 its
+		// fee moves inside the splice (`fee_shift_msat`, in `FundingScope::for_splice`); for
+		// type 128 it moves no balance here.
 		let liquidity_purchase = match LiquidityPurchase::new(
 			false,
 			request.clone(),
@@ -16396,7 +16399,8 @@ where
 				// two contributions, so that those can take the fee into account; it stays a
 				// local until it is returned with the new funding, so an answer that fails a
 				// later check (the contributions, or `will_fund`'s signature) leaves no record.
-				// It moves no balance yet.
+				// For types 0 and 130 its fee moves inside the splice (`fee_shift_msat`, in
+				// `FundingScope::for_splice`); for type 128 it moves no balance here.
 				//
 				// It can't fail here: our request's amount was bound by the rate's range when
 				// the request was made (`with_funding_request`), and the amount added by it just

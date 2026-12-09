@@ -1549,9 +1549,15 @@ impl FundingContribution {
 	/// smaller of the amount requested and the amount added, so more costs no more.
 	///
 	/// Only a contribution built with [`FundingTemplate::fee_only`] or
-	/// [`FundingTemplate::nothing`] can carry a request: a seller refuses a buyer that adds
-	/// inputs or outputs of its own, whatever the payment type (Blocknil patch, bLIP-36 G4b:
-	/// for good, a written divergence from liquidity ads' "Otherwise: MUST send `will_fund`").
+	/// [`FundingTemplate::nothing`] can carry a request. A seller of ours refuses a buyer that
+	/// adds value of its own (inputs), whatever the payment type (Blocknil patch, bLIP-36 G4b;
+	/// Esra, 2026-12-08 (128, 130) and 2026-12-09 (type 0): permanent; a written divergence
+	/// from liquidity ads' "Otherwise: MUST send `will_fund`"). A contribution with outputs of
+	/// its own is refused here too, though a seller of ours sells to a buyer that splices out:
+	/// that is this function's own rule for our buyer side, not a divergence from a spec.
+	///
+	/// The request's rate must be one the seller advertises, and so must its payment type: a
+	/// seller rejects a request for a rate or a payment type it doesn't offer.
 	///
 	/// The request may be paid with `from_future_htlc` ([`PaymentDetails::FromFutureHtlc`],
 	/// type 128), whose fee the seller takes from the payments it relays afterwards, or

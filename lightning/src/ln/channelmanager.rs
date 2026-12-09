@@ -7447,10 +7447,10 @@ impl<
 	/// Blocknil patch (bLIP-36 6/6): while a splice of ours that asked for funds is pending
 	/// (negotiated, and not locked by both sides), every other contribution is refused with
 	/// [`NegotiationFailed`]: a replacement of a purchase is never made (bLIP-36 G5 refuses one
-	/// on either side, with or without its request). The reason is [`CannotInitiateRbf`]; a fee-only contribution handed in
-	/// while the peer is disconnected still gets [`PeerDisconnected`], and a channel that is
-	/// shutting down [`ChannelClosing`]. Build a new contribution once the purchase has
-	/// locked.
+	/// on either side, with or without its request). The reason is [`CannotInitiateRbf`]; a
+	/// fee-only contribution handed in while the peer is disconnected still gets
+	/// [`PeerDisconnected`], and a channel that is shutting down [`ChannelClosing`]. Build a
+	/// new contribution once the purchase has locked.
 	///
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing
@@ -7618,8 +7618,9 @@ impl<
 	/// from the payments relayed once the funds are added, which is the caller's to do. With
 	/// types 0 and 130 (Blocknil patch, bLIP-36 G4b) the fee moves from the counterparty's
 	/// channel balance to ours inside the splice, and the splice is refused here if the
-	/// counterparty's balance can't pay it and keep its reserve. The caller also decides whether the request is one to accept at all (the amount,
-	/// the feerate's ceiling, the payments it names).
+	/// counterparty's balance can't pay it and keep its reserve. The caller also decides whether
+	/// the request is one to accept at all (the amount, the feerate's ceiling, the payments it
+	/// names).
 	///
 	/// **The caller bounds the counterparty's feerate.** The contribution's `max_feerate` is
 	/// the only bound applied here to what we pay on chain for our part, and it is the
@@ -7667,9 +7668,10 @@ impl<
 	/// 4. the contribution's value is not above zero, or is outside the rate's minimum and
 	///    maximum funding amounts;
 	/// 5. the counterparty adds value of its own to the splice (it may add the shared input
-	///    only; an input of its own sent later aborts the splice), whatever the payment type:
-	///    a written divergence from liquidity ads' "Otherwise: MUST send `will_fund`", kept
-	///    for good (Blocknil patch, bLIP-36 G4b);
+	///    only; an input of its own sent later aborts the splice), whatever the payment type
+	///    (Blocknil patch, bLIP-36 G4b; Esra, 2026-12-08 (128, 130) and 2026-12-09 (type 0):
+	///    permanent; a written divergence from liquidity ads' "Otherwise: MUST send
+	///    `will_fund`");
 	/// 6. the counterparty's feerate is below the contribution's, or so far above its maximum
 	///    that our fee would pass the contribution's estimate;
 	/// 7. as for any splice: a contribution of ours is queued, the contribution was built for
