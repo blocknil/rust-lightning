@@ -7614,9 +7614,11 @@ impl<
 	/// splice goes on as any other: [`Event::FundingTransactionReadyForSigning`] follows, and a
 	/// failure is reported with [`Event::SpliceNegotiationFailed`].
 	///
-	/// What the counterparty pays is not checked or collected here: with payment type 128 the
-	/// fee is taken from the payments relayed once the funds are added, which is the caller's
-	/// to do. The caller also decides whether the request is one to accept at all (the amount,
+	/// With payment type 128 what the counterparty pays is not collected here: the fee is taken
+	/// from the payments relayed once the funds are added, which is the caller's to do. With
+	/// types 0 and 130 (Blocknil patch, bLIP-36 G4b) the fee moves from the counterparty's
+	/// channel balance to ours inside the splice, and the splice is refused here if the
+	/// counterparty's balance can't pay it and keep its reserve. The caller also decides whether the request is one to accept at all (the amount,
 	/// the feerate's ceiling, the payments it names).
 	///
 	/// **The caller bounds the counterparty's feerate.** The contribution's `max_feerate` is
@@ -7660,13 +7662,14 @@ impl<
 	///    one), or the counterparty has made another since;
 	/// 2. the request's rate is not one of the rates set with
 	///    [`ChannelManager::set_will_fund_rates`], field for field;
-	/// 3. its payment type is not among those rates' payment types, or is not known, or is
-	///    one that pays the fee inside the funding transaction (types 0 and 130), which are
-	///    not sold yet, advertised or not: only type 128 is;
+	/// 3. its payment type is not among those rates' payment types, or is not known (types 0,
+	///    128 and 130 are known, and sold when advertised: Blocknil patch, bLIP-36 G4b);
 	/// 4. the contribution's value is not above zero, or is outside the rate's minimum and
 	///    maximum funding amounts;
 	/// 5. the counterparty adds value of its own to the splice (it may add the shared input
-	///    only; an input of its own sent later aborts the splice);
+	///    only; an input of its own sent later aborts the splice), whatever the payment type:
+	///    a written divergence from liquidity ads' "Otherwise: MUST send `will_fund`", kept
+	///    for good (Blocknil patch, bLIP-36 G4b);
 	/// 6. the counterparty's feerate is below the contribution's, or so far above its maximum
 	///    that our fee would pass the contribution's estimate;
 	/// 7. as for any splice: a contribution of ours is queued, the contribution was built for
