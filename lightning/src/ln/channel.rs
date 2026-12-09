@@ -15604,34 +15604,17 @@ where
 				request.payment_details.payment_type(),
 			);
 		}
-		// Of the types we know, only 128 (`from_future_htlc`), whose fee the caller takes from
-		// the payments it relays afterwards, is sold. Types 0 and 130 have the fee paid inside
-		// the funding transaction, from the buyer's balance, and nothing here moves it: signing
-		// `will_fund` for them would give the funds for nothing (and a buyer that follows the
-		// spec would count the fee in, so the first `commitment_signed` would not verify).
-		// Refused, though advertised, until stage G (G1-G7 take the fee inside the splice).
+		// Every type we know is sold when we advertise it. Type 128 (`from_future_htlc`) has its
+		// fee taken by the caller from the payments it relays afterwards. Types 0
+		// (`from_channel_balance`) and 130 (`from_channel_balance_for_future_htlc`) have it paid
+		// inside the splice, from the buyer's balance to ours, in the commitments of the new
+		// funding (`FundingScope::for_splice`, with the purchase record built below).
 		//
-		// Blocknil patch (bLIP-36 G4a): the fee of types 0 and 130 now moves in the splice
-		// (`FundingScope::for_splice`), but the refusal stands until G4b. Only a test lifts it,
-		// with a switch that exists in no build but the tests'.
-		#[cfg(test)]
-		let fee_from_channel_balance_sold =
-			crate::ln::liquidity_ads::test_switches::fee_from_channel_balance_sold();
-		#[cfg(not(test))]
-		let fee_from_channel_balance_sold = false;
-		let sold = match request.payment_details {
-			PaymentDetails::FromFutureHtlc { .. } => true,
-			PaymentDetails::FromChannelBalance
-			| PaymentDetails::FromChannelBalanceForFutureHtlc { .. } => fee_from_channel_balance_sold,
-			PaymentDetails::Unknown { .. } => false,
-		};
-		if !sold {
-			refuse!(
-				"Channel {} funding request names a payment type ({}) that is not sold yet",
-				channel_id,
-				request.payment_details.payment_type(),
-			);
-		}
+		// Blocknil patch (bLIP-36 G4b): types 0 and 130 were refused here, though advertised,
+		// until the fee moved inside the splice (G4a); the refusal is lifted. Liquidity ads
+		// (lightning/bolts#1153): for a rate it offers, the seller "MUST send `will_fund`". A
+		// type a provider doesn't sell (ours doesn't sell type 0) is one it doesn't advertise,
+		// refused by 3. above.
 
 		// 4. Liquidity ads: a seller that is paid for its funds MUST fund more than zero. And
 		// the amount is one the rate is offered for. The sign is checked before any amount is
@@ -15645,10 +15628,14 @@ where
 		// adds an input, and an input that isn't ours makes this a splice we wait
 		// confirmations for, while the payment the funds are bought for times out.
 		//
-		// A MUST not met: bLIP-36 has the seller answer a valid request with
-		// `provide_funding` (line 163, through line 187), whatever the buyer adds. Kept until
-		// stage G (Esra, 2026-12-08, stage F design §10 R): a buyer with coins to add can pay
-		// with payment type 130 then.
+		// A MUST not met, for good: liquidity ads (lightning/bolts#1153) has the seller send
+		// `will_fund` for a rate it offers ("Otherwise: MUST send `will_fund`"), and bLIP-36
+		// has it answer a valid request with `provide_funding` (line 163, through line 187),
+		// whatever the buyer adds. Blocknil patch (bLIP-36 G4b): this refusal is permanent,
+		// for payment types 128 and 130 alike (Esra, 2026-12-08, stage G design §13 item 7
+		// and §14 item 6), and so for type 0, which is refused by the same check. A buyer
+		// that pays from its channel balance (types 0 and 130) does so with a fee-only
+		// contribution: it adds no input.
 		if msg.funding_contribution_satoshis > 0 {
 			refuse!(
 				"Channel {} funding request comes with a contribution of the buyer's own ({} sats)",

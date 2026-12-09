@@ -25052,17 +25052,32 @@ fn blip36_accept_refused_for_a_rate_not_offered() {
 #[test]
 fn blip36_accept_refused_for_a_payment_type_not_offered() {
 	// F3 refusal 3 (liquidity ads: MUST reject a payment type it doesn't support). The
-	// provider offers type 128 only; the request pays from the channel balance (type 0).
+	// provider offers type 128 only; the request pays from the channel balance (type 0), and,
+	// since G4b sells types 0 and 130 when advertised, with type 130: a remaining refusal.
+	use crate::ln::liquidity_ads::PaymentDetails;
+	let payment_hashes = vec![crate::types::payment::PaymentHash([7; 32])];
+	do_blip36_accept_refused_for_a_payment_type_not_offered(PaymentDetails::FromChannelBalance);
+	do_blip36_accept_refused_for_a_payment_type_not_offered(
+		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes },
+	);
+}
+
+#[cfg(test)]
+fn do_blip36_accept_refused_for_a_payment_type_not_offered(
+	payment_details: crate::ln::liquidity_ads::PaymentDetails,
+) {
 	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
 	let mut request = blip36_request_funds();
-	request.payment_details = crate::ln::liquidity_ads::PaymentDetails::FromChannelBalance;
+	let payment_type = payment_details.payment_type();
+	request.payment_details = payment_details;
 	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
 
 	let feerate = blip36_floor_feerate();
 	let value = Amount::from_sat(50_000);
 	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
-	let reason =
-		format!("Channel {channel_id} funding request names a payment type (0) we don't offer");
+	let reason = format!(
+		"Channel {channel_id} funding request names a payment type ({payment_type}) we don't offer"
+	);
 	blip36_assert_accept_refused(
 		provider,
 		wallet,
@@ -25184,15 +25199,34 @@ fn do_blip36_accept_refused_outside_the_rates_range(value_sat: u64) {
 fn blip36_accept_refused_for_a_buyer_that_adds_value() {
 	// F3 refusal 5. The buyer splices 20,000 sats of its own in with its request. A buyer who
 	// adds value adds a coin, and a splice with a coin that isn't the provider's waits for the
-	// provider's inbound depth while the payment the funds are for times out. (bLIP-36 has
-	// the seller answer such a request; not met until stage G.)
-	blip36_seller_network!(nodes, provider, wallet, channel_id, blip36_funding_rate());
+	// provider's inbound depth while the payment the funds are for times out. (Liquidity ads
+	// and bLIP-36 have the seller answer such a request: a MUST not met, for good, for types
+	// 128 and 130 alike; Esra, 2026-12-08, stage G design §14 item 6.) G4b runs it with type
+	// 130 too, now sold, on a provider that advertises every type: a remaining refusal.
+	for payment_type in [128, 130] {
+		do_blip36_accept_refused_for_a_buyer_that_adds_value(payment_type);
+	}
+}
+
+#[cfg(test)]
+fn do_blip36_accept_refused_for_a_buyer_that_adds_value(payment_type: u8) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	blip36_set_will_fund_rates_to(provider, wallet, blip36_will_fund_rates_of_every_payment_type());
+	let channel_id = blip36_open_channel(&nodes);
 	let wallet_id = wallet.node.get_our_node_id();
 	let _wallet_contribution =
 		do_initiate_splice_in(wallet, provider, channel_id, Amount::from_sat(20_000));
 	let (_, mut splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
 	assert!(splice_init.funding_contribution_satoshis > 0);
-	splice_init.request_funding = Some(blip36_request_funds());
+	let request = blip36_g4a_request(payment_type, 50_000, blip36_funding_rate(), 1);
+	if payment_type == 128 {
+		assert_eq!(request, blip36_request_funds());
+	}
+	splice_init.request_funding = Some(request);
 	provider.node.handle_splice_init(wallet_id, &splice_init);
 	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
 
@@ -25600,25 +25634,25 @@ fn blip36_will_fund_rates_of_every_payment_type() -> crate::ln::liquidity_ads::W
 }
 
 #[test]
-fn blip36_accept_refused_for_a_payment_type_not_sold_yet() {
-	// F3 refusal 3, from its review (M1). Types 0 and 130 have the fee paid inside the funding
-	// transaction, which nothing does before stage G: a request that pays with one of them is
-	// refused though the provider advertises it, where signing `will_fund` would give the
-	// funds for nothing. With the same rates a request that pays with type 128 is accepted.
+fn blip36_accept_sells_every_payment_type_it_offers() {
+	// F3 refusal 3, from its review (M1), turned round by G4b: a test of the new behaviour.
+	// Before G4b, types 0 and 130, whose fee is paid inside the funding transaction, were
+	// refused though the provider advertised them ("not sold yet"), and only type 128 was
+	// accepted. Since G4b the fee of types 0 and 130 moves inside the splice, and a request
+	// that pays with any of the three is accepted when the provider advertises it (liquidity
+	// ads: for a rate it offers, the seller "MUST send `will_fund`"). The refusal of a type
+	// not advertised stands: `blip36_accept_refused_for_a_payment_type_not_offered`.
 	use crate::ln::liquidity_ads::PaymentDetails;
 	let payment_hashes = vec![crate::types::payment::PaymentHash([7; 32])];
-	do_blip36_accept_by_payment_type(PaymentDetails::FromChannelBalance, false);
-	do_blip36_accept_by_payment_type(
-		PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes: payment_hashes.clone() },
-		false,
-	);
-	do_blip36_accept_by_payment_type(PaymentDetails::FromFutureHtlc { payment_hashes }, true);
+	do_blip36_accept_by_payment_type(PaymentDetails::FromChannelBalance);
+	do_blip36_accept_by_payment_type(PaymentDetails::FromChannelBalanceForFutureHtlc {
+		payment_hashes: payment_hashes.clone(),
+	});
+	do_blip36_accept_by_payment_type(PaymentDetails::FromFutureHtlc { payment_hashes });
 }
 
 #[cfg(test)]
-fn do_blip36_accept_by_payment_type(
-	payment_details: crate::ln::liquidity_ads::PaymentDetails, sold: bool,
-) {
+fn do_blip36_accept_by_payment_type(payment_details: crate::ln::liquidity_ads::PaymentDetails) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -25628,29 +25662,17 @@ fn do_blip36_accept_by_payment_type(
 	let channel_id = blip36_open_channel(&nodes);
 
 	let mut request = blip36_request_funds();
-	let payment_type = payment_details.payment_type();
 	request.payment_details = payment_details;
-	let (_, _, request_id) = blip36_funding_requested(provider, wallet, channel_id, request);
+	let (_, _, request_id) =
+		blip36_funding_requested(provider, wallet, channel_id, request.clone());
 
 	let feerate = blip36_floor_feerate();
 	let value = Amount::from_sat(50_000);
 	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
-	if sold {
-		blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
-	} else {
-		let reason = format!(
-			"Channel {channel_id} funding request names a payment type ({payment_type}) that is not sold yet"
-		);
-		blip36_assert_accept_refused(
-			provider,
-			wallet,
-			channel_id,
-			request_id,
-			contribution,
-			&reason,
-			Some(request_id),
-		);
-	}
+	blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
+	// The provider's record of what it sold names the type it was asked to be paid with.
+	let record = blip36_purchase_record(provider, wallet, channel_id).unwrap();
+	assert_eq!(record.request(), &request);
 }
 
 /// The wallet asks for funds on a fee-only splice whose feerate is `times` the floor, and the
@@ -27461,7 +27483,8 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 	// F6. A request is added to a fee-only contribution or to one of nothing, and to no
 	// other; it pays with type 128 and names 1 to 16 different payment hashes; its amount is
 	// within the rate's range; the least amount accepted is 1 to the amount requested. One
-	// unit either side of each bound.
+	// unit either side of each bound. G4b: a fee-only contribution may also pay with type 0 or
+	// 130; one of nothing still may not (it was "128 only" for both before G4b).
 	use crate::ln::funding::MAX_FUNDING_REQUEST_PAYMENT_HASHES;
 	use crate::ln::liquidity_ads::PaymentDetails;
 	use crate::types::payment::PaymentHash;
@@ -27505,15 +27528,23 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 	let splice_in = funding_template()
 		.splice_in_sync(Amount::from_sat(20_000), feerate, FeeRate::MAX, &coins)
 		.unwrap();
-	refused(splice_in.with_funding_request(request.clone(), 50_000), "an input");
+	refused(splice_in.clone().with_funding_request(request.clone(), 50_000), "an input");
 	let outputs = vec![TxOut {
 		value: Amount::from_sat(1_000),
 		script_pubkey: wallet.wallet_source.get_change_script().unwrap(),
 	}];
 	let splice_out = funding_template().splice_out(outputs, feerate, FeeRate::MAX).unwrap();
-	refused(splice_out.with_funding_request(request.clone(), 50_000), "an output");
+	refused(splice_out.clone().with_funding_request(request.clone(), 50_000), "an output");
+	// G4b: the same for a request paid from the channel balance, types 0 and 130, now asked
+	// for: a buyer with coins (or outputs) of its own is refused for good, whatever the type.
+	for payment_type in [0, 130] {
+		let other_type = blip36_g4a_request(payment_type, 50_000, blip36_funding_rate(), 1);
+		refused(splice_in.clone().with_funding_request(other_type.clone(), 50_000), "an input");
+		refused(splice_out.clone().with_funding_request(other_type, 50_000), "an output");
+	}
 
-	// The payment type: 128 only.
+	// The payment type. Since G4b: types 0 and 130 on a fee-only contribution, not on one of
+	// nothing (a buyer that adds nothing pays with type 128); a type we don't know on neither.
 	let payment_hashes = vec![PaymentHash([7; 32])];
 	for payment_details in [
 		PaymentDetails::FromChannelBalance,
@@ -27522,8 +27553,13 @@ fn blip36_with_funding_request_refusals_and_bounds() {
 		let mut other_type = request.clone();
 		other_type.payment_details = payment_details;
 		refused(nothing().with_funding_request(other_type.clone(), 50_000), "payment type");
-		refused(fee_only().with_funding_request(other_type, 50_000), "payment type");
+		let with = fee_only().with_funding_request(other_type.clone(), 50_000).unwrap();
+		assert_eq!(with.funding_request(), Some(&other_type));
 	}
+	let mut unknown_type = request.clone();
+	unknown_type.payment_details = PaymentDetails::Unknown { payment_type: 129, data: Vec::new() };
+	refused(nothing().with_funding_request(unknown_type.clone(), 50_000), "unknown type");
+	refused(fee_only().with_funding_request(unknown_type, 50_000), "unknown type");
 
 	// The payment hashes: none, 1, 16, 17, and one named twice.
 	assert_eq!(MAX_FUNDING_REQUEST_PAYMENT_HASHES, 16);
@@ -31036,6 +31072,22 @@ macro_rules! blip36_g2_restart_both {
 	($nodes: ident, $channel_id: ident, $provider_persister: ident, $provider_chain_monitor: ident,
 	 $provider_reload: ident, $wallet_persister: ident, $wallet_chain_monitor: ident,
 	 $wallet_reload: ident) => {
+		blip36_g2_restart_both!(
+			$nodes,
+			$channel_id,
+			$provider_persister,
+			$provider_chain_monitor,
+			$provider_reload,
+			$wallet_persister,
+			$wallet_chain_monitor,
+			$wallet_reload,
+			blip36_will_fund_rates(blip36_funding_rate())
+		);
+	};
+	// The provider gets `$rates` again after its restart.
+	($nodes: ident, $channel_id: ident, $provider_persister: ident, $provider_chain_monitor: ident,
+	 $provider_reload: ident, $wallet_persister: ident, $wallet_chain_monitor: ident,
+	 $wallet_reload: ident, $rates: expr) => {
 		let provider_ser = $nodes[0].node.encode();
 		let provider_monitor = get_monitor!($nodes[0], $channel_id).encode();
 		let wallet_ser = $nodes[1].node.encode();
@@ -31052,7 +31104,7 @@ macro_rules! blip36_g2_restart_both {
 			$provider_chain_monitor,
 			$provider_reload
 		);
-		$nodes[0].node.set_will_fund_rates(Some(blip36_will_fund_rates(blip36_funding_rate())));
+		$nodes[0].node.set_will_fund_rates(Some($rates));
 		reload_node!(
 			$nodes[1],
 			&wallet_ser,
@@ -31071,6 +31123,19 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 	// exchanged and each record moves onto its side's candidate. Both restart again before the
 	// lock: the candidate still carries the record on both sides. It locks: the pending splice
 	// goes, and the records with it, also after a third restart.
+	//
+	// G4b: again with type 130, through the real API, where the fee moves inside the splice:
+	// after each restart, the funding of the round (awaiting signatures) and then of the
+	// candidate (between `tx_signatures` and the lock) still carries it on both sides, and the
+	// splice locks with exact balances. With type 128 those balances move by the contributions
+	// only. Payments flow at the end.
+	for payment_type in [128, 130] {
+		do_blip36_g2_records_kept_across_restarts_to_the_lock(payment_type);
+	}
+}
+
+#[cfg(test)]
+fn do_blip36_g2_records_kept_across_restarts_to_the_lock(payment_type: u8) {
 	use Blip36SpliceStage::{BeingSigned, Funding, Negotiated};
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
@@ -31085,14 +31150,24 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 	let (provider_reload_3, wallet_reload_3);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-	let channel_id = blip36_g2_network(&nodes);
+	let channel_id = blip36_g5_network(&nodes, payment_type);
+	let provider_balance = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
+	let wallet_balance = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
 
-	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
 	let _signing_event = get_event!(nodes[1], Event::FundingTransactionReadyForSigning);
 	let seller_record = blip36_purchase_record(&nodes[0], &nodes[1], channel_id).unwrap();
 	let buyer_record = blip36_purchase_record(&nodes[1], &nodes[0], channel_id).unwrap();
 	assert!(!seller_record.is_buyer() && buyer_record.is_buyer());
-	assert_eq!(seller_record.request().payment_details.payment_type(), 128);
+	assert_eq!(seller_record.request().payment_details.payment_type(), payment_type as u64);
+	// Each side's balance in the new funding: the contributions, and the fee of type 130.
+	let fee = blip36_g5_fee_moved_sat(payment_type);
+	assert_eq!(seller_record.fee_shift_msat(), fee as i64 * 1000);
+	assert_eq!(buyer_record.fee_shift_msat(), -(fee as i64) * 1000);
+	let share = handshake.wallet_contribution.estimated_fee().to_sat();
+	let added = handshake.splice_ack.funding_contribution_satoshis as u64;
+	let provider_new = provider_balance + (added + fee) * 1000;
+	let wallet_new = wallet_balance - (share + fee) * 1000;
 	let provider_before = blip36_being_signed(&nodes[0]).unwrap();
 	let wallet_before = blip36_being_signed(&nodes[1]).unwrap();
 	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
@@ -31108,7 +31183,8 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 		provider_reload,
 		wallet_persister,
 		wallet_chain_monitor,
-		wallet_reload
+		wallet_reload,
+		blip36_g5_rates(payment_type)
 	);
 	assert_eq!(
 		blip36_purchase_record(&nodes[0], &nodes[1], channel_id),
@@ -31120,6 +31196,14 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 	);
 	assert_eq!(blip36_being_signed(&nodes[0]), Some(provider_before.clone()));
 	assert_eq!(blip36_being_signed(&nodes[1]), Some(wallet_before.clone()));
+	assert_eq!(
+		blip36_g4a_pending_balances(&nodes[0], &nodes[1], channel_id),
+		(Some(provider_new), vec![])
+	);
+	assert_eq!(
+		blip36_g4a_pending_balances(&nodes[1], &nodes[0], channel_id),
+		(Some(wallet_new), vec![])
+	);
 	for node in [&nodes[0], &nodes[1]] {
 		assert_eq!(blip36_splice_stage(node, funding_txid), BeingSigned);
 	}
@@ -31150,13 +31234,24 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 		provider_reload_2,
 		wallet_persister_2,
 		wallet_chain_monitor_2,
-		wallet_reload_2
+		wallet_reload_2,
+		blip36_g5_rates(payment_type)
 	);
 	for (node, peer, record) in expected {
 		let (node, peer) = (&nodes[node], &nodes[peer]);
 		assert_eq!(blip36_purchase_record(node, peer, channel_id), None);
 		assert_eq!(blip36_candidate_records(node, peer, channel_id), vec![Some(record.clone())]);
 	}
+	assert_eq!(
+		blip36_g4a_pending_balances(&nodes[0], &nodes[1], channel_id),
+		(None, vec![provider_new])
+	);
+	assert_eq!(
+		blip36_g4a_pending_balances(&nodes[1], &nodes[0], channel_id),
+		(None, vec![wallet_new])
+	);
+	assert_eq!(blip36_balance_msat(&nodes[0], &nodes[1], channel_id), provider_balance);
+	assert_eq!(blip36_balance_msat(&nodes[1], &nodes[0], channel_id), wallet_balance);
 	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 	reconnect_args.send_announcement_sigs = (true, true);
 	reconnect_nodes(reconnect_args);
@@ -31172,6 +31267,8 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 		assert_eq!(blip36_purchase_record(node, peer, channel_id), None);
 		assert!(blip36_candidate_records(node, peer, channel_id).is_empty());
 	}
+	assert_eq!(blip36_balance_msat(&nodes[0], &nodes[1], channel_id), provider_new);
+	assert_eq!(blip36_balance_msat(&nodes[1], &nodes[0], channel_id), wallet_new);
 	blip36_g2_restart_both!(
 		nodes,
 		channel_id,
@@ -31180,7 +31277,8 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 		provider_reload_3,
 		wallet_persister_3,
 		wallet_chain_monitor_3,
-		wallet_reload_3
+		wallet_reload_3,
+		blip36_g5_rates(payment_type)
 	);
 	for (node, peer, _) in expected {
 		let (node, peer) = (&nodes[node], &nodes[peer]);
@@ -31191,6 +31289,8 @@ fn blip36_g2_records_kept_across_restarts_to_the_lock() {
 	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 	reconnect_args.send_announcement_sigs = (true, true);
 	reconnect_nodes(reconnect_args);
+	assert_eq!(blip36_balance_msat(&nodes[0], &nodes[1], channel_id), provider_new);
+	assert_eq!(blip36_balance_msat(&nodes[1], &nodes[0], channel_id), wallet_new);
 	blip36_assert_payments_flow(&nodes[0], &nodes[1]);
 }
 
@@ -31705,8 +31805,10 @@ fn do_blip36_g2_record_moves_onto_the_candidate(buyer: Blip36Buyer, signs_first:
 // Every test here runs on channels that would replace a splice if nothing else stopped them:
 // opened with confirmations (not zero-conf) and both splice depths at their default of 6, as
 // `blip36_g5_assert_channel_can_rbf` checks, so upstream's rule that a zero-conf channel never
-// replaces a splice does not hide the check. They use type 128, the only type sold before G4
-// moves the fee; G4b runs them again with type 130.
+// replaces a splice does not hide the check. They were built on type 128, the only type sold
+// before G4 moved the fee; G4b runs the refusals of `tx_init_rbf` on each side and the wait of a
+// contribution of ours again with type 130, sold through the real API, where the candidate also
+// carries the fee.
 
 /// The node's channel is one on which upstream's rules allow a replacement: it is not
 /// zero-conf, and neither splice depth is 0 (`FundedChannel::is_rbf_compatible`).
@@ -31726,6 +31828,52 @@ fn blip36_g5_refusal(channel_id: ChannelId) -> String {
 		"Rejecting RBF attempt: Channel {} has a pending splice that purchases funds, which is never replaced",
 		channel_id,
 	)
+}
+
+/// The rates of a G5 test's provider for a purchase paid with `payment_type`: 128 only (as
+/// [`blip36_g2_network`]'s) for type 128, every type for the others.
+#[cfg(test)]
+fn blip36_g5_rates(payment_type: u8) -> crate::ln::liquidity_ads::WillFundRates {
+	match payment_type {
+		128 => blip36_will_fund_rates(blip36_funding_rate()),
+		_ => blip36_g4a_rates(blip36_funding_rate()),
+	}
+}
+
+/// [`blip36_g2_network`], with the provider selling at [`blip36_g5_rates`].
+#[cfg(test)]
+fn blip36_g5_network<'a, 'b, 'c>(nodes: &Vec<Node<'a, 'b, 'c>>, payment_type: u8) -> ChannelId {
+	blip36_set_will_fund_rates_to(&nodes[0], &nodes[1], blip36_g5_rates(payment_type));
+	blip36_open_channel(nodes)
+}
+
+/// [`blip36_g2_purchase_awaiting_signatures`], paid with `payment_type`: the request is
+/// [`blip36_request_funds`] for type 128, and the same with the other type otherwise.
+#[cfg(test)]
+fn blip36_g5_purchase_awaiting_signatures<'a, 'b, 'c>(
+	nodes: &Vec<Node<'a, 'b, 'c>>, channel_id: ChannelId, payment_type: u8,
+) -> Blip36Handshake {
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let request = blip36_g4a_request(payment_type, 50_000, blip36_funding_rate(), 1);
+	if payment_type == 128 {
+		assert_eq!(request, blip36_request_funds());
+	}
+	let adds = Amount::from_sat(50_000);
+	let buyer = Blip36Buyer::FeeOnly;
+	let handshake =
+		blip36_purchase_answered_for(provider, wallet, channel_id, buyer, request, 50_000, adds);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	handshake
+}
+
+/// The liquidity fee a purchase of [`blip36_g5_purchase_awaiting_signatures`] moves inside the
+/// splice: none for type 128, [`BLIP36_G4A_FEE_SATS`] for types 0 and 130.
+#[cfg(test)]
+fn blip36_g5_fee_moved_sat(payment_type: u8) -> u64 {
+	match payment_type {
+		128 => 0,
+		_ => BLIP36_G4A_FEE_SATS,
+	}
 }
 
 /// `sender` makes the channel quiescent and sends `receiver` a `tx_init_rbf` written by hand, at
@@ -31813,15 +31961,25 @@ fn blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase() {
 	// it accepted (`tx_ack_rbf`): nothing on the seller's side said the candidate was a
 	// purchase. Its candidate and record are kept, and the purchase locks. Again with both
 	// nodes restarted after the signatures: the record is read from the stored candidate (G2).
-	for reload in [false, true] {
-		for request_tlv in [None, Some(5), Some(1339)] {
-			do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload, request_tlv);
+	// G4b: all of it again with type 130, whose candidate carries the fee, which the provider
+	// has once it locks.
+	for payment_type in [128, 130] {
+		for reload in [false, true] {
+			for request_tlv in [None, Some(5), Some(1339)] {
+				do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(
+					payment_type,
+					reload,
+					request_tlv,
+				);
+			}
 		}
 	}
 }
 
 #[cfg(test)]
-fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload: bool, request_tlv: Option<u64>) {
+fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(
+	payment_type: u8, reload: bool, request_tlv: Option<u64>,
+) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let (provider_persister, wallet_persister);
@@ -31829,16 +31987,19 @@ fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload: bool, request
 	let (provider_reload, wallet_reload);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-	let channel_id = blip36_g2_network(&nodes);
+	let channel_id = blip36_g5_network(&nodes, payment_type);
 	let prev_funding_txid = blip36_funding_txid(&nodes[0]);
 	let provider_balance_before = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
+	let fee = blip36_g5_fee_moved_sat(payment_type);
 
-	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
 	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
 	assert!(signed.provider_splice_locked.is_none() && signed.wallet_splice_locked.is_none());
 	let seller_record = blip36_candidate_records(&nodes[0], &nodes[1], channel_id);
 	assert!(seller_record[0].as_ref().is_some_and(|record| !record.is_buyer()));
-	assert_eq!(seller_record[0].as_ref().unwrap().request().payment_details.payment_type(), 128);
+	let record = seller_record[0].as_ref().unwrap();
+	assert_eq!(record.request().payment_details.payment_type(), payment_type as u64);
+	assert_eq!(record.fee_shift_msat(), fee as i64 * 1000);
 	if reload {
 		blip36_g2_restart_both!(
 			nodes,
@@ -31848,7 +32009,8 @@ fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload: bool, request
 			provider_reload,
 			wallet_persister,
 			wallet_chain_monitor,
-			wallet_reload
+			wallet_reload,
+			blip36_g5_rates(payment_type)
 		);
 		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 		reconnect_args.send_announcement_sigs = (true, true);
@@ -31877,7 +32039,8 @@ fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload: bool, request
 	assert_eq!(blip36_candidate_records(provider, wallet, channel_id), seller_record);
 	assert_eq!(blip36_purchase_record(provider, wallet, channel_id), None);
 
-	// The purchase locks, with the provider's coin in it.
+	// The purchase locks, with the provider's coin in it, and with the fee of a type-130
+	// purchase.
 	mine_transaction(provider, &signed.splice_tx);
 	mine_transaction(wallet, &signed.splice_tx);
 	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
@@ -31887,7 +32050,7 @@ fn do_blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase(reload: bool, request
 	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
 	assert_eq!(
 		blip36_balance_msat(provider, wallet, channel_id),
-		provider_balance_before + provider_added * 1_000
+		provider_balance_before + (provider_added + fee) * 1_000
 	);
 	assert!(blip36_candidate_records(provider, wallet, channel_id).is_empty());
 	blip36_assert_payments_flow(provider, wallet);
@@ -31900,15 +32063,25 @@ fn blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase() {
 	// buyer refused too, by its own request (bLIP-36 6/6), with another reason; G5's check comes
 	// first. The purchase then locks. Again with both nodes restarted after the signatures. The
 	// provider can't start this itself: `blip36_g5_seller_contribution_waits_for_the_lock`.
-	for reload in [false, true] {
-		for request_tlv in [None, Some(5), Some(1339)] {
-			do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload, request_tlv);
+	// G4b: all of it again with type 130, whose candidate carries the fee, which the wallet
+	// has paid once it locks.
+	for payment_type in [128, 130] {
+		for reload in [false, true] {
+			for request_tlv in [None, Some(5), Some(1339)] {
+				do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(
+					payment_type,
+					reload,
+					request_tlv,
+				);
+			}
 		}
 	}
 }
 
 #[cfg(test)]
-fn do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload: bool, request_tlv: Option<u64>) {
+fn do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(
+	payment_type: u8, reload: bool, request_tlv: Option<u64>,
+) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let (provider_persister, wallet_persister);
@@ -31916,14 +32089,18 @@ fn do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload: bool, request_
 	let (provider_reload, wallet_reload);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-	let channel_id = blip36_g2_network(&nodes);
+	let channel_id = blip36_g5_network(&nodes, payment_type);
 	let wallet_balance_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);
+	let fee = blip36_g5_fee_moved_sat(payment_type);
 
-	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
 	let wallet_fee = handshake.wallet_contribution.estimated_fee().to_sat();
 	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
 	let buyer_record = blip36_candidate_records(&nodes[1], &nodes[0], channel_id);
 	assert!(buyer_record[0].as_ref().is_some_and(|record| record.is_buyer()));
+	let record = buyer_record[0].as_ref().unwrap();
+	assert_eq!(record.request().payment_details.payment_type(), payment_type as u64);
+	assert_eq!(record.fee_shift_msat(), -(fee as i64) * 1000);
 	if reload {
 		blip36_g2_restart_both!(
 			nodes,
@@ -31933,7 +32110,8 @@ fn do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload: bool, request_
 			provider_reload,
 			wallet_persister,
 			wallet_chain_monitor,
-			wallet_reload
+			wallet_reload,
+			blip36_g5_rates(payment_type)
 		);
 		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 		reconnect_args.send_announcement_sigs = (true, true);
@@ -31968,7 +32146,7 @@ fn do_blip36_g5_buyer_refuses_tx_init_rbf_of_its_purchase(reload: bool, request_
 	assert_eq!(blip36_funding_txid(wallet), signed.splice_tx.compute_txid());
 	assert_eq!(
 		blip36_balance_msat(wallet, provider, channel_id),
-		wallet_balance_before - wallet_fee * 1_000
+		wallet_balance_before - (wallet_fee + fee) * 1_000
 	);
 	blip36_assert_payments_flow(provider, wallet);
 }
@@ -31983,12 +32161,15 @@ fn blip36_g5_seller_contribution_waits_for_the_lock() {
 	// offered an RBF feerate and both splice-ins went at once to replace the purchase. Once
 	// the purchase locks, the splice-in goes: the provider's `stfu`, then a `splice_init` (a
 	// new splice, not a `tx_init_rbf`). Again with both nodes restarted after the signatures.
-	do_blip36_g5_seller_contribution_waits_for_the_lock(false);
-	do_blip36_g5_seller_contribution_waits_for_the_lock(true);
+	// G4b: both again with type 130, which locks with its fee.
+	for payment_type in [128, 130] {
+		do_blip36_g5_seller_contribution_waits_for_the_lock(payment_type, false);
+		do_blip36_g5_seller_contribution_waits_for_the_lock(payment_type, true);
+	}
 }
 
 #[cfg(test)]
-fn do_blip36_g5_seller_contribution_waits_for_the_lock(reload: bool) {
+fn do_blip36_g5_seller_contribution_waits_for_the_lock(payment_type: u8, reload: bool) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let (provider_persister, wallet_persister);
@@ -31996,11 +32177,12 @@ fn do_blip36_g5_seller_contribution_waits_for_the_lock(reload: bool) {
 	let (provider_reload, wallet_reload);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-	let channel_id = blip36_g2_network(&nodes);
+	let channel_id = blip36_g5_network(&nodes, payment_type);
 	let provider_id = nodes[0].node.get_our_node_id();
 	let wallet_id = nodes[1].node.get_our_node_id();
+	let provider_balance_before = blip36_balance_msat(&nodes[0], &nodes[1], channel_id);
 
-	let handshake = blip36_g2_purchase_awaiting_signatures(&nodes, channel_id);
+	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
 	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
 	// The provider's coin in the purchase is spent: its wallet offers only its other coin.
 	let (purchase_coins, _) = handshake.provider_contribution.clone().unwrap().into_tx_parts();
@@ -32016,7 +32198,8 @@ fn do_blip36_g5_seller_contribution_waits_for_the_lock(reload: bool) {
 			provider_reload,
 			wallet_persister,
 			wallet_chain_monitor,
-			wallet_reload
+			wallet_reload,
+			blip36_g5_rates(payment_type)
 		);
 		let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
 		reconnect_args.send_announcement_sigs = (true, true);
@@ -32070,6 +32253,12 @@ fn do_blip36_g5_seller_contribution_waits_for_the_lock(reload: bool) {
 	mine_transaction(wallet, &signed.splice_tx);
 	let locked = lock_splice_after_blocks(provider, wallet, ANTI_REORG_DELAY - 1);
 	assert_eq!(blip36_funding_txid(provider), signed.splice_tx.compute_txid());
+	let provider_added = handshake.splice_ack.funding_contribution_satoshis as u64;
+	let fee = blip36_g5_fee_moved_sat(payment_type);
+	assert_eq!(
+		blip36_balance_msat(provider, wallet, channel_id),
+		provider_balance_before + (provider_added + fee) * 1_000
+	);
 	let stfu_provider = match locked.stfu {
 		Some(MessageSendEvent::SendStfu { node_id, msg }) => {
 			assert_eq!(node_id, wallet_id);
@@ -32245,9 +32434,9 @@ fn blip36_g5_buyer_without_a_record_refuses_by_its_request() {
 // bLIP-36 stage G, step G4a: the liquidity fee of types 0 (`from_channel_balance`) and 130
 // (`from_channel_balance_for_future_htlc`) moves inside the splice, from the buyer's balance to
 // the seller's, in the commitments of the new funding only; who owns what in the splice
-// transaction still follows the contributions (stage G design §3, §8). The seller still refuses
-// these types and the buyer can't ask for them: these tests lift that with
-// `liquidity_ads::test_switches`, which exists in test builds only. The provider is node 0 and
+// transaction still follows the contributions (stage G design §3, §8). Since G4b these types are
+// sold and asked for through the real API: these tests ran in G4a with a test switch that lifted
+// the standing refusal, and run without it now (G4b removed both). The provider is node 0 and
 // sells; the wallet is node 1 and buys.
 
 /// The rates of the G4a tests: `rate`, with every payment type advertised.
@@ -32409,7 +32598,6 @@ fn blip36_g4a_type_130_through_tx_complete() {
 	// both sides accept the transaction and verify each other's commitment, so both built the
 	// same commitments; the debug-only balance pairs move with the fee; the splice locks with
 	// exact balances.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let rate = blip36_funding_rate();
 	blip36_g4a_network!(
 		nodes,
@@ -32559,14 +32747,16 @@ fn blip36_g4a_type_130_through_tx_complete() {
 
 #[test]
 fn blip36_g4a_types_0_and_130_lock_with_exact_balances() {
-	// Test 2. Types 0 and 130 run to the lock with no block mined. The wallet ends with its
+	// Test 2. Types 0 and 130 run to the lock with no block mined, through the real API: since
+	// G4b the wallet asks with the type on a fee-only contribution and the provider sells it,
+	// with no test switch (G4a ran this with one). The wallet ends with its
 	// balance less its share of the on-chain fee and less the liquidity fee; the provider with
 	// its balance plus what it added and plus the fee. The fees are 669 sats for 50,000 at
 	// `blip36_funding_rate` (100 bp, 668 weight) and the floor feerate, 169 of mining fee and
 	// 500 of service fee: the same total as `liquidity_ads::tests::fees_fixed_table`'s row 11,
 	// which is 100,000 at 50 bp, not this request; and liquidity ads' worked example run as a
 	// splice, 3,543 sats (row 2: its 4,043 less the 500 of channel creation), at 2,500 sat/kw
-	// for 1,000,000 sats with the seller adding 1,100,000.
+	// for 1,000,000 sats with the seller adding 1,100,000. Then payments flow both ways.
 	for payment_type in [0, 130] {
 		do_blip36_g4a_lock_with_exact_balances(payment_type, false);
 	}
@@ -32576,7 +32766,6 @@ fn blip36_g4a_types_0_and_130_lock_with_exact_balances() {
 
 #[cfg(test)]
 fn do_blip36_g4a_lock_with_exact_balances(payment_type: u8, worked_example: bool) {
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	// Liquidity ads' example rate (`07-routing-gossip.md`, "Computing liquidity fees"), with a
 	// range that holds its amounts.
 	let rate = if worked_example {
@@ -32648,6 +32837,7 @@ fn do_blip36_g4a_lock_with_exact_balances(payment_type: u8, worked_example: bool
 		blip36_balance_msat(provider, wallet, channel_id),
 		provider_before + (added + fee) * 1000
 	);
+	blip36_assert_payments_flow(provider, wallet);
 }
 
 #[test]
@@ -32657,7 +32847,6 @@ fn blip36_g4a_type_130_with_htlcs_pending_both_ways() {
 	// balance until it resolves, so the new funding is the old one moved by the contributions
 	// and the fee. The HTLCs settle once the splice is signed and before it locks: both
 	// fundings move by the same amounts, the fee staying their difference. Then it locks.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let rate = blip36_funding_rate();
 	blip36_g4a_network!(
 		nodes,
@@ -32771,7 +32960,6 @@ fn blip36_g4a_buyer_one_sat_short_of_the_edge() {
 #[cfg(test)]
 fn do_blip36_g4a_buyer_at_the_edge(reserve: Blip36G4aReserve, edge: Blip36G4aEdge) {
 	use crate::ln::liquidity_ads::{can_buy, splice_reserve_sat};
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let share = BLIP36_FEE_ONLY_SATS;
 	let fee = BLIP36_G4A_FEE_SATS;
 	let requested = 50_000;
@@ -32802,16 +32990,20 @@ fn do_blip36_g4a_buyer_at_the_edge(reserve: Blip36G4aReserve, edge: Blip36G4aEdg
 	assert_eq!(wallet_before, wallet_sat * 1000);
 	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
 
-	// `can_buy` against LDK's edge (G3's `splice_balance_floor` is not on this base: the
-	// wallet's floor here is its balance, as it has no HTLC and doesn't pay the commitment fee).
-	// It takes the reserve of the channel's value plus the amount requested.
+	// `can_buy` against LDK's edge, from G3's `ChannelDetails::splice_balance_floor` as each
+	// node reports it (G4b; G4a compared it against figures built by hand, before G3 was on
+	// its base). The wallet's floor is its balance here, as it has no HTLC and doesn't pay
+	// the commitment fee, and the provider reports the same figure for it. `can_buy` takes
+	// the reserve of the channel's value plus the amount requested.
+	let wallet_floor = wallet.node.list_channels()[0].splice_balance_floor.unwrap();
+	let provider_floor = provider.node.list_channels()[0].splice_balance_floor.unwrap();
+	assert_eq!(wallet_floor.holder_msat, wallet_sat * 1000);
+	assert_eq!(provider_floor.counterparty_msat, wallet_floor.holder_msat);
 	let (wallet_dust, _, _, selected_for_wallet) =
 		liquidity_ads_reserve_view(wallet, provider, channel_id);
 	let can_buy_reserve =
 		splice_reserve_sat(100_000 + requested, wallet_dust, selected_for_wallet == 0).unwrap();
 	let can_buy_edge = share + fee + can_buy_reserve;
-	assert!(can_buy(can_buy_edge * 1000, fee, share, can_buy_reserve));
-	assert!(!can_buy((can_buy_edge - 1) * 1000, fee, share, can_buy_reserve));
 	if reserve == Blip36G4aReserve::OnePercent {
 		// Stricter by the difference of the two reserves: 1,500 against 1,498.
 		assert_eq!(can_buy_edge - edge_sat, can_buy_reserve - ldk_reserve);
@@ -32819,6 +33011,16 @@ fn do_blip36_g4a_buyer_at_the_edge(reserve: Blip36G4aReserve, edge: Blip36G4aEdg
 	} else {
 		assert_eq!(can_buy_edge, edge_sat);
 	}
+	// At LDK's edge `can_buy` agrees with LDK on the zero and dust-limit branches; on the 1%
+	// branch it says no, 2 sats short of its own edge. One sat under, it says no everywhere.
+	for floor in [wallet_floor.holder_msat, provider_floor.counterparty_msat] {
+		assert_eq!(
+			can_buy(floor, fee, share, can_buy_reserve),
+			edge == Blip36G4aEdge::Accepted && reserve != Blip36G4aReserve::OnePercent
+		);
+	}
+	assert!(can_buy(can_buy_edge * 1000, fee, share, can_buy_reserve));
+	assert!(!can_buy((can_buy_edge - 1) * 1000, fee, share, can_buy_reserve));
 
 	let request = blip36_g4a_request(130, requested, rate, 1);
 	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
@@ -32972,7 +33174,6 @@ fn blip36_g4a_seller_adds_more_than_requested() {
 	// A wallet whose balance keeps its reserve at 50,000 added but not at 1,000,000 (1% of the
 	// larger channel) aborts at `splice_ack` when told the larger amount; its seller, driven
 	// here by rewriting the amount, would have refused it at accept.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let rate = blip36_funding_rate();
 	{
 		blip36_g4a_network!(
@@ -33118,7 +33319,6 @@ fn blip36_g4a_reload_while_awaiting_signatures() {
 	// sign. The shifted funding and each side's record were written with the round; the
 	// provider's `commitment_signed` comes again at the reconnect, built from the same funding,
 	// and verifies; the splice completes with exact balances.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let (provider_persister, wallet_persister);
@@ -33217,7 +33417,6 @@ fn blip36_g4a_fee_mismatch_aborts_the_round_and_keeps_the_channel() {
 
 #[cfg(test)]
 fn do_blip36_g4a_fee_mismatch(reload: bool) {
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let _skew = crate::ln::liquidity_ads::test_switches::skew_buyer_fee(1);
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
@@ -33342,7 +33541,6 @@ fn blip36_g4a_one_sided_bad_commitment_signed_still_closes() {
 	// other side has committed the new funding with the fee to its monitor and sent its
 	// `tx_signatures`. The wallet, which found the provider's signature bad, drops the round
 	// and sends `tx_abort`; that closes the channel at the provider.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -33428,15 +33626,19 @@ fn blip36_g4a_one_sided_bad_commitment_signed_still_closes() {
 }
 
 #[test]
-fn blip36_g4a_buyer_that_adds_nothing_is_held_to_its_reserve() {
-	// Item 2 (design §8): the reserve check runs for a side whose balance the fee lowers, even
-	// when it contributes nothing. A wallet that adds nothing at all and pays with type 130
-	// (no seller of ours accepts that: `validate_splice_init` refuses a zero contribution but
-	// for type 128) is driven here: its `splice_init` reaches the provider as a fee-only one,
-	// the provider adds 10,000 sats, and its `splice_ack` reaches the wallet with the 50,000
-	// requested. The wallet's 2,000 sats less the 669 sat fee are under 1% of the new channel:
-	// it aborts at `splice_ack`, though its own contribution is zero.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
+fn blip36_g4b_buyer_that_adds_nothing_cannot_ask_for_types_0_and_130() {
+	// Was `blip36_g4a_buyer_that_adds_nothing_is_held_to_its_reserve`, turned by G4b into a
+	// test that a remaining refusal holds. In G4a a wallet that added nothing at all could ask
+	// for type 130 under the test switch, and was driven to `splice_ack`, where it aborted on
+	// its reserve. Since G4b it can't ask (design §8 item 4, stage F's F5): a contribution of
+	// nothing is that of a buyer with no balance to pay a fee from, and the seller refuses a
+	// splice that adds nothing unless it pays with type 128. So `with_funding_request`
+	// refuses types 0 and 130 on a contribution of nothing, on the wallet's own side, and
+	// nothing goes out: no `stfu`, no `splice_init`. The same wallet asks for type 128 on a
+	// contribution of nothing, and for 130 on a fee-only one, and nothing moved. (The reserve
+	// check for a side the fee lowers that contributes nothing, which that test reached
+	// through the wallet, is still checked for both sides on the function itself:
+	// `blip36_g4a_seller_holds_the_buyer_to_its_reserve_when_the_fee_moves`.)
 	let rate = blip36_funding_rate();
 	blip36_g4a_network!(
 		nodes,
@@ -33448,43 +33650,33 @@ fn blip36_g4a_buyer_that_adds_nothing_is_held_to_its_reserve() {
 		rate
 	);
 	let provider_id = provider.node.get_our_node_id();
-	let wallet_id = wallet.node.get_our_node_id();
 	let wallet_before = blip36_balance_msat(wallet, provider, channel_id);
-	let request = blip36_g4a_request(130, 50_000, rate, 1);
-	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
-	let wallet_contribution = funding_template
-		.nothing(blip36_floor_feerate())
-		.unwrap()
-		.with_funding_request(request.clone(), 10_000)
-		.unwrap();
-	wallet
-		.node
-		.funding_contributed(&channel_id, &provider_id, wallet_contribution.clone(), None)
-		.unwrap();
-	let (_, mut splice_init) = blip36_quiesce_to_splice_init(provider, wallet, channel_id, None);
-	assert_eq!(splice_init.funding_contribution_satoshis, 0);
-	splice_init.funding_contribution_satoshis = -(BLIP36_FEE_ONLY_SATS as i64);
-	provider.node.handle_splice_init(wallet_id, &splice_init);
-	let request_id = blip36_expect_funding_requested(provider, wallet, &splice_init);
-	let feerate = blip36_floor_feerate();
-	let value = Amount::from_sat(10_000);
-	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, feerate);
-	let mut splice_ack =
-		blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
-	splice_ack.funding_contribution_satoshis = 50_000;
+	let provider_before = blip36_balance_msat(provider, wallet, channel_id);
+	let template = || wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
+	for payment_type in [0, 130] {
+		let request = blip36_g4a_request(payment_type, 50_000, rate, 1);
+		let nothing = template().nothing(blip36_floor_feerate()).unwrap();
+		assert!(nothing.adds_nothing());
+		assert!(matches!(
+			nothing.with_funding_request(request.clone(), 10_000),
+			Err(FundingContributionError::InvalidFundingRequest)
+		));
+		let fee_only = template().fee_only(blip36_floor_feerate(), FeeRate::MAX).unwrap();
+		assert!(fee_only.with_funding_request(request, 10_000).is_ok());
+	}
+	let request = blip36_g4a_request(128, 50_000, rate, 1);
+	let nothing = template().nothing(blip36_floor_feerate()).unwrap();
+	assert!(nothing.with_funding_request(request, 10_000).is_ok());
 
-	wallet.node.handle_splice_ack(provider_id, &splice_ack);
-	let tx_abort = get_event_msg!(wallet, MessageSendEvent::SendTxAbort, provider_id);
-	let abort_reason = tx_abort_data(&tx_abort);
-	// 2,000 less 669 is 1,331 sats, under 1% of 150,000.
-	let why = "Our post-splice channel balance 0.00001331 BTC is smaller than their selected v2 reserve 0.00001500 BTC";
-	assert!(abort_reason.contains(why), "{abort_reason}");
-	let reason =
-		NegotiationFailureReason::NegotiationError { msg: format!("Abort: {abort_reason}") };
-	blip36_expect_fee_only_failed(wallet, &channel_id, &wallet_contribution, reason);
-	blip36_provider_echoes_tx_abort(provider, wallet, &tx_abort, true);
+	// Nothing was handed in: nothing went out, and nothing moved.
+	for (node, peer) in [(provider, wallet), (wallet, provider)] {
+		assert!(node.node.get_and_clear_pending_msg_events().is_empty());
+		assert!(node.node.get_and_clear_pending_events().is_empty());
+		assert_eq!(blip36_quiescence(node, peer, &channel_id), ChannelQuiescence::NotQuiescent);
+		assert!(node.node.list_channels()[0].splice_details.is_none());
+	}
 	assert_eq!(blip36_balance_msat(wallet, provider, channel_id), wallet_before);
-	assert!(wallet.node.list_channels()[0].splice_details.is_none());
+	assert_eq!(blip36_balance_msat(provider, wallet, channel_id), provider_before);
 	blip36_assert_payments_flow(provider, wallet);
 }
 
@@ -33497,7 +33689,6 @@ fn blip36_g4a_seller_aborts_a_buyer_that_underpays_its_share() {
 	// more than its part allows. The provider aborts. Had the provider counted the 669 sat fee
 	// in its own part, the wallet's part would be 669 sats less, and the output plus the fee
 	// share (546 + 173 or so) would fit in the 152 + 669 the wallet is left with.
-	let _sold = crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal();
 	let rate = blip36_funding_rate();
 	blip36_g4a_network!(
 		nodes,
@@ -33638,12 +33829,13 @@ fn blip36_g4a_seller_holds_the_buyer_to_its_reserve_when_the_fee_moves() {
 }
 
 #[test]
-fn blip36_g4a_test_switch_lets_the_buyer_ask_for_types_0_and_130() {
-	// The test switch, as the buyer sees it: off, a request paid with type 0 or 130 is refused
-	// (the standing refusal, as `blip36_with_funding_request_refusals_and_bounds` shows); on,
-	// both are taken, and type 130's payment hashes are held to type 128's rules. Dropping the
-	// guard turns it off again, and dropping a nested one leaves it on.
-	use crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal;
+fn blip36_g4b_buyer_asks_for_types_0_and_130_on_a_fee_only_contribution() {
+	// Was `blip36_g4a_test_switch_lets_the_buyer_ask_for_types_0_and_130`, turned by G4b into
+	// a test of the new behaviour. In G4a a request paid with type 0 or 130 was refused unless
+	// a test switch was on; the switch is gone with the refusal. A fee-only contribution now
+	// takes a request paid with type 0, 128 or 130, and type 130's payment hashes are held to
+	// type 128's rules: 1 or more, none named twice. bLIP-36: a buyer with enough channel
+	// balance "MUST send `splice_init` using `from_channel_balance_for_future_htlc`".
 	let rate = blip36_funding_rate();
 	blip36_g4a_network!(
 		nodes,
@@ -33663,30 +33855,19 @@ fn blip36_g4a_test_switch_lets_the_buyer_ask_for_types_0_and_130() {
 		let request = blip36_g4a_request(payment_type, 50_000, rate, hashes);
 		fee_only().with_funding_request(request, 50_000).is_ok()
 	};
-	assert!(!asks(0, 0));
-	assert!(!asks(130, 1));
+	assert!(asks(0, 0));
 	assert!(asks(128, 1));
+	assert!(asks(130, 1));
+	assert!(asks(130, 2));
+	assert!(!asks(130, 0));
+	let mut request = blip36_g4a_request(130, 50_000, rate, 1);
+	if let crate::ln::liquidity_ads::PaymentDetails::FromChannelBalanceForFutureHtlc {
+		payment_hashes,
+	} = &mut request.payment_details
 	{
-		let _sold = lift_fee_from_channel_balance_refusal();
-		assert!(asks(0, 0));
-		assert!(asks(130, 1));
-		assert!(asks(130, 2));
-		assert!(!asks(130, 0));
-		let mut request = blip36_g4a_request(130, 50_000, rate, 1);
-		if let crate::ln::liquidity_ads::PaymentDetails::FromChannelBalanceForFutureHtlc {
-			payment_hashes,
-		} = &mut request.payment_details
-		{
-			payment_hashes.push(payment_hashes[0]);
-		}
-		assert!(fee_only().with_funding_request(request, 50_000).is_err());
-		// A guard nested in another puts back the switch as it found it: still on.
-		drop(lift_fee_from_channel_balance_refusal());
-		assert!(asks(0, 0));
-		assert!(asks(130, 1));
+		payment_hashes.push(payment_hashes[0]);
 	}
-	assert!(!asks(0, 0));
-	assert!(!asks(130, 1));
+	assert!(fee_only().with_funding_request(request, 50_000).is_err());
 }
 
 // bLIP-36: an invalid first `commitment_signed` in a round that buys funds. Such a

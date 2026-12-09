@@ -727,8 +727,6 @@ fn run_kill_cell(cell: KillCell) -> (Outcome, bool) {
 		Round::Purchase { payment_type, .. } => Some(payment_type),
 		Round::PlainSplice => None,
 	};
-	let _sold = (payment_type == Some(130))
-		.then(crate::ln::liquidity_ads::test_switches::lift_fee_from_channel_balance_refusal);
 	let (x, y) = (cell.killed, peer(cell.killed));
 
 	let chanmon_cfgs = create_chanmon_cfgs(2);

@@ -804,13 +804,12 @@ pub fn splice_reserve_sat(
 
 /// Blocknil patch (bLIP-36 G4a): switches for tests only, never built outside `cfg(test)`.
 ///
-/// Types 0 and 130 have the liquidity fee move inside the splice (G4a), but are still refused
-/// by the seller at accept and can't be asked for by the buyer: that refusal is lifted only in
-/// a later step (G4b). [`lift_fee_from_channel_balance_refusal`] lifts it for the tests of the
-/// fee's move, on both sides. [`skew_buyer_fee`] puts the fee a buyer computes off from the
-/// seller's, so that the two sides sign different commitments.
+/// [`skew_buyer_fee`] puts the fee a buyer computes off from the seller's, so that the two sides
+/// sign different commitments. [`turn_off_stored_fee_check`] lets a test read a record whose
+/// stored fee differs from the one computed. (Blocknil patch, bLIP-36 G4b: the switch that
+/// lifted the refusal of types 0 and 130 for G4a's tests is gone with the refusal.)
 ///
-/// Both are thread-local: a test's nodes run on its thread, and no other test sees them. Each
+/// They are thread-local: a test's nodes run on its thread, and no other test sees them. Each
 /// returns a guard that puts back the value the switch had before it when dropped, so that
 /// guards may nest.
 #[cfg(test)]
@@ -818,7 +817,6 @@ pub(crate) mod test_switches {
 	use core::cell::Cell;
 
 	std::thread_local! {
-		static FEE_FROM_CHANNEL_BALANCE_SOLD: Cell<bool> = Cell::new(false);
 		static BUYER_FEE_SKEW_SAT: Cell<u64> = Cell::new(0);
 		static STORED_FEE_CHECK_OFF: Cell<bool> = Cell::new(false);
 	}
@@ -826,7 +824,6 @@ pub(crate) mod test_switches {
 	/// Puts back, when dropped, the value its switch had before it was set.
 	#[must_use]
 	pub(crate) enum Guard {
-		Sold(bool),
 		FeeSkew(u64),
 		StoredFeeCheckOff(bool),
 	}
@@ -834,25 +831,12 @@ pub(crate) mod test_switches {
 	impl Drop for Guard {
 		fn drop(&mut self) {
 			match *self {
-				Guard::Sold(previous) => {
-					FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.set(previous))
-				},
 				Guard::FeeSkew(previous) => BUYER_FEE_SKEW_SAT.with(|skew| skew.set(previous)),
 				Guard::StoredFeeCheckOff(previous) => {
 					STORED_FEE_CHECK_OFF.with(|off| off.set(previous))
 				},
 			}
 		}
-	}
-
-	/// Types 0 and 130 are sold and may be asked for until the guard is dropped.
-	pub(crate) fn lift_fee_from_channel_balance_refusal() -> Guard {
-		Guard::Sold(FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.replace(true)))
-	}
-
-	/// Whether types 0 and 130 are sold and may be asked for.
-	pub(crate) fn fee_from_channel_balance_sold() -> bool {
-		FEE_FROM_CHANNEL_BALANCE_SOLD.with(|sold| sold.get())
 	}
 
 	/// A buyer's record of a purchase has a service fee `skew_sat` above what [`super::fees`]
