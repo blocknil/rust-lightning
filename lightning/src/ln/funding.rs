@@ -1549,12 +1549,30 @@ impl FundingContribution {
 	/// smaller of the amount requested and the amount added, so more costs no more.
 	///
 	/// Only a contribution built with [`FundingTemplate::fee_only`] or
-	/// [`FundingTemplate::nothing`] can carry a request: a seller refuses a buyer that adds
-	/// inputs or outputs of its own. And only a request paid with `from_future_htlc`
-	/// ([`PaymentDetails::FromFutureHtlc`], type 128): the other payment types pay the fee
-	/// inside the funding transaction, which is not built yet. A contribution made with
-	/// [`FundingTemplate::nothing`] must carry one, or
-	/// [`ChannelManager::funding_contributed`] refuses it.
+	/// [`FundingTemplate::nothing`] can carry a request. A seller of ours refuses a buyer that
+	/// adds value of its own (inputs), whatever the payment type (Blocknil patch, bLIP-36 G4b;
+	/// Esra, 2026-12-08 (128, 130) and 2026-12-09 (type 0): permanent; a written divergence
+	/// from liquidity ads' "Otherwise: MUST send `will_fund`"). A contribution with outputs of
+	/// its own is refused here too, though a seller of ours sells to a buyer that splices out:
+	/// that is this function's own rule for our buyer side, not a divergence from a spec.
+	///
+	/// The request's rate must be one the seller advertises, and so must its payment type: a
+	/// seller rejects a request for a rate or a payment type it doesn't offer.
+	///
+	/// The request may be paid with `from_future_htlc` ([`PaymentDetails::FromFutureHtlc`],
+	/// type 128), whose fee the seller takes from the payments it relays afterwards, or
+	/// (Blocknil patch, bLIP-36 G4b) with `from_channel_balance`
+	/// ([`PaymentDetails::FromChannelBalance`], type 0) or
+	/// `from_channel_balance_for_future_htlc`
+	/// ([`PaymentDetails::FromChannelBalanceForFutureHtlc`], type 130), whose fee moves from our
+	/// channel balance to the seller's inside the splice. bLIP-36: a buyer "MUST send
+	/// `splice_init` using `from_channel_balance_for_future_htlc`" when it has enough channel
+	/// balance to pay the fee. A request paid from the channel balance can be carried only by a
+	/// fee-only contribution: a contribution of nothing is that of a buyer with no balance to
+	/// pay from, and a seller refuses a splice that adds nothing unless it is paid with type 128.
+	///
+	/// A contribution made with [`FundingTemplate::nothing`] must carry a request paid with
+	/// type 128, or [`ChannelManager::funding_contributed`] refuses it.
 	///
 	/// A contribution with a request is for one splice, started now, as described for
 	/// [`FundingTemplate::fee_only`].
@@ -1563,8 +1581,11 @@ impl FundingContribution {
 	///
 	/// Returns [`FundingContributionError::InvalidFundingRequest`] if:
 	/// - this contribution has an input, an output or a change output, or is not for a splice;
-	/// - `request` is not paid with `from_future_htlc`, or its list of payment hashes is
-	///   empty, names a hash twice, or is longer than
+	/// - `request` is paid with a payment type we don't know;
+	/// - this contribution adds nothing ([`FundingTemplate::nothing`]) and `request` is not paid
+	///   with `from_future_htlc`;
+	/// - `request` is paid with `from_future_htlc` or `from_channel_balance_for_future_htlc`,
+	///   and its list of payment hashes is empty, names a hash twice, or is longer than
 	///   [`MAX_FUNDING_REQUEST_PAYMENT_HASHES`];
 	/// - `request.requested_sats` is zero or outside the range of `request.funding_rate`;
 	/// - `min_funding_sats` is zero or above `request.requested_sats`.
@@ -1576,23 +1597,27 @@ impl FundingContribution {
 		if !self.is_fee_only() {
 			return Err(FundingContributionError::InvalidFundingRequest);
 		}
-		// Blocknil patch (bLIP-36 G4a): types 0 and 130 may be asked for only by a test, with a
-		// switch that exists in no build but the tests' (lifted in G4b). Type 130's hashes are
-		// held to the rules of 128's.
-		#[cfg(test)]
-		let fee_from_channel_balance_sold =
-			crate::ln::liquidity_ads::test_switches::fee_from_channel_balance_sold();
-		#[cfg(not(test))]
-		let fee_from_channel_balance_sold = false;
+		// Blocknil patch (bLIP-36 G4b): types 0 and 130 may be asked for, on a fee-only
+		// contribution. Type 130's hashes are held to the rules of 128's.
 		let payment_hashes = match &request.payment_details {
 			PaymentDetails::FromFutureHtlc { payment_hashes } => Some(payment_hashes),
-			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes }
-				if fee_from_channel_balance_sold =>
+			// A contribution that adds nothing is a buyer's that has no balance to pay a fee
+			// from, and the seller refuses a splice that adds nothing unless it is paid with
+			// type 128 (bLIP-36: the seller "SHOULD allow the sender to contribute nothing" for
+			// `from_future_htlc`). Refused here, before anything is sent.
+			PaymentDetails::FromChannelBalanceForFutureHtlc { .. }
+			| PaymentDetails::FromChannelBalance
+				if self.adds_nothing() =>
 			{
+				return Err(FundingContributionError::InvalidFundingRequest)
+			},
+			PaymentDetails::FromChannelBalanceForFutureHtlc { payment_hashes } => {
 				Some(payment_hashes)
 			},
-			PaymentDetails::FromChannelBalance if fee_from_channel_balance_sold => None,
-			_ => return Err(FundingContributionError::InvalidFundingRequest),
+			PaymentDetails::FromChannelBalance => None,
+			PaymentDetails::Unknown { .. } => {
+				return Err(FundingContributionError::InvalidFundingRequest)
+			},
 		};
 		if let Some(payment_hashes) = payment_hashes {
 			if payment_hashes.is_empty()
