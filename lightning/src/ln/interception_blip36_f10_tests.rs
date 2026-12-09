@@ -72,12 +72,11 @@ fn an_intercepted_htlc_failed_back_names_its_htlc_by_id() {
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
 	let mut intercept_config = test_default_channel_config();
-	intercept_config.htlc_interception_flags = HTLCInterceptionFlags::ToOnlinePrivateChannels as u8;
-	intercept_config.accept_forwards_to_priv_channels = true;
+	intercept_config.htlc_interception_flags = HTLCInterceptionFlags::ToPublicChannels as u8;
 	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, Some(intercept_config), None]);
 	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
 	let chan_0_1 = create_announced_chan_between_nodes(&nodes, 0, 1).2;
-	create_unannounced_chan_between_nodes_with_value(&nodes, 1, 2, 100_000, 0);
+	create_announced_chan_between_nodes(&nodes, 1, 2);
 
 	let mut intercept_ids = Vec::new();
 	for _ in 0..2 {
