@@ -16769,6 +16769,87 @@ where
 	///
 	/// Returns `Err` if some party cannot currently pay for the HTLCs outbound from said party, and the anchors and
 	/// transaction fee if they are the funder.
+	/// Blocknil patch (LDK API, bLIP-36 F8): whether outbound HTLCs of `amounts_msat` would all
+	/// fit on this channel once a splice of ours adds `added_sat` to it and locks. Read-only.
+	///
+	/// A seller of liquidity (bLIP-36's provider) holds payments that didn't fit, and must know
+	/// before it sells that the funds it adds let them through: a payment held for the HTLC
+	/// count, say, is not cured by funds. This answers with LDK's own rules, on the funding the
+	/// splice would make (built as [`FundingScope::for_splice`] builds it, our side larger by
+	/// `added_sat`, with the reserves it would have), with the commitment feerate and the HTLCs
+	/// pending now. The amounts are added one at a time, in order, each as LDK would add it:
+	/// each must be at most LDK's next outbound HTLC limit on that funding with the amounts
+	/// before it pending as outbound HTLCs. That limit is every rule LDK puts on our next
+	/// outbound HTLC: the counterparty's `max_accepted_htlcs`, which no splice changes; the
+	/// balance after the counterparty-selected reserve and the commitment fee at a spiked
+	/// feerate, with each HTLC added; the dust exposure; the in-flight maximum. The in-flight
+	/// maximum is taken as it is after the lock: on a channel that is not announced, Blocknil's
+	/// patch raises it to the channel's new value there (see `maybe_promote_splice_funding`), so
+	/// for such a channel it is the larger of today's and the new value.
+	///
+	/// `Ok(true)` for no amounts. `Err` if the splice could not be made (the value would
+	/// overflow or fall under the dust limits) or LDK can't compute the balances.
+	pub(super) fn outbound_htlcs_fit_after_splice_in<F: FeeEstimator>(
+		&self, added_sat: u64, amounts_msat: &[u64], fee_estimator: &LowerBoundedFeeEstimator<F>,
+	) -> Result<bool, String> {
+		if amounts_msat.is_empty() {
+			return Ok(true);
+		}
+		let added = SignedAmount::from_sat(
+			i64::try_from(added_sat).map_err(|_| "The amount added is too large".to_owned())?,
+		);
+		let funding = FundingScope::for_splice(
+			&self.funding,
+			&self.context,
+			added,
+			SignedAmount::ZERO,
+			*self.funding.counterparty_funding_pubkey(),
+			self.funding.get_holder_pubkeys().clone(),
+			0,
+			0,
+		)?;
+		let NextCommitmentProjection { next_value_to_self_msat, next_commitment_htlcs } =
+			self.context.get_next_commitment_projection(
+				&funding,
+				false,
+				None,
+				NextCommitmentView::ValidatingOwnUpdate,
+			);
+		let mut htlcs = next_commitment_htlcs;
+		let mut constraints = self.context.get_channel_constraints(&funding);
+		if !self.context.should_announce() {
+			let full_msat = funding.get_value_satoshis() * 1000;
+			constraints.counterparty_max_htlc_value_in_flight_msat =
+				constraints.counterparty_max_htlc_value_in_flight_msat.max(full_msat);
+		}
+		let dust_exposure_limiting_feerate = self
+			.context
+			.get_dust_exposure_limiting_feerate(&fee_estimator, funding.get_channel_type());
+		for amount_msat in amounts_msat {
+			let stats = SpecTxBuilder {}
+				.get_channel_stats(
+					false,
+					funding.is_outbound(),
+					funding.get_value_satoshis(),
+					next_value_to_self_msat,
+					&htlcs,
+					0,
+					self.context.feerate_per_kw,
+					false,
+					dust_exposure_limiting_feerate,
+					self.context.get_max_dust_htlc_exposure_msat(dust_exposure_limiting_feerate),
+					constraints,
+					funding.get_channel_type(),
+				)
+				.map_err(|()| "LDK can't compute the balances after the splice".to_owned())?;
+			if *amount_msat > stats.available_balances.next_outbound_htlc_limit_msat {
+				return Ok(false);
+			}
+			htlcs.push(HTLCAmountDirection { outbound: true, amount_msat: *amount_msat });
+		}
+		Ok(true)
+	}
+
 	pub(super) fn get_available_balances<F: FeeEstimator>(
 		&self, fee_estimator: &LowerBoundedFeeEstimator<F>,
 	) -> Result<AvailableBalances, ()> {
