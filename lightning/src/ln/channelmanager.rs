@@ -7446,8 +7446,8 @@ impl<
 	///
 	/// Blocknil patch (bLIP-36 6/6): while a splice of ours that asked for funds is pending
 	/// (negotiated, and not locked by both sides), every other contribution is refused with
-	/// [`NegotiationFailed`]: a replacement of a purchase must carry its request, which is
-	/// not built yet. The reason is [`CannotInitiateRbf`]; a fee-only contribution handed in
+	/// [`NegotiationFailed`]: a replacement of a purchase is never made (bLIP-36 G5 refuses one
+	/// on either side, with or without its request). The reason is [`CannotInitiateRbf`]; a fee-only contribution handed in
 	/// while the peer is disconnected still gets [`PeerDisconnected`], and a channel that is
 	/// shutting down [`ChannelClosing`]. Build a new contribution once the purchase has
 	/// locked.

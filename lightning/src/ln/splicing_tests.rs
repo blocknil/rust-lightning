@@ -26533,14 +26533,19 @@ fn do_blip36_accept_then_reload_while_awaiting_signatures(reload_wallet: bool, z
 #[test]
 fn blip36_tx_init_rbf_of_a_signed_purchase_is_refused() {
 	// F3, from its review (M2). Liquidity ads has the recipient of a `tx_init_rbf` without
-	// `request_funding` fail it when the transaction it replaces had one. Nothing checks that
-	// yet (stage G does): what stops a buyer from replacing a purchase with a splice that buys
-	// nothing is that a channel with a zero-conf splice setting never replaces a splice, and
-	// the provider's channels have one. Pinned here at the provider's production settings:
-	// the purchase is signed, the wallet's `splice_locked` has not reached the provider, and a
-	// `tx_init_rbf` from the wallet is refused with `tx_abort` for that reason. (With that rule
-	// taken out, it is refused here because the provider has sent `splice_locked`, which it
-	// does at the signatures when it needs no confirmation.)
+	// `request_funding` fail it when the transaction it replaces had one. Since G5 the seller
+	// checks that itself, from the purchase record stored with the candidate (G2): it refuses
+	// any replacement of a purchase, with or without a request
+	// (`blip36_g5_seller_refuses_tx_init_rbf_of_its_purchase`, on channels that would
+	// otherwise replace a splice). This test predates G2 and G5, when the only thing that
+	// stopped a buyer from replacing a purchase was that a channel with a zero-conf splice
+	// setting never replaces a splice. It is kept to pin the order of the checks at the
+	// provider's production settings, which have such a setting: upstream's zero-conf rule,
+	// which `is_rbf_compatible` checks before G5's, gives the reason. The purchase is signed,
+	// the wallet's `splice_locked` has not reached the provider, and a `tx_init_rbf` from the
+	// wallet is refused with `tx_abort` for that reason. (With that rule taken out, G5's
+	// refusal would give the reason here; and with G5 out too, the provider has sent
+	// `splice_locked`, which it does at the signatures when it needs no confirmation.)
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let provider_config = blip36_provider_config(Blip36Reserve::OnePercent);
