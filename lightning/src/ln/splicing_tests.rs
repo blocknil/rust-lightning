@@ -34966,6 +34966,89 @@ fn do_blip36_g4a_buyer_at_the_edge(reserve: Blip36G4aReserve, edge: Blip36G4aEdg
 	}
 	assert!(can_buy(can_buy_edge * 1000, fee, share, can_buy_reserve));
 	assert!(!can_buy((can_buy_edge - 1) * 1000, fee, share, can_buy_reserve));
+	// G7's `can_buy_from_balance` gives the same answer on each node, the wallet the buyer: the
+	// buyer's floor, dust limit and zero reserve, read on each side. With the seller adding
+	// 1,500 sats more, the reserve (1% of the value) rises on that branch only, and the fee
+	// (on `min(added, requested)`) doesn't.
+	let feerate_per_kw = blip36_floor_feerate().to_sat_per_kwu() as u32;
+	let fee_of = |added: u64| {
+		crate::ln::liquidity_ads::fees(&rate, feerate_per_kw, requested, added, false)
+			.unwrap()
+			.total_sat()
+	};
+	assert_eq!((fee_of(requested), fee_of(requested + 1_500)), (fee, fee));
+	let wallet_floor_answer = can_buy(wallet_floor.holder_msat, fee, share, can_buy_reserve);
+	for added in [requested, requested + 1_500] {
+		let reserve =
+			splice_reserve_sat(100_000 + added, wallet_dust, selected_for_wallet == 0).unwrap();
+		let want = can_buy(wallet_floor.holder_msat, fee, share, reserve);
+		let on_wallet = wallet
+			.node
+			.can_buy_from_balance(
+				&channel_id,
+				&provider_id,
+				true,
+				&rate,
+				feerate_per_kw,
+				requested,
+				added,
+				share,
+			)
+			.unwrap();
+		let on_provider = provider
+			.node
+			.can_buy_from_balance(
+				&channel_id,
+				&wallet_id,
+				false,
+				&rate,
+				feerate_per_kw,
+				requested,
+				added,
+				share,
+			)
+			.unwrap();
+		assert_eq!(on_wallet, Some(want), "{reserve:?} {edge:?} {added}");
+		assert_eq!(on_provider, Some(want), "{reserve:?} {edge:?} {added}");
+		if added == requested {
+			assert_eq!(want, wallet_floor_answer);
+		} else if reserve != can_buy_reserve {
+			assert_eq!(reserve, can_buy_reserve + 15);
+		}
+	}
+	// The provider as the buyer: its own floor, read on both nodes.
+	let provider_as_buyer = |on_provider: bool| {
+		let (node, peer_id, buyer_is_us) =
+			if on_provider { (provider, &wallet_id, true) } else { (wallet, &provider_id, false) };
+		node.node
+			.can_buy_from_balance(
+				&channel_id,
+				peer_id,
+				buyer_is_us,
+				&rate,
+				feerate_per_kw,
+				requested,
+				requested,
+				share,
+			)
+			.unwrap()
+	};
+	assert_eq!(provider_as_buyer(true), provider_as_buyer(false));
+	assert!(provider_as_buyer(true).is_some());
+	// No such channel with that peer.
+	assert!(wallet
+		.node
+		.can_buy_from_balance(
+			&ChannelId([7; 32]),
+			&provider_id,
+			true,
+			&rate,
+			feerate_per_kw,
+			requested,
+			requested,
+			share
+		)
+		.is_err());
 
 	let request = blip36_g4a_request(130, requested, rate, 1);
 	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
