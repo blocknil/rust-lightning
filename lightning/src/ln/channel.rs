@@ -16854,10 +16854,6 @@ where
 		Ok(true)
 	}
 
-	/// Gets the available balances, see [`AvailableBalances`]'s fields for more info.
-	///
-	/// Returns `Err` if some party cannot currently pay for the HTLCs outbound from said party, and the anchors and
-	/// transaction fee if they are the funder.
 	/// Blocknil patch (LDK API, bLIP-36 F8): whether outbound HTLCs of `amounts_msat` would all
 	/// fit on this channel once a splice of ours adds `added_sat` to it and locks. Read-only.
 	///
@@ -16939,6 +16935,10 @@ where
 		Ok(true)
 	}
 
+	/// Gets the available balances, see [`AvailableBalances`]'s fields for more info.
+	///
+	/// Returns `Err` if some party cannot currently pay for the HTLCs outbound from said party, and the anchors and
+	/// transaction fee if they are the funder.
 	pub(super) fn get_available_balances<F: FeeEstimator>(
 		&self, fee_estimator: &LowerBoundedFeeEstimator<F>,
 	) -> Result<AvailableBalances, ()> {
