@@ -8823,6 +8823,7 @@ impl<
 						prev_channel_ids: vec![incoming_channel_id],
 						failure_type,
 						failure_reason: Some(failure_reason),
+						// Blocknil patch (LDK API, bLIP-36 F10): the failed HTLC's id on the previous channel.
 						prev_htlc_ids: vec![prev_htlc_id],
 					},
 					None,
@@ -10565,6 +10566,7 @@ impl<
 						prev_channel_ids: vec![*channel_id],
 						failure_type,
 						failure_reason: Some(onion_error.into()),
+						// Blocknil patch (LDK API, bLIP-36 F10): the failed HTLC's id on the previous channel.
 						prev_htlc_ids: vec![*htlc_id],
 					},
 					None,
@@ -10634,6 +10636,7 @@ impl<
 							.collect(),
 						failure_type,
 						failure_reason: Some(onion_error.into()),
+						// Blocknil patch (LDK API, bLIP-36 F10): the failed HTLC's id on the previous channel.
 						prev_htlc_ids: previous_hop_data.iter().map(|prev| prev.htlc_id).collect(),
 					},
 					None,
