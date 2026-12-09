@@ -68,7 +68,7 @@ use crate::ln::interactivetxs::{
 	InteractiveTxMessageSend, InteractiveTxSigningSession, SharedOwnedInput, SharedOwnedOutput,
 };
 use crate::ln::liquidity_ads::{
-	FundingRate, LiquidityPurchase, PaymentDetails, RequestFunds, WillFund, WillFundRates,
+	self, FundingRate, LiquidityPurchase, PaymentDetails, RequestFunds, WillFund, WillFundRates,
 };
 use crate::ln::msgs;
 use crate::ln::msgs::{ClosingSigned, ClosingSignedFeeRange, DecodeError, OnionErrorPacket};
@@ -16469,6 +16469,56 @@ where
 			holder_msat: holder.to_sat() * 1000,
 			counterparty_msat: counterparty.to_sat() * 1000,
 		})
+	}
+
+	/// Blocknil patch (LDK API, bLIP-36 stage G7): whether the buyer of a purchase of
+	/// `added_sat` at `rate` (`requested_sats` asked for, at `funding_feerate_per_kw`) can pay
+	/// its fee from its channel balance, by [`liquidity_ads::can_buy`] on the buyer's
+	/// [`Self::splice_balance_floor`], the fee of [`liquidity_ads::fees`], `onchain_share_sat`
+	/// and the buyer's reserve of [`liquidity_ads::splice_reserve_sat`] on the channel's value
+	/// plus `added_sat`, with the buyer's dust limit and whether its reserve is zero today.
+	/// The buyer is us if `buyer_is_holder`, else our counterparty.
+	///
+	/// `None` when the floor can't be computed; `Some(false)` when the fee or the reserve
+	/// can't be (an amount over the bitcoin supply, a value under the buyer's dust limit), as
+	/// [`liquidity_ads::splice_reserve_sat`] asks.
+	pub(super) fn can_buy_from_balance(
+		&self, buyer_is_holder: bool, rate: &FundingRate, funding_feerate_per_kw: u32,
+		requested_sats: u64, added_sat: u64, onchain_share_sat: u64,
+	) -> Option<bool> {
+		let floor = self.splice_balance_floor()?;
+		let (floor_msat, dust_limit_sat, is_0reserve) = if buyer_is_holder {
+			(
+				floor.holder_msat,
+				self.context.holder_dust_limit_satoshis,
+				self.funding.counterparty_selected_channel_reserve_satoshis == Some(0),
+			)
+		} else {
+			(
+				floor.counterparty_msat,
+				self.context.counterparty_dust_limit_satoshis,
+				self.funding.holder_selected_channel_reserve_satoshis == 0,
+			)
+		};
+		let fee_sat = match liquidity_ads::fees(
+			rate,
+			funding_feerate_per_kw,
+			requested_sats,
+			added_sat,
+			false,
+		) {
+			Ok(fees) => fees.total_sat(),
+			Err(()) => return Some(false),
+		};
+		let reserve_sat = match self.funding.get_value_satoshis().checked_add(added_sat).and_then(
+			|post_value_sat| {
+				liquidity_ads::splice_reserve_sat(post_value_sat, dust_limit_sat, is_0reserve)
+			},
+		) {
+			Some(reserve_sat) => reserve_sat,
+			None => return Some(false),
+		};
+		Some(liquidity_ads::can_buy(floor_msat, fee_sat, onchain_share_sat, reserve_sat))
 	}
 
 	/// Determines the maximum value that the holder can splice out of the channel, accounting
