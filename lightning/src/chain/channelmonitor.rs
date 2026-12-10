@@ -3088,7 +3088,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 						// confirmation with the same height or have never met our dust amount.
 					}
 				}
-				if Some(txid) == funding_spent.current_counterparty_commitment_txid || Some(txid) == funding_spent.prev_counterparty_commitment_txid {
+				// Blocknil patch (I10): by number, for a locked ancestor funding's frozen txids.
+				if us.is_unrevoked_counterparty_commitment(funding_spent, &txid) {
 					walk_htlcs!(false, false, counterparty_tx_htlcs.iter().map(|(a, b)| (a, b.as_ref().map(|b| &**b))));
 				} else {
 					walk_htlcs!(false, true, counterparty_tx_htlcs.iter().map(|(a, b)| (a, b.as_ref().map(|b| &**b))));
@@ -3417,9 +3418,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 
 		let funding = get_confirmed_funding_scope!(us);
 
-		if Some(confirmed_txid) == funding.current_counterparty_commitment_txid
-			|| Some(confirmed_txid) == funding.prev_counterparty_commitment_txid
-		{
+		// Blocknil patch (I10): by number, for a locked ancestor funding's frozen txids.
+		if us.is_unrevoked_counterparty_commitment(funding, &confirmed_txid) {
 			let htlcs = funding.counterparty_claimable_outpoints.get(&confirmed_txid).unwrap();
 			walk_htlcs!(htlcs.iter().filter_map(|(a, b)| {
 				if let &Some(ref source) = b {
@@ -4430,6 +4430,23 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 
 		Ok(())
+	}
+
+	/// Blocknil patch (I10): whether `txid` is an unrevoked counterparty commitment of `funding`.
+	/// A locked ancestor funding's commitment txids are frozen at the lock, so its "current" one
+	/// is revoked by the next secret received after it; a confirmed commitment's number (kept in
+	/// `counterparty_commitment_txn_on_chain`) decides. For any other funding this gives the same
+	/// answer as comparing with its current and previous txids.
+	fn is_unrevoked_counterparty_commitment(&self, funding: &FundingScope, txid: &Txid) -> bool {
+		if Some(*txid) != funding.current_counterparty_commitment_txid
+			&& Some(*txid) != funding.prev_counterparty_commitment_txid
+		{
+			return false;
+		}
+		match self.counterparty_commitment_txn_on_chain.get(txid) {
+			Some(commitment_number) => *commitment_number < self.get_min_seen_secret(),
+			None => true,
+		}
 	}
 
 	/// Blocknil patch (I10): once the current funding has [`ANTI_REORG_DELAY`] confirmations,
