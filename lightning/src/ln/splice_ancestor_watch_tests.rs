@@ -479,7 +479,9 @@ fn test_single_input_splice_confirming_is_not_a_close() {
 /// (The justice claim on the reorged revoked commitment stays pending, as upstream: it may be mined
 /// again.) Under each way blocks are disconnected
 /// (`blocks_disconnected`, `transaction_unconfirmed`, and that followed by `best_block_updated`).
-fn do_test_ancestor_commitment_reorged_out(style: ConnectStyle, own_force_close: bool) {
+fn do_test_ancestor_commitment_reorged_out(
+	style: ConnectStyle, own_force_close: bool, second_deeper_reorg: bool,
+) {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let config = zero_conf_splice_config();
@@ -526,6 +528,11 @@ fn do_test_ancestor_commitment_reorged_out(style: ConnectStyle, own_force_close:
 
 	disconnect_blocks(&nodes[0], 1);
 	assert_eq!(monitor_funding(&nodes[0]), splice_txid);
+	if second_deeper_reorg {
+		// A second reorg, deeper than the first, before the splice confirms (re-check of N4).
+		disconnect_blocks(&nodes[0], 1);
+		connect_blocks(&nodes[0], 1);
+	}
 
 	// Checked once the tip is back at its height: until then the claim on the reorged commitment,
 	// whose locktime is the old tip, is not final (the test broadcaster refuses it).
@@ -554,16 +561,44 @@ fn do_test_ancestor_commitment_reorged_out(style: ConnectStyle, own_force_close:
 
 #[test]
 fn test_ancestor_commitment_reorged_out() {
-	do_test_ancestor_commitment_reorged_out(ConnectStyle::FullBlockViaListen, false);
-	do_test_ancestor_commitment_reorged_out(ConnectStyle::TransactionsFirstReorgsOnlyTip, false);
-	do_test_ancestor_commitment_reorged_out(ConnectStyle::BestBlockFirstSkippingBlocks, false);
+	do_test_ancestor_commitment_reorged_out(ConnectStyle::FullBlockViaListen, false, false);
+	do_test_ancestor_commitment_reorged_out(
+		ConnectStyle::TransactionsFirstReorgsOnlyTip,
+		false,
+		false,
+	);
+	do_test_ancestor_commitment_reorged_out(
+		ConnectStyle::BestBlockFirstSkippingBlocks,
+		false,
+		false,
+	);
+}
+
+#[test]
+fn test_ancestor_commitment_reorged_out_twice() {
+	for style in [
+		ConnectStyle::FullBlockViaListen,
+		ConnectStyle::TransactionsFirstReorgsOnlyTip,
+		ConnectStyle::BestBlockFirstSkippingBlocks,
+	] {
+		do_test_ancestor_commitment_reorged_out(style, false, true);
+		do_test_ancestor_commitment_reorged_out(style, true, true);
+	}
 }
 
 #[test]
 fn test_ancestor_commitment_reorged_out_after_own_force_close() {
-	do_test_ancestor_commitment_reorged_out(ConnectStyle::FullBlockViaListen, true);
-	do_test_ancestor_commitment_reorged_out(ConnectStyle::TransactionsFirstReorgsOnlyTip, true);
-	do_test_ancestor_commitment_reorged_out(ConnectStyle::BestBlockFirstSkippingBlocks, true);
+	do_test_ancestor_commitment_reorged_out(ConnectStyle::FullBlockViaListen, true, false);
+	do_test_ancestor_commitment_reorged_out(
+		ConnectStyle::TransactionsFirstReorgsOnlyTip,
+		true,
+		false,
+	);
+	do_test_ancestor_commitment_reorged_out(
+		ConnectStyle::BestBlockFirstSkippingBlocks,
+		true,
+		false,
+	);
 }
 
 /// T7: what is written. A monitor with nothing kept carries neither new TLV, so it is written as
