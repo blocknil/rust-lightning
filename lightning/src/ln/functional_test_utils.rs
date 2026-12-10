@@ -974,13 +974,49 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 					panic!();
 				}
 			}
+			// Blocknil patch (I10): a monitor keeps watching the funding a zero-conf splice
+			// replaced until the splice is final, while tests take it off this chain source at the
+			// lock (as the monitor did before I10). Those fundings are left out of the comparison,
+			// and the reloaded monitor must register each of them.
+			let kept_fundings: HashSet<bitcoin::Txid> = {
+				let live_chain_monitor = &self.chain_monitor.chain_monitor;
+				live_chain_monitor
+					.list_monitors()
+					.into_iter()
+					.filter_map(|channel_id| live_chain_monitor.get_monitor(channel_id).ok())
+					.flat_map(|monitor| monitor.locked_ancestor_funding_txids())
+					.collect()
+			};
+			let reloaded_txn = chain_source.watched_txn.unsafe_well_ordered_double_lock_self();
+			let reloaded_outputs =
+				chain_source.watched_outputs.unsafe_well_ordered_double_lock_self();
+			for txid in kept_fundings.iter() {
+				assert!(reloaded_txn.iter().any(|(t, _)| t == txid));
+				assert!(reloaded_outputs.iter().any(|(outpoint, _)| outpoint.txid == *txid));
+			}
+			let not_kept_txn = |set: &HashSet<(bitcoin::Txid, bitcoin::ScriptBuf)>| {
+				set.iter()
+					.filter(|(t, _)| !kept_fundings.contains(t))
+					.cloned()
+					.collect::<HashSet<_>>()
+			};
+			let not_kept_outputs = |set: &HashSet<(OutPoint, bitcoin::ScriptBuf)>| {
+				set.iter()
+					.filter(|(outpoint, _)| !kept_fundings.contains(&outpoint.txid))
+					.cloned()
+					.collect::<HashSet<_>>()
+			};
 			assert_eq!(
-				*chain_source.watched_txn.unsafe_well_ordered_double_lock_self(),
-				*self.chain_source.watched_txn.unsafe_well_ordered_double_lock_self()
+				not_kept_txn(&*reloaded_txn),
+				not_kept_txn(
+					&*self.chain_source.watched_txn.unsafe_well_ordered_double_lock_self()
+				)
 			);
 			assert_eq!(
-				*chain_source.watched_outputs.unsafe_well_ordered_double_lock_self(),
-				*self.chain_source.watched_outputs.unsafe_well_ordered_double_lock_self()
+				not_kept_outputs(&*reloaded_outputs),
+				not_kept_outputs(
+					&*self.chain_source.watched_outputs.unsafe_well_ordered_double_lock_self()
+				)
 			);
 		}
 	}
