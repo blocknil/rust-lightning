@@ -4165,6 +4165,20 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
 		require_funding_seen: bool,
 	) {
+		self.queue_latest_holder_commitment_txn_for_broadcast_as_of(
+			broadcaster, fee_estimator, logger, require_funding_seen, None,
+		);
+	}
+
+	/// Blocknil patch (I10): as `queue_latest_holder_commitment_txn_for_broadcast`, with the
+	/// height the claim is registered at, if the funding is unconfirmed, given rather than the
+	/// best block. During a reorg the best block is still the old tip, and a later rewind to the
+	/// new tip (`best_block_updated` after `transaction_unconfirmed`) would drop a claim
+	/// registered there.
+	fn queue_latest_holder_commitment_txn_for_broadcast_as_of<B: BroadcasterInterface, F: FeeEstimator, L: Logger>(
+		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
+		require_funding_seen: bool, unconfirmed_funding_height: Option<u32>,
+	) {
 		let reason = ClosureReason::HolderForceClosed {
 			broadcasted_latest_txn: Some(true),
 			message: "ChannelMonitor-initiated commitment transaction broadcast".to_owned(),
@@ -4186,6 +4200,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			.alternative_funding_confirmed
 			.map(|(_, height, _)| height)
 			.or(self.funding_tx_confirmed_in.map(|(height, _)| height))
+			.or(unconfirmed_funding_height)
 			.unwrap_or(self.best_block.height);
 		self.onchain_tx_handler.update_claims_view_from_requests(
 			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
@@ -4477,12 +4492,12 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	}
 
 	/// Blocknil patch (I10): forget a spend of a locked ancestor funding that is no longer
-	/// confirmed, so the current funding's scope is used again. Returns whether it did, so a
-	/// caller can queue our commitment of the current funding again if we had signed it (its
+	/// confirmed, so the current funding's scope is used again. Returns the forgotten spend's
+	/// height if it did, so a caller can queue our commitment of the current funding again (its
 	/// claim was abandoned when the spend confirmed).
 	fn unconfirm_ancestor_funding_spend<L: Logger>(
 		&mut self, still_confirmed: impl Fn(&Txid, u32) -> bool, logger: &L,
-	) -> bool {
+	) -> Option<u32> {
 		if let Some((funding_txid, spend_txid, height)) = self.ancestor_funding_spent {
 			if !still_confirmed(&spend_txid, height) {
 				log_info!(
@@ -4492,10 +4507,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 					funding_txid
 				);
 				self.ancestor_funding_spent = None;
-				return true;
+				return Some(height);
 			}
 		}
-		false
+		None
 	}
 
 	#[rustfmt::skip]
@@ -6539,7 +6554,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		//- maturing spendable output has transaction paying us has been disconnected
 		self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= new_height);
 		let ancestor_funding_spend_unconfirmed =
-			self.unconfirm_ancestor_funding_spend(|_, height| height <= new_height, logger);
+			self.unconfirm_ancestor_funding_spend(|_, height| height <= new_height, logger).is_some();
 
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
 		if let Some((conf_height, _)) = self.funding_tx_confirmed_in.as_ref() {
@@ -6553,11 +6568,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// below for an alternative funding's reorg. `funding_spend_seen` covers a close we never
 		// signed for ourselves (the manager's force-close was skipped as already on chain).
 		let mut should_broadcast_commitment = false;
+		// Registered at the new tip if the current funding is unconfirmed.
+		let mut requeue_height = None;
 		if ancestor_funding_spend_unconfirmed && (self.holder_tx_signed || self.funding_spend_seen) {
 			let new_holder_commitment_txid =
 				self.funding.current_holder_commitment_tx.trust().txid();
 			self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
 			should_broadcast_commitment = true;
+			requeue_height = Some(new_height);
 		}
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
 		if let Some((_, conf_height, _)) = self.alternative_funding_confirmed.as_ref() {
@@ -6584,7 +6602,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Only attempt to broadcast the new commitment after the `block_disconnected` call above so that
 		// it doesn't get removed from the set of pending claims.
 		if should_broadcast_commitment {
-			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, &bounded_fee_estimator, logger, true);
+			self.queue_latest_holder_commitment_txn_for_broadcast_as_of(&broadcaster, &bounded_fee_estimator, logger, true, requeue_height);
 		}
 
 		self.best_block = fork_point;
@@ -6618,7 +6636,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 
 		// Blocknil patch (I10): the spend of a locked ancestor funding is gone if it is this
 		// transaction, or if it confirmed at or above the height this transaction implies.
-		let ancestor_funding_spend_unconfirmed = self.unconfirm_ancestor_funding_spend(
+		let unconfirmed_ancestor_spend_height = self.unconfirm_ancestor_funding_spend(
 			|spend_txid, spend_height| {
 				spend_txid != txid && removed_height.map_or(true, |removed| spend_height < removed)
 			},
@@ -6635,11 +6653,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// below for an alternative funding's reorg. `funding_spend_seen` covers a close we never
 		// signed for ourselves (the manager's force-close was skipped as already on chain).
 		let mut should_broadcast_commitment = false;
-		if ancestor_funding_spend_unconfirmed && (self.holder_tx_signed || self.funding_spend_seen) {
+		// Registered below the spend's height if the current funding is unconfirmed.
+		let mut requeue_height = None;
+		if unconfirmed_ancestor_spend_height.is_some() && (self.holder_tx_signed || self.funding_spend_seen) {
 			let new_holder_commitment_txid =
 				self.funding.current_holder_commitment_tx.trust().txid();
 			self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
 			should_broadcast_commitment = true;
+			requeue_height = unconfirmed_ancestor_spend_height.map(|height| height.saturating_sub(1));
 		}
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
 		if let Some((alternative_funding_txid, _, _)) = self.alternative_funding_confirmed.as_ref() {
@@ -6665,7 +6686,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Only attempt to broadcast the new commitment after the `transaction_unconfirmed` call above so
 		//  that it doesn't get removed from the set of pending claims.
 		if should_broadcast_commitment {
-			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, true);
+			self.queue_latest_holder_commitment_txn_for_broadcast_as_of(&broadcaster, fee_estimator, logger, true, requeue_height);
 		}
 	}
 
