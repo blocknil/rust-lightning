@@ -6486,10 +6486,18 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			}
 		}
 
+		// Blocknil patch (I10): with the ancestor's spend gone, the current funding can confirm
+		// again: its claims were abandoned when the spend confirmed, so they are queued again, as
+		// below for an alternative funding's reorg. `funding_spend_seen` covers a close we never
+		// signed for ourselves (the manager's force-close was skipped as already on chain).
+		let mut should_broadcast_commitment = false;
+		if ancestor_funding_spend_unconfirmed && (self.holder_tx_signed || self.funding_spend_seen) {
+			let new_holder_commitment_txid =
+				self.funding.current_holder_commitment_tx.trust().txid();
+			self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
+			should_broadcast_commitment = true;
+		}
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
-		// Blocknil patch (I10): our commitment of the current funding is queued again if we had
-		// signed it.
-		let mut should_broadcast_commitment = ancestor_funding_spend_unconfirmed && self.holder_tx_signed;
 		if let Some((_, conf_height, _)) = self.alternative_funding_confirmed.as_ref() {
 			if *conf_height > new_height {
 				self.alternative_funding_confirmed.take();
@@ -6560,10 +6568,18 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			self.funding_tx_confirmed_in.take();
 		}
 
+		// Blocknil patch (I10): with the ancestor's spend gone, the current funding can confirm
+		// again: its claims were abandoned when the spend confirmed, so they are queued again, as
+		// below for an alternative funding's reorg. `funding_spend_seen` covers a close we never
+		// signed for ourselves (the manager's force-close was skipped as already on chain).
+		let mut should_broadcast_commitment = false;
+		if ancestor_funding_spend_unconfirmed && (self.holder_tx_signed || self.funding_spend_seen) {
+			let new_holder_commitment_txid =
+				self.funding.current_holder_commitment_tx.trust().txid();
+			self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
+			should_broadcast_commitment = true;
+		}
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
-		// Blocknil patch (I10): our commitment of the current funding is queued again if we had
-		// signed it.
-		let mut should_broadcast_commitment = ancestor_funding_spend_unconfirmed && self.holder_tx_signed;
 		if let Some((alternative_funding_txid, _, _)) = self.alternative_funding_confirmed.as_ref() {
 			if alternative_funding_txid == txid {
 				self.alternative_funding_confirmed.take();
