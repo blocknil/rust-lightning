@@ -8366,6 +8366,60 @@ impl<
 			.map_err(|err| APIError::APIMisuseError { err })
 	}
 
+	/// Whether the buyer of liquidity in a splice of this channel can pay the fee from its
+	/// channel balance: [`liquidity_ads::can_buy`] on the buyer's
+	/// [`ChannelDetails::splice_balance_floor`], the fee [`liquidity_ads::fees`] gives for
+	/// `requested_sats` asked for at `rate` and `funding_feerate_per_kw` with `added_sat` added
+	/// by the seller, the buyer's `onchain_share_sat` of the splice transaction's fee, and what
+	/// the buyer must keep: its reserve from [`liquidity_ads::splice_reserve_sat`] on the
+	/// channel's value plus `added_sat`, and never less than its dust limit. On a zero-reserve
+	/// channel that is stricter than the splice's own check: the buyer is never left a balance
+	/// too small for an output of its own. The buyer is us if `buyer_is_us`, else
+	/// `counterparty_node_id`. Read-only.
+	///
+	/// `Ok(None)` while the floor can't be computed (see
+	/// [`ChannelDetails::splice_balance_floor`]); `Ok(Some(false))` when the fee or the reserve
+	/// can't be (an amount over the bitcoin supply, a value under the buyer's dust limit).
+	///
+	/// Blocknil patch (LDK API, bLIP-36 G7): bLIP-36's seller should reject, and its buyer must
+	/// not send, a purchase whose fee is taken from the payment when the buyer "has enough
+	/// channel balance to pay the liquidity fees" (lines 183 and 219). Each side answers this
+	/// with the same inputs. The buyer's dust limit and whether its reserve is zero, which the
+	/// reserve needs, are not in [`ChannelDetails`].
+	///
+	/// # Errors
+	///
+	/// Returns [`APIError::ChannelUnavailable`] when no funded channel with the given
+	/// `channel_id` exists with the given `counterparty_node_id`.
+	///
+	/// [`liquidity_ads::can_buy`]: crate::ln::liquidity_ads::can_buy
+	/// [`liquidity_ads::fees`]: crate::ln::liquidity_ads::fees
+	/// [`liquidity_ads::splice_reserve_sat`]: crate::ln::liquidity_ads::splice_reserve_sat
+	pub fn can_buy_from_balance(
+		&self, channel_id: &ChannelId, counterparty_node_id: &PublicKey, buyer_is_us: bool,
+		rate: &crate::ln::liquidity_ads::FundingRate, funding_feerate_per_kw: u32,
+		requested_sats: u64, added_sat: u64, onchain_share_sat: u64,
+	) -> Result<Option<bool>, APIError> {
+		let per_peer_state = self.per_peer_state.read().unwrap();
+		let peer_state_mutex = per_peer_state
+			.get(counterparty_node_id)
+			.ok_or_else(|| APIError::no_such_peer(counterparty_node_id))?;
+		let peer_state = peer_state_mutex.lock().unwrap();
+		let chan = peer_state
+			.channel_by_id
+			.get(channel_id)
+			.and_then(|channel| channel.as_funded())
+			.ok_or_else(|| APIError::no_such_channel_for_peer(channel_id, counterparty_node_id))?;
+		Ok(chan.can_buy_from_balance(
+			buyer_is_us,
+			rate,
+			funding_feerate_per_kw,
+			requested_sats,
+			added_sat,
+			onchain_share_sat,
+		))
+	}
+
 	/// Returns whether the intercepted HTLC indicated by `intercept_id` is still held, i.e., has
 	/// neither been forwarded nor failed back yet.
 	#[doc(hidden)]
