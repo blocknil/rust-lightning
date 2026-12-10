@@ -68,7 +68,7 @@ use crate::ln::interactivetxs::{
 	InteractiveTxMessageSend, InteractiveTxSigningSession, SharedOwnedInput, SharedOwnedOutput,
 };
 use crate::ln::liquidity_ads::{
-	FundingRate, LiquidityPurchase, PaymentDetails, RequestFunds, WillFund, WillFundRates,
+	self, FundingRate, LiquidityPurchase, PaymentDetails, RequestFunds, WillFund, WillFundRates,
 };
 use crate::ln::msgs;
 use crate::ln::msgs::{ClosingSigned, ClosingSignedFeeRange, DecodeError, OnionErrorPacket};
@@ -1280,6 +1280,10 @@ impl InteractiveTxMsgError {
 		(err, splice_failure)
 	}
 
+	/// Blocknil patch (bLIP-36 G7): an abort on an invalid contribution is reported as
+	/// `NegotiationError` with the text "Abort: Invalid contribution: " and its cause, which a
+	/// buyer's wallet reads to tell it apart (Esra, 2026-12-09, option (a')); pinned by
+	/// `tests::blip36_invalid_contribution_abort_text`.
 	fn reason_from_channel_error(err: &ChannelError) -> NegotiationFailureReason {
 		NegotiationFailureReason::NegotiationError { msg: format!("{:?}", err) }
 	}
@@ -16471,6 +16475,63 @@ where
 		})
 	}
 
+	/// Blocknil patch (LDK API, bLIP-36 stage G7): whether the buyer of a purchase of
+	/// `added_sat` at `rate` (`requested_sats` asked for, at `funding_feerate_per_kw`) can pay
+	/// its fee from its channel balance, by [`liquidity_ads::can_buy`] on the buyer's
+	/// [`Self::splice_balance_floor`], the fee of [`liquidity_ads::fees`], `onchain_share_sat`
+	/// and what the buyer must keep: its reserve of [`liquidity_ads::splice_reserve_sat`] on
+	/// the channel's value plus `added_sat`, with the buyer's dust limit and whether its reserve
+	/// is zero today, and never less than that dust limit. The buyer is us if
+	/// `buyer_is_holder`, else our counterparty.
+	///
+	/// On a zero-reserve channel this is stricter than the splice's own check, which lets the
+	/// buyer's balance reach zero: a buyer is taken as able to pay only if its dust limit is
+	/// left after the fee, so the purchase never leaves it a balance too small for an output
+	/// of its own (Esra, 2026-12-08, stage G design §14 item 3 (a)).
+	///
+	/// `None` when the floor can't be computed; `Some(false)` when the fee or the reserve
+	/// can't be (an amount over the bitcoin supply, a value under the buyer's dust limit), as
+	/// [`liquidity_ads::splice_reserve_sat`] asks.
+	pub(super) fn can_buy_from_balance(
+		&self, buyer_is_holder: bool, rate: &FundingRate, funding_feerate_per_kw: u32,
+		requested_sats: u64, added_sat: u64, onchain_share_sat: u64,
+	) -> Option<bool> {
+		let floor = self.splice_balance_floor()?;
+		let (floor_msat, dust_limit_sat, is_0reserve) = if buyer_is_holder {
+			(
+				floor.holder_msat,
+				self.context.holder_dust_limit_satoshis,
+				self.funding.counterparty_selected_channel_reserve_satoshis == Some(0),
+			)
+		} else {
+			(
+				floor.counterparty_msat,
+				self.context.counterparty_dust_limit_satoshis,
+				self.funding.holder_selected_channel_reserve_satoshis == 0,
+			)
+		};
+		let fee_sat = match liquidity_ads::fees(
+			rate,
+			funding_feerate_per_kw,
+			requested_sats,
+			added_sat,
+			false,
+		) {
+			Ok(fees) => fees.total_sat(),
+			Err(()) => return Some(false),
+		};
+		let reserve_sat = match self.funding.get_value_satoshis().checked_add(added_sat).and_then(
+			|post_value_sat| {
+				liquidity_ads::splice_reserve_sat(post_value_sat, dust_limit_sat, is_0reserve)
+			},
+		) {
+			// The dust limit, on a zero-reserve channel; otherwise the reserve is at least it.
+			Some(reserve_sat) => cmp::max(reserve_sat, dust_limit_sat),
+			None => return Some(false),
+		};
+		Some(liquidity_ads::can_buy(floor_msat, fee_sat, onchain_share_sat, reserve_sat))
+	}
+
 	/// Determines the maximum value that the holder can splice out of the channel, accounting
 	/// for the updated reserves after said splice. This maximum also makes sure the local
 	/// commitment retains at least one output after the splice, which is particularly relevant
@@ -23397,4 +23458,22 @@ mod tests {
 			other => panic!("a purchase without a round was read: {:?}", other.map(|_| ())),
 		}
 	}
+
+	/// Blocknil patch (bLIP-36 G7, Esra, 2026-12-09, option (a')): the text an abort on an
+	/// invalid contribution reaches `Event::SpliceNegotiationFailed` with. ldk-node's
+	/// `payment_type::INVALID_CONTRIBUTION` matches its prefix; a change here changes it there.
+	#[test]
+	fn blip36_invalid_contribution_abort_text() {
+		use crate::events::NegotiationFailureReason;
+		use crate::ln::channel::{ChannelError, InteractiveTxMsgError};
+		use crate::ln::interactivetxs::AbortReason;
+		let err = ChannelError::Abort(AbortReason::InvalidContribution("x".to_owned()));
+		assert_eq!(
+			InteractiveTxMsgError::reason_from_channel_error(&err),
+			NegotiationFailureReason::NegotiationError {
+				msg: "Abort: Invalid contribution: x".to_owned()
+			}
+		);
+	}
+
 }

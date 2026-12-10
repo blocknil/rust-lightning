@@ -21261,6 +21261,18 @@ fn do_test_liquidity_ads_can_buy_fee_only_at_ldk_edge(
 		can_buy(provider_floor.counterparty_msat, 0, BLIP36_FEE_ONLY_SATS, reserve_sat);
 	assert_eq!(wallet_can_buy, seller_can_buy);
 	assert_eq!(wallet_can_buy, offset_sat >= 0);
+	// G7: `can_buy_from_balance` at its edge to the sat on both nodes, with these HTLCs pending,
+	// the fee of the request's rate, and the reserve kept no lower than the wallet's dust limit.
+	blip36_g7_assert_can_buy_edge(
+		wallet,
+		provider,
+		channel_id,
+		&request.funding_rate,
+		blip36_floor_feerate().to_sat_per_kwu() as u32,
+		request.requested_sats,
+		request.requested_sats,
+		reserve_sat.max(wallet_view.0),
+	);
 
 	// The purchase, as far as LDK lets it go.
 	let mut attempt = G3Attempt {
@@ -28154,6 +28166,11 @@ fn do_blip36_initiator_aborts_at_ack(rbf: bool, after: Blip36AfterAbortAtAck) {
 			..
 		} => {
 			assert_eq!(msg, &format!("Abort: {abort_reason}"));
+			// Blocknil patch (bLIP-36 G7): the text the buyer's wallet reads to know it could
+			// not pay at the amounts the seller answered with (ldk-node's
+			// `payment_type::INVALID_CONTRIBUTION`; Esra, 2026-12-09, option (a')). This test
+			// pins it: a change to it changes ldk-node's constant with it.
+			assert!(msg.starts_with("Abort: Invalid contribution: "), "{msg}");
 			let failed = failed.as_ref().map(|failed| failed.contribution());
 			assert_eq!(failed, Some(&contribution));
 		},
@@ -33106,6 +33123,68 @@ fn blip36_g4a_type_130_with_htlcs_pending_both_ways() {
 	blip36_assert_payments_flow(provider, wallet);
 }
 
+/// G7: `can_buy_from_balance` for `buyer`, on `buyer` (the buyer is us) and on `seller` (the
+/// buyer is the counterparty), at its edge to the sat. The buyer's floor as each node reports it
+/// (the two equal), less the fee for `requested_sats` with `added_sat` added and `kept_sat`, is
+/// the most the buyer's share can be: there both answer yes, one sat more both answer no. A
+/// buyer whose floor can't cover the fee and `kept_sat` is answered no with no share at all.
+#[cfg(test)]
+fn blip36_g7_assert_can_buy_edge<'a, 'b, 'c>(
+	buyer: &Node<'a, 'b, 'c>, seller: &Node<'a, 'b, 'c>, channel_id: ChannelId,
+	rate: &crate::ln::liquidity_ads::FundingRate, feerate_per_kw: u32, requested_sats: u64,
+	added_sat: u64, kept_sat: u64,
+) {
+	let buyer_id = buyer.node.get_our_node_id();
+	let seller_id = seller.node.get_our_node_id();
+	let details = |node: &Node<'a, 'b, 'c>| {
+		node.node.list_channels().into_iter().find(|c| c.channel_id == channel_id).unwrap()
+	};
+	let floor_msat = details(buyer).splice_balance_floor.unwrap().holder_msat;
+	assert_eq!(details(seller).splice_balance_floor.unwrap().counterparty_msat, floor_msat);
+	let fee_sat =
+		crate::ln::liquidity_ads::fees(rate, feerate_per_kw, requested_sats, added_sat, false)
+			.unwrap()
+			.total_sat();
+	let answers = |share_sat: u64| {
+		let on_buyer = buyer
+			.node
+			.can_buy_from_balance(
+				&channel_id,
+				&seller_id,
+				true,
+				rate,
+				feerate_per_kw,
+				requested_sats,
+				added_sat,
+				share_sat,
+			)
+			.unwrap();
+		let on_seller = seller
+			.node
+			.can_buy_from_balance(
+				&channel_id,
+				&buyer_id,
+				false,
+				rate,
+				feerate_per_kw,
+				requested_sats,
+				added_sat,
+				share_sat,
+			)
+			.unwrap();
+		assert_eq!(on_buyer, on_seller, "share {share_sat}");
+		on_buyer
+	};
+	match (floor_msat / 1000).checked_sub(fee_sat + kept_sat) {
+		Some(most_share_sat) => {
+			assert_eq!(floor_msat % 1000, 0);
+			assert_eq!(answers(most_share_sat), Some(true), "at the edge");
+			assert_eq!(answers(most_share_sat + 1), Some(false), "one sat past it");
+		},
+		None => assert_eq!(answers(0), Some(false), "short of the fee and what it keeps"),
+	}
+}
+
 /// How a test of the buyer's edge ends.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -33142,6 +33221,57 @@ fn blip36_g4a_buyer_one_sat_short_of_the_edge() {
 		] {
 			do_blip36_g4a_buyer_at_the_edge(reserve, edge);
 		}
+	}
+}
+
+#[test]
+fn blip36_g7_can_buy_reads_the_buyers_own_reserve_and_dust_limit() {
+	// G7: each side's answer uses the reserve the other side selected for the buyer and the
+	// buyer's own dust limit, never the other side's. On a 1%-reserve channel, the wallet then
+	// selects no reserve for the provider and the provider's dust limit is raised, on both
+	// nodes' views: the provider as the buyer keeps its dust limit, the wallet still 1%.
+	use crate::ln::liquidity_ads::splice_reserve_sat;
+	const PROVIDER_DUST_LIMIT_SAT: u64 = 700;
+	let rate = blip36_funding_rate();
+	let reserve = Blip36G4aReserve::OnePercent;
+	blip36_g4a_network!(nodes, provider, wallet, channel_id, reserve, 40_000_000, rate);
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(wallet, provider, per_peer_state_lock, peer_state_lock, channel_id);
+		chan.funding_mut().holder_selected_channel_reserve_satoshis = 0;
+		chan.context_mut().counterparty_dust_limit_satoshis = PROVIDER_DUST_LIMIT_SAT;
+	}
+	{
+		let per_peer_state_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(provider, wallet, per_peer_state_lock, peer_state_lock, channel_id);
+		chan.funding_mut().counterparty_selected_channel_reserve_satoshis = Some(0);
+		chan.context_mut().holder_dust_limit_satoshis = PROVIDER_DUST_LIMIT_SAT;
+	}
+	let (wallet_dust, _, _, selected_for_wallet) =
+		liquidity_ads_reserve_view(wallet, provider, channel_id);
+	assert!(selected_for_wallet > 0);
+	let feerate_per_kw = blip36_floor_feerate().to_sat_per_kwu() as u32;
+	let requested = 50_000;
+	let value = 100_000;
+	let wallet_kept = splice_reserve_sat(value + requested, wallet_dust, false).unwrap();
+	assert_eq!(wallet_kept, 1_500);
+	for (buyer, seller, kept) in
+		[(wallet, provider, wallet_kept), (provider, wallet, PROVIDER_DUST_LIMIT_SAT)]
+	{
+		blip36_g7_assert_can_buy_edge(
+			buyer,
+			seller,
+			channel_id,
+			&rate,
+			feerate_per_kw,
+			requested,
+			requested,
+			kept,
+		);
 	}
 }
 
@@ -33209,6 +33339,67 @@ fn do_blip36_g4a_buyer_at_the_edge(reserve: Blip36G4aReserve, edge: Blip36G4aEdg
 	}
 	assert!(can_buy(can_buy_edge * 1000, fee, share, can_buy_reserve));
 	assert!(!can_buy((can_buy_edge - 1) * 1000, fee, share, can_buy_reserve));
+	// G7's `can_buy_from_balance`, on both nodes, the wallet the buyer: it keeps the reserve of
+	// the value plus what the seller adds, and never less than its dust limit (§14 item 3 (a):
+	// on the zero branch it keeps the dust limit, where LDK's edge keeps nothing). Its edge, to
+	// the sat, found by moving the share it is given: with the seller adding what was asked,
+	// and 1,500 sats more (the reserve rises by 15 sats on the 1% branch only; the fee, on
+	// `min(added, requested)`, doesn't).
+	let feerate_per_kw = blip36_floor_feerate().to_sat_per_kwu() as u32;
+	for (added, kept) in [(requested, 0), (requested + 1_500, 15)] {
+		let kept = match reserve {
+			Blip36G4aReserve::Zero => wallet_dust,
+			Blip36G4aReserve::DustLimit => BLIP36_G4A_WALLET_DUST_LIMIT_SAT,
+			Blip36G4aReserve::OnePercent => can_buy_reserve + kept,
+		};
+		assert_eq!(
+			kept,
+			splice_reserve_sat(100_000 + added, wallet_dust, selected_for_wallet == 0)
+				.unwrap()
+				.max(wallet_dust)
+		);
+		blip36_g7_assert_can_buy_edge(
+			wallet,
+			provider,
+			channel_id,
+			&rate,
+			feerate_per_kw,
+			requested,
+			added,
+			kept,
+		);
+	}
+	// The provider as the buyer: its own floor and reserve, read on both nodes.
+	let (provider_dust, _, _, selected_for_provider) =
+		liquidity_ads_reserve_view(provider, wallet, channel_id);
+	let provider_kept =
+		splice_reserve_sat(100_000 + requested, provider_dust, selected_for_provider == 0)
+			.unwrap()
+			.max(provider_dust);
+	blip36_g7_assert_can_buy_edge(
+		provider,
+		wallet,
+		channel_id,
+		&rate,
+		feerate_per_kw,
+		requested,
+		requested,
+		provider_kept,
+	);
+	// No such channel with that peer.
+	assert!(wallet
+		.node
+		.can_buy_from_balance(
+			&ChannelId([7; 32]),
+			&provider_id,
+			true,
+			&rate,
+			feerate_per_kw,
+			requested,
+			requested,
+			share
+		)
+		.is_err());
 
 	let request = blip36_g4a_request(130, requested, rate, 1);
 	let funding_template = wallet.node.splice_channel(&channel_id, &provider_id).unwrap();
