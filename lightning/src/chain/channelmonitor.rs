@@ -1433,6 +1433,22 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	/// `None` for monitors where funding confirmed pre-LDK 0.3.
 	funding_tx_confirmed_in: Option<(u32, BlockHash)>,
 
+	/// Blocknil patch (I10): the fundings replaced by a splice that was locked before it
+	/// confirmed (`option_zeroconf`), oldest first. Until the current funding has
+	/// [`ANTI_REORG_DELAY`] confirmations, an older funding's output is still unspent on chain,
+	/// and a commitment transaction of it can confirm instead of the splice. BOLT 5 requires
+	/// monitoring any output that is not irrevocably resolved, so each one stays watched (its
+	/// outpoint stays in `outputs_to_watch`) and a spend of it is handled as a close with its own
+	/// scope. BOLT 2 lets a node discard ancestors once `splice_locked` is exchanged ("MAY"); we
+	/// keep them until the splice is final. Empty for every funding locked once confirmed.
+	locked_ancestor_fundings: Vec<FundingScope>,
+	/// Blocknil patch (I10): set when a transaction spending one of
+	/// `locked_ancestor_fundings` confirmed (the channel is then closed through that funding):
+	/// the funding txid, the spending txid, and the height it confirmed at. While set,
+	/// [`get_confirmed_funding_scope`] returns that funding's scope. Cleared if the spend is
+	/// reorged out.
+	ancestor_funding_spent: Option<(Txid, Txid, u32)>,
+
 	/// [`ChannelMonitor`]s written by LDK prior to 0.1 need to be re-persisted after startup. To
 	/// make deciding whether to do so simple, here we track whether this monitor was last written
 	/// prior to 0.1.
@@ -1442,6 +1458,29 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 // Returns a `&FundingScope` for the one we are currently observing/handling commitment transactions
 // for on the chain.
 macro_rules! get_confirmed_funding_scope {
+	($self: expr) => {
+		// Blocknil patch (I10): a spent locked ancestor funding comes first: the channel was
+		// closed through it, so its scope is the one on chain.
+		if let Some((ancestor_funding_txid, _, _)) = $self.ancestor_funding_spent {
+			$self
+				.locked_ancestor_fundings
+				.iter()
+				.find(|funding| funding.funding_txid() == ancestor_funding_txid)
+				.expect("FundingScope for a spent locked ancestor funding must exist")
+		} else {
+			get_holder_funding_scope!($self)
+		}
+	};
+}
+
+// Blocknil patch (I10): the scope for our own (holder) commitment: `get_confirmed_funding_scope`
+// without the locked ancestor fundings. An ancestor's holder commitment is frozen at the lock,
+// while `current_holder_htlc_data` and `prev_holder_htlc_data` move on with the current funding,
+// so its holder commitments can't be paired with them. Nor would we ever broadcast one: once an
+// update follows the lock, every holder commitment of an ancestor is revoked. Holder data, and
+// any claim of our own commitment, therefore always come from the current (or confirmed
+// alternative) funding, even when the channel closed through an ancestor.
+macro_rules! get_holder_funding_scope {
 	($self: expr) => {
 		$self
 			.alternative_funding_confirmed
@@ -1463,18 +1502,18 @@ macro_rules! get_confirmed_funding_scope {
 #[rustfmt::skip]
 macro_rules! holder_commitment_htlcs {
 	($self: expr, CURRENT) => {{
-		let funding = get_confirmed_funding_scope!($self);
+		let funding = get_holder_funding_scope!($self); // Blocknil patch (I10)
 		funding.current_holder_commitment_tx.nondust_htlcs().iter()
 			.chain($self.current_holder_htlc_data.dust_htlcs.iter().map(|(htlc, _)| htlc))
 	}};
 	($self: expr, CURRENT_WITH_SOURCES) => {{
-		let funding = get_confirmed_funding_scope!($self);
+		let funding = get_holder_funding_scope!($self); // Blocknil patch (I10)
 		holder_commitment_htlcs!(
 			&funding.current_holder_commitment_tx, &$self.current_holder_htlc_data
 		)
 	}};
 	($self: expr, PREV) => {{
-		let funding = get_confirmed_funding_scope!($self);
+		let funding = get_holder_funding_scope!($self); // Blocknil patch (I10)
 		funding.prev_holder_commitment_tx.as_ref().map(|tx| {
 			let dust_htlcs = $self.prev_holder_htlc_data.as_ref().unwrap().dust_htlcs.iter()
 				.map(|(htlc, _)| htlc);
@@ -1482,7 +1521,7 @@ macro_rules! holder_commitment_htlcs {
 		})
 	}};
 	($self: expr, PREV_WITH_SOURCES) => {{
-		let funding = get_confirmed_funding_scope!($self);
+		let funding = get_holder_funding_scope!($self); // Blocknil patch (I10)
 		funding.prev_holder_commitment_tx.as_ref().map(|tx| {
 			holder_commitment_htlcs!(tx, $self.prev_holder_htlc_data.as_ref().unwrap())
 		})
@@ -1801,6 +1840,13 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 		(43, channel_monitor.funding_tx_confirmed_in, option),
 		(45, alternative_funding_confirmed_block, option),
 		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
+		// Blocknil patch (I10). Odd: an empty list writes nothing, and a build without I10
+		// ignores a non-empty one and behaves as before (the watch is lost, nothing breaks).
+		(410411, channel_monitor.locked_ancestor_fundings, optional_vec),
+		// Blocknil patch (I10). Even on purpose: it is set only once the channel closed through
+		// a locked ancestor funding, and a build without I10 would then claim and report
+		// balances with the wrong funding's scope. It refuses to read the monitor instead.
+		(410412, channel_monitor.ancestor_funding_spent, option),
 	});
 
 	Ok(())
@@ -2020,6 +2066,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 
 			funding_tx_confirmed_in: None,
 			alternative_funding_confirmed: None,
+			locked_ancestor_fundings: Vec::new(),
+			ancestor_funding_spent: None,
 
 			written_by_0_1_or_later: true,
 		};
@@ -2134,6 +2182,20 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		self.inner.lock().unwrap().get_funding_txo()
 	}
 
+	/// Blocknil patch (I10), for tests: the locked ancestor fundings still watched.
+	#[cfg(any(test, feature = "_test_utils"))]
+	pub(crate) fn locked_ancestor_funding_txids(&self) -> Vec<Txid> {
+		let inner = self.inner.lock().unwrap();
+		inner.locked_ancestor_fundings.iter().map(|funding| funding.funding_txid()).collect()
+	}
+
+	/// Blocknil patch (I10), for tests: the funding whose scope claims and balances use.
+	#[cfg(test)]
+	pub(crate) fn confirmed_funding_txid(&self) -> Txid {
+		let inner = self.inner.lock().unwrap();
+		get_confirmed_funding_scope!(inner).funding_txid()
+	}
+
 	pub(crate) fn written_by_0_1_or_later(&self) -> bool {
 		self.inner.lock().unwrap().written_by_0_1_or_later
 	}
@@ -2168,7 +2230,12 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	pub fn load_outputs_to_watch<F: chain::Filter, L: Logger>(&self, filter: &F, logger: &L) {
 		let lock = self.inner.lock().unwrap();
 		let logger = WithChannelMonitor::from_impl(logger, &*lock, None);
-		for funding in core::iter::once(&lock.funding).chain(&lock.pending_funding) {
+		// Blocknil patch (I10): and the locked ancestor fundings, registered while they were the
+		// funding, so a reloaded monitor registers what it did before the reload.
+		for funding in core::iter::once(&lock.funding)
+			.chain(&lock.pending_funding)
+			.chain(&lock.locked_ancestor_fundings)
+		{
 			let funding_outpoint = funding.funding_outpoint();
 			log_trace!(&logger, "Registering funding outpoint {} with the filter to monitor confirmations", &funding_outpoint);
 			let script_pubkey = funding.channel_parameters.make_funding_redeemscript().to_p2wsh();
@@ -2991,7 +3058,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 						// confirmation with the same height or have never met our dust amount.
 					}
 				}
-				if Some(txid) == funding_spent.current_counterparty_commitment_txid || Some(txid) == funding_spent.prev_counterparty_commitment_txid {
+				// Blocknil patch (I10): by number, for a locked ancestor funding's frozen txids.
+				if us.is_unrevoked_counterparty_commitment(funding_spent, &txid) {
 					walk_htlcs!(false, false, counterparty_tx_htlcs.iter().map(|(a, b)| (a, b.as_ref().map(|b| &**b))));
 				} else {
 					walk_htlcs!(false, true, counterparty_tx_htlcs.iter().map(|(a, b)| (a, b.as_ref().map(|b| &**b))));
@@ -3320,9 +3388,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 
 		let funding = get_confirmed_funding_scope!(us);
 
-		if Some(confirmed_txid) == funding.current_counterparty_commitment_txid
-			|| Some(confirmed_txid) == funding.prev_counterparty_commitment_txid
-		{
+		// Blocknil patch (I10): by number, for a locked ancestor funding's frozen txids.
+		if us.is_unrevoked_counterparty_commitment(funding, &confirmed_txid) {
 			let htlcs = funding.counterparty_claimable_outpoints.get(&confirmed_txid).unwrap();
 			walk_htlcs!(htlcs.iter().filter_map(|(a, b)| {
 				if let &Some(ref source) = b {
@@ -3542,7 +3609,12 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				}
 			}
 		};
-		core::iter::once(&mut self.funding).chain(&mut self.pending_funding).for_each(prune_htlc_sources);
+		// Blocknil patch (I10): the locked ancestor fundings' commitments are revoked by the same
+		// secrets, so they are pruned the same way.
+		core::iter::once(&mut self.funding)
+			.chain(&mut self.pending_funding)
+			.chain(&mut self.locked_ancestor_fundings)
+			.for_each(prune_htlc_sources);
 
 		if !self.payment_preimages.is_empty() {
 			let min_idx = self.get_min_seen_secret();
@@ -3988,7 +4060,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&mut self, generate_monitor_event_with_reason: Option<ClosureReason>,
 		require_funding_seen: bool,
 	) -> (Vec<PackageTemplate>, Vec<TransactionOutputs>) {
-		let funding = get_confirmed_funding_scope!(self);
+		// Blocknil patch (I10): never an ancestor's commitment (see `get_holder_funding_scope`).
+		let funding = get_holder_funding_scope!(self);
 		let holder_commitment_tx = &funding.current_holder_commitment_tx;
 		let funding_outp = HolderFundingOutput::build(
 			holder_commitment_tx.clone(),
@@ -4062,6 +4135,24 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
 		require_funding_seen: bool,
 	) {
+		self.queue_latest_holder_commitment_txn_for_broadcast_as_of(
+			broadcaster, fee_estimator, logger, require_funding_seen, None,
+		);
+	}
+
+	/// Blocknil patch (I10): as `queue_latest_holder_commitment_txn_for_broadcast`, but an
+	/// unconfirmed funding's claim is registered at `unconfirmed_funding_height` rather than the
+	/// best block. A claim is erased by any later rewind below the height it is registered at. The
+	/// I10 re-queue (a kept funding's spend reorged out) passes 0. Its input, the unconfirmed
+	/// current funding output, is not removed by any reorg. During the reorg the best block is still
+	/// the old tip, so a claim registered there would be dropped by the rewind to the new tip
+	/// (`best_block_updated` after `transaction_unconfirmed`) or by a second, deeper reorg, and
+	/// nothing would queue it again. If the old commitment confirms again, the claim is abandoned
+	/// as before.
+	fn queue_latest_holder_commitment_txn_for_broadcast_as_of<B: BroadcasterInterface, F: FeeEstimator, L: Logger>(
+		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
+		require_funding_seen: bool, unconfirmed_funding_height: Option<u32>,
+	) {
 		let reason = ClosureReason::HolderForceClosed {
 			broadcasted_latest_txn: Some(true),
 			message: "ChannelMonitor-initiated commitment transaction broadcast".to_owned(),
@@ -4083,6 +4174,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			.alternative_funding_confirmed
 			.map(|(_, height, _)| height)
 			.or(self.funding_tx_confirmed_in.map(|(height, _)| height))
+			.or(unconfirmed_funding_height)
 			.unwrap_or(self.best_block.height);
 		self.onchain_tx_handler.update_claims_view_from_requests(
 			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
@@ -4271,12 +4363,39 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 
 		let no_further_updates_allowed = self.no_further_updates_allowed();
 
+		// Blocknil patch (I10): a splice locked before it confirmed (`option_zeroconf`) doesn't
+		// spend the previous funding on chain yet, and a commitment of the previous funding can
+		// still confirm instead. Keep the previous funding watched, with its scope, until the
+		// new one has `ANTI_REORG_DELAY` confirmations (see `locked_ancestor_fundings`). Its
+		// confirmation is known here only through `alternative_funding_confirmed`; a splice
+		// already confirmed but not yet that deep (the lock completing late, e.g. after a
+		// reconnection) is kept too, and `drop_final_locked_ancestor_fundings` drops it at that
+		// depth. Without the block hash (a monitor read from a version that didn't write it) the
+		// depth can't be followed, so the previous funding is dropped as before.
+		let keep_prev_funding = match self.alternative_funding_confirmed {
+			Some((txid, conf_height, conf_hash)) if txid == new_funding_txid => {
+				conf_hash.is_some() && self.best_block.height + 1 < conf_height + ANTI_REORG_DELAY
+			},
+			_ => true,
+		};
+
 		// The swap above places the previous `FundingScope` into `pending_funding`.
 		for funding in &self.pending_funding {
+			if keep_prev_funding && funding.funding_txid() == prev_funding_txid {
+				continue;
+			}
 			self.outputs_to_watch.remove(&funding.funding_txid());
 		}
 		let mut discarded_funding = Vec::new();
 		mem::swap(&mut self.pending_funding, &mut discarded_funding);
+		if keep_prev_funding {
+			if let Some(idx) = discarded_funding
+				.iter()
+				.position(|funding| funding.funding_txid() == prev_funding_txid)
+			{
+				self.locked_ancestor_fundings.push(discarded_funding.remove(idx));
+			}
+		}
 		self.funding_tx_confirmed_in = None;
 		let discarded_funding = discarded_funding
 			.into_iter()
@@ -4300,6 +4419,72 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 
 		Ok(())
+	}
+
+	/// Blocknil patch (I10): whether `txid` is an unrevoked counterparty commitment of `funding`.
+	/// A locked ancestor funding's commitment txids are frozen at the lock, so its "current" one
+	/// is revoked by the next secret received after it; a confirmed commitment's number (kept in
+	/// `counterparty_commitment_txn_on_chain`) decides. For any other funding this gives the same
+	/// answer as comparing with its current and previous txids.
+	fn is_unrevoked_counterparty_commitment(&self, funding: &FundingScope, txid: &Txid) -> bool {
+		if Some(*txid) != funding.current_counterparty_commitment_txid
+			&& Some(*txid) != funding.prev_counterparty_commitment_txid
+		{
+			return false;
+		}
+		match self.counterparty_commitment_txn_on_chain.get(txid) {
+			Some(commitment_number) => *commitment_number < self.get_min_seen_secret(),
+			None => true,
+		}
+	}
+
+	/// Blocknil patch (I10): once the current funding has [`ANTI_REORG_DELAY`] confirmations,
+	/// every locked ancestor funding is spent for good (each splice spends its parent), so they
+	/// stop being watched. Kept for good if one of them was spent instead: the channel closed
+	/// through it, and its scope is the one claims and balances use.
+	fn drop_final_locked_ancestor_fundings<L: Logger>(&mut self, logger: &L) {
+		if self.locked_ancestor_fundings.is_empty() || self.ancestor_funding_spent.is_some() {
+			return;
+		}
+		let conf_height = match self.funding_tx_confirmed_in {
+			Some((conf_height, _)) => conf_height,
+			None => return,
+		};
+		if self.best_block.height + 1 < conf_height + ANTI_REORG_DELAY {
+			return;
+		}
+		for funding in self.locked_ancestor_fundings.drain(..) {
+			let funding_txid = funding.funding_txid();
+			log_debug!(
+				logger,
+				"Funding {} is final: no longer watching its ancestor funding {}",
+				self.funding.funding_txid(),
+				funding_txid
+			);
+			self.outputs_to_watch.remove(&funding_txid);
+		}
+	}
+
+	/// Blocknil patch (I10): forget a spend of a locked ancestor funding that is no longer
+	/// confirmed, so the current funding's scope is used again. Returns whether it did, so a
+	/// caller can queue our commitment of the current funding again (its claim was abandoned when
+	/// the spend confirmed).
+	fn unconfirm_ancestor_funding_spend<L: Logger>(
+		&mut self, still_confirmed: impl Fn(&Txid, u32) -> bool, logger: &L,
+	) -> bool {
+		if let Some((funding_txid, spend_txid, height)) = self.ancestor_funding_spent {
+			if !still_confirmed(&spend_txid, height) {
+				log_info!(
+					logger,
+					"Spend {} of ancestor funding {} is no longer confirmed",
+					spend_txid,
+					funding_txid
+				);
+				self.ancestor_funding_spent = None;
+				return true;
+			}
+		}
+		false
 	}
 
 	#[rustfmt::skip]
@@ -5000,6 +5185,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// applied.
 		let channel_parameters = core::iter::once(&self.funding)
 			.chain(&self.pending_funding)
+			.chain(&self.locked_ancestor_fundings) // Blocknil patch (I10)
 			.find(|funding| funding.counterparty_claimable_outpoints.contains_key(commitment_txid))
 			.map(|funding| &funding.channel_parameters)
 			.ok_or(())?;
@@ -5561,7 +5747,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			}
 			// If we have generated claims for counterparty_commitment_txid earlier, we can rely on always
 			// having claim related htlcs for counterparty_commitment_txid in counterparty_claimable_outpoints.
-			for funding in core::iter::once(&self.funding).chain(self.pending_funding.iter()) {
+			// Blocknil patch (I10): and the locked ancestor fundings'.
+			for funding in core::iter::once(&self.funding)
+				.chain(self.pending_funding.iter())
+				.chain(self.locked_ancestor_fundings.iter())
+			{
 				let mut found_claim = false;
 				for (htlc, _) in funding.counterparty_claimable_outpoints.get(counterparty_commitment_txid).unwrap_or(&vec![]) {
 					let mut outpoint = BitcoinOutPoint { txid: *counterparty_commitment_txid, vout: 0 };
@@ -5580,7 +5770,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Cancel any pending claims for any holder commitments in case they had previously
 		// confirmed or been signed (in which case we will start attempting to claim without
 		// waiting for confirmation).
-		for funding in core::iter::once(&self.funding).chain(self.pending_funding.iter()) {
+		// Blocknil patch (I10): and the locked ancestor fundings'.
+		for funding in core::iter::once(&self.funding)
+			.chain(self.pending_funding.iter())
+			.chain(self.locked_ancestor_fundings.iter())
+		{
 			if funding.current_holder_commitment_tx.trust().txid() != *confirmed_commitment_txid {
 				let mut found_claim = false;
 				let txid = funding.current_holder_commitment_tx.trust().txid();
@@ -5704,6 +5898,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			self.best_block = BlockLocator::new(block_hash, height);
 			log_trace!(logger, "Best block re-orged, replaced with new block {} at height {}", block_hash, height);
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= height);
+			// Blocknil patch (I10). As for an alternative funding, this path doesn't queue our
+			// commitment again; `blocks_disconnected` and `transaction_unconfirmed` do.
+			let _ = self.unconfirm_ancestor_funding_spend(|_, spend_height| spend_height <= height, logger);
 
 			let conf_target = self.closure_conf_target();
 			self.onchain_tx_handler.blocks_disconnected(
@@ -5880,6 +6077,41 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				// commitment transactions and HTLC transactions will all only ever have one input
 				// (except for HTLC transactions for channels with anchor outputs), which is an easy
 				// way to filter out any potential non-matching txn for lazy filters.
+				// Blocknil patch (I10): a locked ancestor funding is still a funding of this
+				// channel until the splice that replaced it is final. A transaction spending it is
+				// a close, as for the current funding, unless it is one of the channel's own
+				// funding transactions: a splice with a single (shared) input confirming.
+				let is_own_funding_tx = txid == self.funding.funding_txid()
+					|| self.locked_ancestor_fundings.iter().any(|funding| funding.funding_txid() == txid);
+				let ancestor_funding_txid_spent = if is_own_funding_tx {
+					None
+				} else {
+					self.locked_ancestor_fundings
+						.iter()
+						.find(|funding| {
+							let funding_outpoint = funding.funding_outpoint().into_bitcoin_outpoint();
+							funding_outpoint == tx.input[0].previous_output
+						})
+						.map(|funding| funding.funding_txid())
+				};
+				if let Some(ancestor_funding_txid) = ancestor_funding_txid_spent {
+					if self.ancestor_funding_spent.is_none() {
+						log_info!(logger, "Funding {ancestor_funding_txid}, replaced by a locked splice that is not final, spent by txid {txid}");
+						self.ancestor_funding_spent = Some((ancestor_funding_txid, txid, height));
+						// The current funding (and any pending one) can no longer confirm: drop a
+						// claim of our commitment of it, which would otherwise be broadcast and
+						// bumped for good, its input never seen spent.
+						let unconfirmable_funding_outpoints = core::iter::once(&self.funding)
+							.chain(self.pending_funding.iter())
+							.map(|funding| funding.funding_outpoint().into_bitcoin_outpoint())
+							.collect::<Vec<_>>();
+						for outpoint in unconfirmable_funding_outpoints {
+							if self.onchain_tx_handler.abandon_claim(&outpoint) {
+								log_info!(logger, "Abandoned the claim of our commitment spending {outpoint}, which can no longer confirm");
+							}
+						}
+					}
+				}
 				if let Some(funding_txid_spent) = core::iter::once(&self.funding)
 					.chain(self.pending_funding.iter())
 					.find(|funding| {
@@ -5887,11 +6119,13 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						funding_outpoint == tx.input[0].previous_output
 					})
 					.map(|funding| funding.funding_txid())
+					.or(ancestor_funding_txid_spent)
 				{
 					assert_eq!(
 						funding_txid_spent,
-						self.alternative_funding_confirmed
+						self.ancestor_funding_spent
 							.map(|(txid, _, _)| txid)
+							.or(self.alternative_funding_confirmed.map(|(txid, _, _)| txid))
 							.unwrap_or_else(|| self.funding.funding_txid())
 					);
 					log_info!(logger, "Channel closed by funding output spend in txid {txid}");
@@ -6016,6 +6250,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	) -> Vec<TransactionOutputs> {
 		log_trace!(logger, "Processing {} matched transactions for block at height {}.", txn_matched.len(), conf_height);
 		debug_assert!(self.best_block.height >= conf_height);
+
+		self.drop_final_locked_ancestor_fundings(logger);
 
 		// Only generate claims if we haven't already done so (e.g., in transactions_confirmed).
 		if claimable_outpoints.is_empty() {
@@ -6283,6 +6519,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		//- htlc update there as failure-trigger tx (revoked commitment tx, non-revoked commitment tx, HTLC-timeout tx) has been disconnected
 		//- maturing spendable output has transaction paying us has been disconnected
 		self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= new_height);
+		let ancestor_funding_spend_unconfirmed =
+			self.unconfirm_ancestor_funding_spend(|_, height| height <= new_height, logger);
 
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
 		if let Some((conf_height, _)) = self.funding_tx_confirmed_in.as_ref() {
@@ -6291,8 +6529,20 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			}
 		}
 
-		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
+		// Blocknil patch (I10): with the ancestor's spend gone, the current funding can confirm
+		// again: its claims were abandoned when the spend confirmed, so they are queued again, as
+		// below for an alternative funding's reorg. `funding_spend_seen` covers a close we never
+		// signed for ourselves (the manager's force-close was skipped as already on chain).
 		let mut should_broadcast_commitment = false;
+		let mut requeue_height = None;
+		if ancestor_funding_spend_unconfirmed && (self.holder_tx_signed || self.funding_spend_seen) {
+			let new_holder_commitment_txid =
+				self.funding.current_holder_commitment_tx.trust().txid();
+			self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
+			should_broadcast_commitment = true;
+			requeue_height = Some(0);
+		}
+		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
 		if let Some((_, conf_height, _)) = self.alternative_funding_confirmed.as_ref() {
 			if *conf_height > new_height {
 				self.alternative_funding_confirmed.take();
@@ -6317,7 +6567,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Only attempt to broadcast the new commitment after the `block_disconnected` call above so that
 		// it doesn't get removed from the set of pending claims.
 		if should_broadcast_commitment {
-			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, &bounded_fee_estimator, logger, true);
+			self.queue_latest_holder_commitment_txn_for_broadcast_as_of(&broadcaster, &bounded_fee_estimator, logger, true, requeue_height);
 		}
 
 		self.best_block = fork_point;
@@ -6349,13 +6599,34 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 
 		debug_assert!(!self.onchain_events_awaiting_threshold_conf.iter().any(|ref entry| entry.txid == *txid));
 
+		// Blocknil patch (I10): the spend of a locked ancestor funding is gone if it is this
+		// transaction, or if it confirmed at or above the height this transaction implies.
+		let ancestor_funding_spend_unconfirmed = self.unconfirm_ancestor_funding_spend(
+			|spend_txid, spend_height| {
+				spend_txid != txid && removed_height.map_or(true, |removed| spend_height < removed)
+			},
+			logger,
+		);
+
 		if self.funding_tx_confirmed_in.is_some() && self.funding.funding_txid() == *txid {
 			log_info!(logger, "Funding transaction {} was unconfirmed", txid);
 			self.funding_tx_confirmed_in.take();
 		}
 
-		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
+		// Blocknil patch (I10): with the ancestor's spend gone, the current funding can confirm
+		// again: its claims were abandoned when the spend confirmed, so they are queued again, as
+		// below for an alternative funding's reorg. `funding_spend_seen` covers a close we never
+		// signed for ourselves (the manager's force-close was skipped as already on chain).
 		let mut should_broadcast_commitment = false;
+		let mut requeue_height = None;
+		if ancestor_funding_spend_unconfirmed && (self.holder_tx_signed || self.funding_spend_seen) {
+			let new_holder_commitment_txid =
+				self.funding.current_holder_commitment_tx.trust().txid();
+			self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
+			should_broadcast_commitment = true;
+			requeue_height = Some(0);
+		}
+		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
 		if let Some((alternative_funding_txid, _, _)) = self.alternative_funding_confirmed.as_ref() {
 			if alternative_funding_txid == txid {
 				self.alternative_funding_confirmed.take();
@@ -6379,7 +6650,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Only attempt to broadcast the new commitment after the `transaction_unconfirmed` call above so
 		//  that it doesn't get removed from the set of pending claims.
 		if should_broadcast_commitment {
-			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, true);
+			self.queue_latest_holder_commitment_txn_for_broadcast_as_of(&broadcaster, fee_estimator, logger, true, requeue_height);
 		}
 	}
 
@@ -7068,6 +7339,8 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 		let mut current_funding_contribution = None;
 		let mut funding_tx_confirmed_in = None;
 		let mut alternative_funding_confirmed_block = None;
+		let mut locked_ancestor_fundings = Some(Vec::new());
+		let mut ancestor_funding_spent: Option<(Txid, Txid, u32)> = None;
 		read_tlv_fields!(reader, {
 			(1, funding_spend_confirmed, option),
 			(3, htlcs_resolved_on_chain, optional_vec),
@@ -7095,6 +7368,8 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			(43, funding_tx_confirmed_in, option),
 			(45, alternative_funding_confirmed_block, option),
 			(49, funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
+			(410411, locked_ancestor_fundings, optional_vec), // Blocknil patch (I10)
+			(410412, ancestor_funding_spent, option), // Blocknil patch (I10)
 		});
 		if let Some(previous_blocks) = best_block_previous_blocks {
 			best_block.previous_blocks = previous_blocks;
@@ -7107,6 +7382,19 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 		}
 		let alternative_funding_confirmed = legacy_alternative_funding_confirmed
 			.map(|(txid, height)| (txid, height, alternative_funding_confirmed_block));
+
+		// Blocknil patch (I10): a spent ancestor must be one we kept, or
+		// `get_confirmed_funding_scope` would panic.
+		if let Some((ancestor_funding_txid, _, _)) = ancestor_funding_spent {
+			if !locked_ancestor_fundings
+				.as_ref()
+				.unwrap()
+				.iter()
+				.any(|funding: &FundingScope| funding.funding_txid() == ancestor_funding_txid)
+			{
+				return Err(DecodeError::InvalidValue);
+			}
+		}
 
 		// Note that `payment_preimages_with_info` was added (and is always written) in LDK 0.1, so
 		// we can use it to determine if this monitor was last written by LDK 0.1 or later.
@@ -7288,6 +7576,8 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 
 			funding_tx_confirmed_in,
 			alternative_funding_confirmed,
+			locked_ancestor_fundings: locked_ancestor_fundings.unwrap(),
+			ancestor_funding_spent,
 
 			written_by_0_1_or_later,
 		});
