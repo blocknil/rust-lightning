@@ -538,6 +538,12 @@ fn do_test_ancestor_commitment_reorged_out(style: ConnectStyle, own_force_close:
 	assert_eq!(monitor_funding(&nodes[0]), splice_txid);
 	assert!(get_monitor!(nodes[0], channel_id).locked_ancestor_funding_txids().is_empty());
 	assert!(!watches(&nodes[0], channel_id, funding_tx.compute_txid()));
+	// Still queued once the splice is final: the claim survived every way of rewinding the tip
+	// (re-check N4: with `best_block_updated` after `transaction_unconfirmed`, it was dropped).
+	assert!(
+		commitment_of_funding_queued(&nodes[0], splice_txid),
+		"node 0's commitment of the splice must still be claimed"
+	);
 	// Balances are read from the splice's scope without a panic.
 	let _ = get_monitor!(nodes[0], channel_id).get_claimable_balances();
 	nodes[0].node.get_and_clear_pending_events();
