@@ -4378,10 +4378,17 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// spend the previous funding on chain yet, and a commitment of the previous funding can
 		// still confirm instead. Keep the previous funding watched, with its scope, until the
 		// new one has `ANTI_REORG_DELAY` confirmations (see `locked_ancestor_fundings`). Its
-		// confirmation is known here only through `alternative_funding_confirmed`.
-		let keep_prev_funding = !self
-			.alternative_funding_confirmed
-			.is_some_and(|(txid, _, _)| txid == new_funding_txid);
+		// confirmation is known here only through `alternative_funding_confirmed`; a splice
+		// already confirmed but not yet that deep (the lock completing late, e.g. after a
+		// reconnection) is kept too, and `drop_final_locked_ancestor_fundings` drops it at that
+		// depth. Without the block hash (a monitor read from a version that didn't write it) the
+		// depth can't be followed, so the previous funding is dropped as before.
+		let keep_prev_funding = match self.alternative_funding_confirmed {
+			Some((txid, conf_height, conf_hash)) if txid == new_funding_txid => {
+				conf_hash.is_some() && self.best_block.height + 1 < conf_height + ANTI_REORG_DELAY
+			},
+			_ => true,
+		};
 
 		// The swap above places the previous `FundingScope` into `pending_funding`.
 		for funding in &self.pending_funding {
