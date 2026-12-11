@@ -36033,6 +36033,187 @@ fn blip36_g4b_buyer_asks_for_types_0_and_130_on_a_fee_only_contribution() {
 	assert!(fee_only().with_funding_request(request, 50_000).is_err());
 }
 
+// Test (R2, upstream #5770): a channel our r9 build (rust-lightning 0.3 pre-release) wrote while a
+// splice awaited signatures. rc5's #5770 moved `QUIESCENT` back to 0.2's bit 17, and r9 wrote it at
+// bit 16, which rc5 reads as `REMOTE_STFU_SENT`. Upstream tests 0.2's layout only
+// (`upgrade_splice_awaiting_signatures_from_0_2`); this is ours, with our quiescence patch (#276)
+// in. R2's release notes call it the one spurious `stfu` of the upgrade.
+
+/// `QUIESCENT` in our r9 build's layout: bit 16, before #5770.
+#[cfg(test)]
+const R9_QUIESCENT: u32 = 1 << 16;
+/// `QUIESCENT` since #5770 (0.2's layout): bit 17.
+#[cfg(test)]
+const RC5_QUIESCENT: u32 = 1 << 17;
+
+/// Rewrites the channel's state word in an encoded `ChannelManager` as our r9 build wrote it:
+/// `QUIESCENT` at bit 16 instead of 17. The word follows the channel id in the channel's
+/// serialization; exactly one place in `manager` must hold the id followed by a word with
+/// `QUIESCENT` set.
+#[cfg(test)]
+fn r2_rewrite_as_r9_layout(manager: &mut Vec<u8>, channel_id: ChannelId) {
+	let mut words = Vec::new();
+	for at in 0..manager.len().saturating_sub(36) {
+		if manager[at..at + 32] == channel_id.0 {
+			let word = u32::from_be_bytes(manager[at + 32..at + 36].try_into().unwrap());
+			if word & RC5_QUIESCENT != 0 {
+				words.push((at + 32, word));
+			}
+		}
+	}
+	assert_eq!(words.len(), 1, "{words:?}");
+	let (at, word) = words[0];
+	assert_eq!(word & R9_QUIESCENT, 0, "{word:#x}");
+	let r9_word = (word & !RC5_QUIESCENT) | R9_QUIESCENT;
+	manager[at..at + 4].copy_from_slice(&r9_word.to_be_bytes());
+}
+
+#[test]
+fn r2_channel_written_by_r9_while_a_splice_awaits_signatures_loads_and_resumes() {
+	// Both nodes are restarted while a splice awaits signatures: from what rc5 writes, and from
+	// the same bytes as our r9 build wrote them. Either way the channel loads, the round resumes
+	// at the reconnection and completes, the splice locks, and payments flow. Debug assertions
+	// are on in this build.
+	do_r2_channel_written_by_r9_while_a_splice_awaits_signatures(false);
+	do_r2_channel_written_by_r9_while_a_splice_awaits_signatures(true);
+}
+
+#[cfg(test)]
+fn do_r2_channel_written_by_r9_while_a_splice_awaits_signatures(r9_layout: bool) {
+	println!("r9 layout: {r9_layout}");
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_0, persister_1, chain_monitor_0, chain_monitor_1);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_0, node_1);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 50_000_000);
+
+	// Node 0 splices out; node 1 adds nothing, signs at `tx_complete` (its `commitment_signed`
+	// waits for an update with no steps, F9-0) and its message is never delivered. Node 0 is
+	// asked to sign and doesn't.
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let contribution = initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, contribution);
+	check_added_monitors(&nodes[1], 1);
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	assert!(matches!(msg_events[0], MessageSendEvent::UpdateHTLCs { .. }));
+	let _ = get_event!(nodes[0], Event::FundingTransactionReadyForSigning);
+	for (node, peer) in [(0, 1), (1, 0)] {
+		assert_eq!(
+			blip36_quiescence(&nodes[node], &nodes[peer], &channel_id),
+			ChannelQuiescence::Quiescent
+		);
+	}
+
+	nodes[0].node.peer_disconnected(node_id_1);
+	nodes[1].node.peer_disconnected(node_id_0);
+	let mut managers = [nodes[0].node.encode(), nodes[1].node.encode()];
+	let monitors =
+		[get_monitor!(nodes[0], channel_id).encode(), get_monitor!(nodes[1], channel_id).encode()];
+	if r9_layout {
+		for manager in managers.iter_mut() {
+			r2_rewrite_as_r9_layout(manager, channel_id);
+		}
+	}
+	reload_node!(nodes[0], &managers[0], &[&monitors[0][..]], persister_0, chain_monitor_0, node_0);
+	reload_node!(nodes[1], &managers[1], &[&monitors[1][..]], persister_1, chain_monitor_1, node_1);
+
+	// Both load with the round still awaiting signatures. Written by rc5 the channel is still
+	// quiescent; written by r9 it reads as not quiescent, the peer's `stfu` counted as received
+	// (`REMOTE_STFU_SENT`, rc5's bit 16).
+	for node in [0, 1] {
+		let channels = nodes[node].node.list_channels();
+		assert_eq!(channels.len(), 1);
+		let splice = channels[0].splice_details.as_ref().expect("the round is kept");
+		assert_eq!(splice.candidates.len(), 1);
+		assert!(matches!(
+			splice.candidates[0].status,
+			SpliceCandidateStatus::AwaitingSignatures { .. }
+		));
+		let quiescence = blip36_quiescence(&nodes[node], &nodes[1 - node], &channel_id);
+		let expected =
+			if r9_layout { ChannelQuiescence::NotQuiescent } else { ChannelQuiescence::Quiescent };
+		assert_eq!(quiescence, expected, "node {node}");
+	}
+	let signing_event = get_event!(nodes[0], Event::FundingTransactionReadyForSigning);
+
+	// The reconnection resumes the round as with any round being signed: node 0 asks for node 1's
+	// `commitment_signed` again, and has nothing to send before it signs. Written by r9, each
+	// side read the other's `stfu` as received, and answers it with one of its own: the one
+	// spurious `stfu` of the upgrade, each way. The channel is already quiescent again (the round
+	// being signed keeps it so), so each side answers the other's with a warning, and nothing
+	// closes.
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_interactive_tx_commit_sig = (true, false);
+	reconnect_args.send_stfu = (r9_layout, r9_layout);
+	reconnect_nodes(reconnect_args);
+	for (node, peer) in [(0, 1), (1, 0)] {
+		let quiescence = blip36_quiescence(&nodes[node], &nodes[peer], &channel_id);
+		assert_eq!(quiescence, ChannelQuiescence::Quiescent, "node {node}");
+		let msg_events = nodes[node].node.get_and_clear_pending_msg_events();
+		if r9_layout {
+			assert_eq!(msg_events.len(), 1, "node {node}: {msg_events:?}");
+			match &msg_events[0] {
+				MessageSendEvent::HandleError {
+					action: msgs::ErrorAction::SendWarningMessage { msg, .. },
+					..
+				} => assert_eq!(msg.data, "Channel is already quiescent"),
+				other => panic!("node {node}: {other:?}"),
+			}
+		} else {
+			assert!(msg_events.is_empty(), "node {node}: {msg_events:?}");
+		}
+	}
+
+	// Node 0 signs, and the round completes.
+	let unsigned_transaction = match signing_event {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			unsigned_transaction
+		},
+		_ => unreachable!(),
+	};
+	let tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
+	nodes[0].node.funding_transaction_signed(&channel_id, &node_id_1, tx).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	expect_splice_commitments_signed_event(&nodes[0], &node_id_1);
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	nodes[1]
+		.node
+		.handle_commitment_signed_batch_test(node_id_0, &initiator_commit_sig.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	expect_splice_commitments_signed_event(&nodes[1], &node_id_0);
+	let acceptor_tx_signatures =
+		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
+	nodes[0].node.handle_tx_signatures(node_id_1, &acceptor_tx_signatures);
+	let initiator_tx_signatures =
+		get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
+	nodes[1].node.handle_tx_signatures(node_id_0, &initiator_tx_signatures);
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	for (node, peer) in [(0, 1), (1, 0)] {
+		let quiescence = blip36_quiescence(&nodes[node], &nodes[peer], &channel_id);
+		assert_eq!(quiescence, ChannelQuiescence::NotQuiescent, "node {node}");
+	}
+
+	// The splice locks, and payments flow both ways.
+	let txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1, "{txn:?}");
+	mine_transaction(&nodes[0], &txn[0]);
+	mine_transaction(&nodes[1], &txn[0]);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+	send_payment(&nodes[1], &[&nodes[0]], 1_000_000);
+}
+
 /// Blocknil patch (Fix, F9-0): kill tests for a splice's signing step.
 #[cfg(test)]
 #[path = "splicing_kill_tests.rs"]
