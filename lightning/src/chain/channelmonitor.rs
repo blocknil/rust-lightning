@@ -4179,9 +4179,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	/// (`best_block_updated` after `transaction_unconfirmed`) or by a second, deeper reorg, and
 	/// nothing would queue it again. If the old commitment confirms again, the claim is abandoned
 	/// as before.
-	fn queue_latest_holder_commitment_txn_for_broadcast_as_of<B: BroadcasterInterface, F: FeeEstimator, L: Logger>(
-		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
-		require_funding_seen: bool, unconfirmed_funding_height: Option<u32>,
+	fn queue_latest_holder_commitment_txn_for_broadcast_as_of<
+		B: BroadcasterInterface,
+		F: FeeEstimator,
+		L: Logger,
+	>(
+		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>,
+		logger: &WithContext<L>, require_funding_seen: bool,
+		unconfirmed_funding_height: Option<u32>,
 	) {
 		let reason = ClosureReason::HolderForceClosed {
 			broadcasted_latest_txn: Some(true),
@@ -4207,8 +4212,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			.or(unconfirmed_funding_height)
 			.unwrap_or(self.best_block.height);
 		self.onchain_tx_handler.update_claims_view_from_requests(
-			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
-			conf_target, &self.destination_script, fee_estimator, logger,
+			claimable_outpoints,
+			funding_conf_height,
+			self.best_block.height,
+			broadcaster,
+			conf_target,
+			&self.destination_script,
+			fee_estimator,
+			logger,
 		);
 	}
 
