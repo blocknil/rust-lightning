@@ -18819,7 +18819,6 @@ fn negotiate_and_abandon_recorded_splice_in<'a, 'b, 'c, 'd>(
 	(splice_init, construction_msgs, tx_abort)
 }
 
-
 /// Delivers one of the initiator's interactive transaction construction messages to `acceptor`,
 /// returning whether it was the initiator's final `tx_complete`.
 #[cfg(test)]
