@@ -7439,6 +7439,28 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			.ok()
 	}
 
+	/// Tracks `funding`'s transaction in `unmonitored_signed_splice_txids` if it is a splice
+	/// transaction we sign a commitment transaction for before any monitor update tracks it: the
+	/// round being signed, whose counterparty `commitment_signed` we have not received.
+	///
+	/// Blocknil patch (Fix, F9-0): upstream's check, moved out of
+	/// `get_initial_commitment_signed_v2` unchanged so that it can also run where F9-0 sets its
+	/// hold (`FundedChannel::splice_initial_commitment_signed_barrier`).
+	fn track_unmonitored_signed_splice_txid(&mut self, funding: &FundingScope) {
+		let is_splice = funding.channel_transaction_parameters.splice_parent_funding_txid.is_some();
+		let funding_txid = funding.get_funding_txid();
+		let is_unmonitored =
+			self.interactive_tx_signing_session.as_ref().map_or(false, |signing_session| {
+				Some(signing_session.unsigned_tx().compute_txid()) == funding_txid
+					&& !signing_session.has_received_commitment_signed()
+			});
+		if let Some(funding_txid) = funding_txid.filter(|_| is_splice && is_unmonitored) {
+			if !self.unmonitored_signed_splice_txids.contains(&funding_txid) {
+				self.unmonitored_signed_splice_txids.push(funding_txid);
+			}
+		}
+	}
+
 	fn get_initial_commitment_signed_v2<L: Logger>(
 		&mut self, funding: &FundingScope, logger: &L,
 	) -> Option<msgs::CommitmentSigned> {
@@ -7451,19 +7473,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			}
 			self.signer_pending_funding = false;
 
-			let is_splice =
-				funding.channel_transaction_parameters.splice_parent_funding_txid.is_some();
-			let funding_txid = funding.get_funding_txid();
-			let is_unmonitored =
-				self.interactive_tx_signing_session.as_ref().map_or(false, |signing_session| {
-					Some(signing_session.unsigned_tx().compute_txid()) == funding_txid
-						&& !signing_session.has_received_commitment_signed()
-				});
-			if let Some(funding_txid) = funding_txid.filter(|_| is_splice && is_unmonitored) {
-				if !self.unmonitored_signed_splice_txids.contains(&funding_txid) {
-					self.unmonitored_signed_splice_txids.push(funding_txid);
-				}
-			}
+			self.track_unmonitored_signed_splice_txid(funding);
 
 			Some(msgs::CommitmentSigned {
 				channel_id: self.channel_id,
@@ -9786,6 +9796,24 @@ where
 	fn splice_initial_commitment_signed_barrier<L: Logger>(
 		&mut self, logger: &L,
 	) -> Option<ChannelMonitorUpdate> {
+		// The round's transaction is tracked as signed without a monitor update now, not when
+		// our `commitment_signed` is built once this update completes: the `ChannelManager`
+		// write this update waits for must hold it. Tracked only then, a node killed after
+		// sending and before its next write would reload with the round signed and the
+		// transaction untracked, and a counterparty that holds our signature could abort and
+		// negotiate the same transaction again (upstream's `PreviouslySignedTransaction` check).
+		let round_funding = self
+			.pending_splice
+			.as_ref()
+			.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
+			.filter(|funding_negotiation| {
+				matches!(funding_negotiation, FundingNegotiation::AwaitingSignatures { .. })
+			})
+			.and_then(|funding_negotiation| funding_negotiation.as_funding());
+		debug_assert!(round_funding.is_some(), "The barrier is set up for a round being signed");
+		if let Some(funding) = round_funding {
+			self.context.track_unmonitored_signed_splice_txid(funding);
+		}
 		self.context.latest_monitor_update_id += 1;
 		let monitor_update = ChannelMonitorUpdate {
 			update_id: self.context.latest_monitor_update_id,

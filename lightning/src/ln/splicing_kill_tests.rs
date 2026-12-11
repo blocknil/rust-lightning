@@ -1243,6 +1243,111 @@ fn f9_0_no_contribution_acceptor_killed_after_tx_complete_with_no_round_written(
 	assert_eq!(outcome, Outcome::Reset);
 }
 
+#[test]
+fn f9_0_killed_after_its_commitment_signed_left_still_refuses_the_same_transaction() {
+	// Upstream #5803 under this fix (R2, the move to v0.3-rc5): a node that sent its initial
+	// `commitment_signed` for a splice before any monitor update tracked it tracks the
+	// transaction, and refuses to negotiate it again. Upstream tracks it when it builds the
+	// message, which this fix does only once the update it waits for has completed: after the
+	// write that update waits for. So the node must track it when it sets up that update, or a
+	// node killed after its `commitment_signed` left, and before it wrote again, would come back
+	// with the round signed and the transaction untracked.
+	//
+	// Node 0, X, adds nothing to node 1's splice-in: it signs at `tx_complete`. X writes, its
+	// update completes and its `commitment_signed` leaves, and X dies before it writes again. It
+	// restarts from that write. Node 1 plays the counterparty #5803 guards against: it keeps X's
+	// signature, says at the reestablish that it has X's `commitment_signed` (so X doesn't send
+	// it again, nor track the transaction then), aborts the round, and negotiates the same
+	// transaction again. X refuses it.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs_deferred(2, &chanmon_cfgs);
+	let (persister_0, chain_monitor_0);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let manager_0;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let channel_id = create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0).2;
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(200_000));
+	let h = Harness::new(channel_id);
+
+	// From here X is run as its background processor would run it: nothing is flushed but by
+	// `persist`.
+	nodes[0].chain_monitor.pause_flush.store(true, Ordering::Release);
+	persist(&nodes, &h, 0);
+	let (_, splice_init, construction_msgs) = negotiate_recorded_splice_in(
+		&nodes[1],
+		&nodes[0],
+		channel_id,
+		Amount::from_sat(100_000),
+		FeeRate::from_sat_per_kwu(1000),
+	);
+	let _ = get_event!(nodes[1], Event::FundingTransactionReadyForSigning);
+	// X signed at `tx_complete`, and its `commitment_signed` waits for its update.
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.pending_operation_count(), 1);
+
+	// X writes, the update completes, and its `commitment_signed` leaves: node 1 keeps it.
+	persist(&nodes, &h, 0);
+	let commitment_signed = get_htlc_update_msgs(&nodes[0], &node_id_1).commitment_signed;
+	assert_eq!(commitment_signed.len(), 1);
+
+	// X dies before it writes again, and restarts from that write.
+	nodes[1].node.peer_disconnected(node_id_0);
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
+	nodes[0].chain_monitor.added_monitors.lock().unwrap().clear();
+	restart_node!(
+		nodes,
+		h,
+		0,
+		blip36_g4a_rates(blip36_funding_rate()),
+		persister_0,
+		chain_monitor_0,
+		manager_0
+	);
+	let _ = nodes[0].node.get_and_clear_pending_events();
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.pending_operation_count(), 0);
+	// From here X's updates complete as they come: only the restart is under test.
+	nodes[0].chain_monitor.pause_flush.store(false, Ordering::Release);
+
+	// The reestablish. Node 1 names the round and asks for nothing again: it has X's
+	// `commitment_signed`. X does not send it again.
+	connect_nodes(&nodes[0], &nodes[1]);
+	let _ = get_chan_reestablish_msgs!(nodes[0], nodes[1]);
+	let mut reestablish_1 = get_chan_reestablish_msgs!(nodes[1], nodes[0]);
+	assert_eq!(reestablish_1.len(), 1);
+	let next_funding = reestablish_1[0].next_funding.as_mut().expect("node 1 names the round");
+	next_funding.retransmit_flags = 0;
+	nodes[0].node.handle_channel_reestablish(node_id_1, &reestablish_1[0]);
+	for msg_event in nodes[0].node.get_and_clear_pending_msg_events() {
+		if let MessageSendEvent::UpdateHTLCs { updates, .. } = &msg_event {
+			assert!(updates.commitment_signed.is_empty(), "{msg_event:?}");
+		}
+	}
+
+	// Node 1 aborts the round, holding X's signature for it.
+	let tx_abort = msgs::TxAbort { channel_id, data: b"abandoned".to_vec() };
+	nodes[0].node.handle_tx_abort(node_id_1, &tx_abort);
+	let _ = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	let _ = nodes[0].node.get_and_clear_pending_events();
+
+	// Node 1 negotiates the same transaction again: X refuses it, and signs nothing.
+	replay_recorded_splice(&nodes[0], node_id_1, &splice_init, &construction_msgs);
+	let tx_abort_reject = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	assert_eq!(
+		tx_abort_data(&tx_abort_reject),
+		"Negotiated transaction was already signed for in an abandoned negotiation",
+	);
+	assert_eq!(nodes[0].chain_monitor.chain_monitor.pending_operation_count(), 0);
+	nodes[0].node.handle_tx_abort(node_id_1, &tx_abort);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	let _ = nodes[0].node.get_and_clear_pending_events();
+	nodes[0].chain_monitor.added_monitors.lock().unwrap().clear();
+	let _ = nodes[1].node.get_and_clear_pending_msg_events();
+	let _ = nodes[1].node.get_and_clear_pending_events();
+	let _ = commitment_signed;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The kill matrix (design §5, amended by §8).
 // ---------------------------------------------------------------------------------------------
