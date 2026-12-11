@@ -19401,7 +19401,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 		// Blocknil patch (blip36-c8): written only when some HTLC has records, so a channel
 		// without any writes exactly what it did before. Odd types, so a build that doesn't know
 		// them skips them; the numbers are far above upstream's (which adds channel fields one
-		// odd number at a time, now at 79), so a future upstream field can't take them.
+		// odd number at a time, now at 83), so a future upstream field can't take them.
 		let any_custom_tlvs = |tlvs: Vec<Vec<(u64, Vec<u8>)>>| {
 			if tlvs.iter().any(|t| !t.is_empty()) {
 				Some(tlvs)
