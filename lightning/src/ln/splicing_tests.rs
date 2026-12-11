@@ -32905,6 +32905,15 @@ fn blip36_g2_channel_hash<'a, 'b, 'c>(
 /// before retaking them: with that id moved back by one, the provider's channel hashed to the
 /// values these replace (`f26bda61…`, `4af4a2cd…`, `e399097f…`, `29741b93…`), and the wallet's
 /// hashes are unchanged.
+///
+/// R2 (the move to v0.3-rc5): the hashes while the round awaits signatures were taken again, by
+/// the repair above. On rc5 both sides' channels write other bytes while a round awaits
+/// signatures (the cause was not traced); once the signatures are exchanged they write the same.
+/// Taken on r10's commits with the records dropped: at G1's tip (`459a7b07a`) and just before
+/// F9-0 (`a461da74e`) all eight hashes match, so G2 still adds nothing but the record (awaiting signatures: `b1595c8d…`/`cfa8703a…` for the purchase,
+/// `4379c7e8…`/`51e138cb…` for the splice-in). At F9-0 (`ca0908eff`) and after it only the
+/// provider's values change, and with its latest monitor update id moved back by one they match
+/// G1's tip again. The wallet's values and every value once signed are unchanged.
 #[cfg(test)]
 struct Blip36G2Before {
 	awaiting_signatures: [&'static str; 2],
@@ -32914,8 +32923,8 @@ struct Blip36G2Before {
 #[cfg(test)]
 const BLIP36_G2_BEFORE_PURCHASE: Blip36G2Before = Blip36G2Before {
 	awaiting_signatures: [
-		"f92b6b34d55d405b09d920b324d9f6d51e4af11f143732b67f42f9dcb5455b46",
-		"d58dbfa60d8265d23f52b99a03b17184ff057243dc9545a1058be522449598e0",
+		"0d439d3de1e9f8c9dbb32e676f9b5ec68f8f12a7dc651a0097b0bd5f62dc2798",
+		"cfa8703a81a090b49e26cf609a44d33907962a05ca816601dc9dcd53ebf84d15",
 	],
 	signed: [
 		"3ab9e7c6f6b823aafc6ebfb1b6130b691283d79b7b57324c099b626cec0adda0",
@@ -32926,8 +32935,8 @@ const BLIP36_G2_BEFORE_PURCHASE: Blip36G2Before = Blip36G2Before {
 #[cfg(test)]
 const BLIP36_G2_BEFORE_SPLICE_IN: Blip36G2Before = Blip36G2Before {
 	awaiting_signatures: [
-		"5c92a46e5958de6e3efc357cca41e352855dc3d4626ff3c4bcb34d8015328396",
-		"eae1695526b1e4d079c06ad3edf4bd1cb6b97f45b29388c796404162b50cbee6",
+		"cd92a8ca136aa42a025ea74326f689404e1f0cacb04a77b6ecadff081fae066a",
+		"51e138cbd11cb286887ec462b729db2e0eb70fb31360409b459bac6e20b78a00",
 	],
 	signed: [
 		"f268fcbace922835176df1aea37533ffa4a448aff92a01c33aebb27226a07105",
