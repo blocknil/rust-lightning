@@ -36238,7 +36238,7 @@ fn do_r2_channel_written_by_r9_while_a_splice_awaits_signatures(r9_layout: bool)
 /// Node 0 starts a splice-out asking for `locktime`, and the transaction is built: node 1, which
 /// adds nothing, has signed it at `tx_complete`. Returns the contribution and the transaction.
 #[cfg(test)]
-fn r2_build_splice_out<'a, 'b, 'c>(
+pub(crate) fn r2_build_splice_out<'a, 'b, 'c>(
 	nodes: &Vec<Node<'a, 'b, 'c>>, channel_id: ChannelId, locktime: Option<u32>,
 ) -> FundingContribution {
 	let node_id_1 = nodes[1].node.get_our_node_id();
@@ -36260,7 +36260,7 @@ fn r2_build_splice_out<'a, 'b, 'c>(
 /// `commitment_signed`, so node 1 tracks the transaction and refuses to negotiate it again.
 /// Returns the round's transaction.
 #[cfg(test)]
-fn r2_abort_built_round<'a, 'b, 'c>(
+pub(crate) fn r2_abort_built_round<'a, 'b, 'c>(
 	nodes: &Vec<Node<'a, 'b, 'c>>, channel_id: ChannelId, contribution: FundingContribution,
 ) -> Transaction {
 	let node_id_0 = nodes[0].node.get_our_node_id();

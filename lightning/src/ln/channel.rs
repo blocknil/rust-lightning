@@ -7508,6 +7508,13 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			.ok()
 	}
 
+	/// The splice transactions we signed for without a monitor update tracking them (upstream
+	/// #5803), for tests.
+	#[cfg(test)]
+	pub(crate) fn unmonitored_signed_splice_txids_for_test(&self) -> &[Txid] {
+		&self.unmonitored_signed_splice_txids
+	}
+
 	/// Tracks `funding`'s transaction in `unmonitored_signed_splice_txids` if it is a splice
 	/// transaction we sign a commitment transaction for before any monitor update tracks it: the
 	/// round being signed, whose counterparty `commitment_signed` we have not received.

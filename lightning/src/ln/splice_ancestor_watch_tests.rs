@@ -24,7 +24,8 @@ use crate::ln::msgs::BaseMessageHandler;
 use crate::ln::msgs::DecodeError;
 use crate::ln::splicing_tests::{
 	complete_interactive_funding_negotiation, complete_splice_handshake, do_initiate_splice_in,
-	initiate_splice_out, lock_splice, sign_interactive_funding_tx, SignInteractiveFundingTxArgs,
+	initiate_splice_out, lock_splice, r2_abort_built_round, r2_build_splice_out,
+	sign_interactive_funding_tx, SignInteractiveFundingTxArgs,
 };
 use crate::ln::types::ChannelId;
 use crate::sign::SignerProvider;
@@ -770,4 +771,70 @@ fn test_watchtower_justice_for_ancestor_commitment() {
 		.justice_tx(channel_id, &old_commitment.compute_txid())
 		.expect("the watchtower must have a justice transaction for the old funding's commitment");
 	check_spends!(justice_tx, old_commitment);
+}
+
+/// Test (R2, upstream #5803): the splice transactions a node signed for in rounds that were then
+/// aborted (`unmonitored_signed_splice_txids`).
+fn signed_unmonitored_splice_txids(node: &Node, peer: &Node, channel_id: ChannelId) -> Vec<Txid> {
+	let per_peer_lock;
+	let mut peer_state_lock;
+	let channel = get_channel_ref!(node, peer, per_peer_lock, peer_state_lock, channel_id);
+	channel.as_funded().unwrap().context.unmonitored_signed_splice_txids_for_test().to_vec()
+}
+
+/// Test (R2, upstream #5803 with I10): #5803 clears its record of the transactions we signed for
+/// in aborted rounds when a splice locks, as every later negotiation spends the new funding
+/// output. Under zero conf the lock comes before the splice confirms, while I10 still watches the
+/// replaced funding: the record is still cleared, stays cleared across a reload, and the watch is
+/// unaffected.
+#[test]
+fn test_aborted_rounds_record_cleared_at_a_zero_conf_lock() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let config = zero_conf_splice_config();
+	let persister;
+	let new_chain_monitor;
+	let node_1_reloaded;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (funding_tx, channel_id) = open_confirmed_zero_conf_channel(&nodes, 100_000);
+	provide_utxo_reserves(&nodes, 2, Amount::from_sat(100_000));
+	let funding_txid = funding_tx.compute_txid();
+
+	// Node 0 builds a splice-out and calls it off. Node 1, which adds nothing, signed it at
+	// `tx_complete`, so it keeps the transaction in its record.
+	let contribution = r2_build_splice_out(&nodes, channel_id, None);
+	let aborted = r2_abort_built_round(&nodes, channel_id, contribution);
+	assert_eq!(
+		signed_unmonitored_splice_txids(&nodes[1], &nodes[0], channel_id),
+		vec![aborted.compute_txid()]
+	);
+	assert!(signed_unmonitored_splice_txids(&nodes[0], &nodes[1], channel_id).is_empty());
+
+	// A splice-in locks at zero conf, unconfirmed. Both records are empty, and both monitors
+	// still watch the funding it replaced.
+	let splice_tx = zero_conf_splice_in_and_lock(&nodes, channel_id, None);
+	assert_ne!(splice_tx.compute_txid(), aborted.compute_txid());
+	for (node, peer) in [(0, 1), (1, 0)] {
+		assert!(signed_unmonitored_splice_txids(&nodes[node], &nodes[peer], channel_id).is_empty());
+		assert!(watches(&nodes[node], channel_id, funding_txid), "node {node}");
+		assert_eq!(
+			get_monitor!(nodes[node], channel_id).locked_ancestor_funding_txids(),
+			vec![funding_txid]
+		);
+	}
+
+	// Node 1 restarts: its record is still empty, and the watch is kept.
+	let node_1_ser = nodes[1].node.encode();
+	let mon_ser = get_monitor!(nodes[1], channel_id).encode();
+	nodes[0].node.peer_disconnected(node_id_1);
+	reload_node!(nodes[1], &node_1_ser, &[&mon_ser], persister, new_chain_monitor, node_1_reloaded);
+	assert!(signed_unmonitored_splice_txids(&nodes[1], &nodes[0], channel_id).is_empty());
+	assert!(watches(&nodes[1], channel_id, funding_txid));
+	assert_eq!(
+		get_monitor!(nodes[1], channel_id).locked_ancestor_funding_txids(),
+		vec![funding_txid]
+	);
 }
