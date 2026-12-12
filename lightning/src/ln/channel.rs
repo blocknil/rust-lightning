@@ -23712,7 +23712,7 @@ mod tests {
 		let record = LiquidityPurchase::new(false, request, 50_000, 253).unwrap();
 		let write = |record: Option<&LiquidityPurchase>| {
 			let mut bytes = Vec::new();
-			let mut write = |w: &mut Vec<u8>| -> Result<(), crate::io::Error> {
+			let write = |w: &mut Vec<u8>| -> Result<(), crate::io::Error> {
 				write_tlv_fields!(w, { (410411, record, option) });
 				Ok(())
 			};

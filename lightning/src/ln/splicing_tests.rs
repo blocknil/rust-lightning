@@ -24479,7 +24479,6 @@ fn blip36_fee_only_reload_awaiting_splice_ack() {
 	let wallet_reload;
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
-	let provider_id = nodes[0].node.get_our_node_id();
 	let wallet_id = nodes[1].node.get_our_node_id();
 	let channel_id = blip36_open_channel(&nodes);
 	let wallet_balance_before = blip36_balance_msat(&nodes[1], &nodes[0], channel_id);

@@ -1597,7 +1597,7 @@ mod tests {
 		let purchase = LiquidityPurchase::new(false, request.clone(), 200_000, 253).unwrap();
 		let write = |mining_sat: u64, service_sat: u64, seller_contribution_sats: u64| {
 			let mut bytes = Vec::new();
-			let mut write_fields = |w: &mut Vec<u8>| -> Result<(), io::Error> {
+			let write_fields = |w: &mut Vec<u8>| -> Result<(), io::Error> {
 				write_tlv_fields!(w, {
 					(0, false, required),
 					(2, request, required),
