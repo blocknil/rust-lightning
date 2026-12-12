@@ -32907,13 +32907,15 @@ fn blip36_g2_channel_hash<'a, 'b, 'c>(
 /// hashes are unchanged.
 ///
 /// R2 (the move to v0.3-rc5): the hashes while the round awaits signatures were taken again, by
-/// the repair above. On rc5 both sides' channels write other bytes while a round awaits
-/// signatures (the cause was not traced); once the signatures are exchanged they write the same.
-/// Taken on r10's commits with the records dropped: at G1's tip (`459a7b07a`) and just before
-/// F9-0 (`a461da74e`) all eight hashes match, so G2 still adds nothing but the record (awaiting signatures: `b1595c8d…`/`cfa8703a…` for the purchase,
-/// `4379c7e8…`/`51e138cb…` for the splice-in). At F9-0 (`ca0908eff`) and after it only the
-/// provider's values change, and with its latest monitor update id moved back by one they match
-/// G1's tip again. The wallet's values and every value once signed are unchanged.
+/// the repair above. On rc5 both channels write `QUIESCENT` at bit 17, not 16, while a round
+/// awaits signatures (upstream `e6d388f20`, #5769), and the provider, which sent its
+/// `commitment_signed` first, also writes the round's txid in TLV 83 (upstream `1bdae3038`,
+/// #5803). Once the signatures are exchanged the channel is no longer quiescent and TLV 83 is
+/// empty, so the signed values are r9's. Taken on r10's commits with the records dropped: at G2's
+/// parent (`459a7b07a`, after G3) and just before F9-0 (`a461da74e`) all eight hashes match, so G2
+/// still adds nothing but the record. Before F9-0 the provider's awaiting values were
+/// `b1595c8d…` (purchase) and `4379c7e8…` (splice-in); the constants hold F9-0's, the same bytes
+/// with its latest monitor update id one higher. The wallet's values are unchanged by F9-0.
 ///
 /// Blocknil patch (BOLT 2, R2): the wallet's four values were taken again. It starts both
 /// rounds, so its channel now also writes the locktime of the transaction it built
