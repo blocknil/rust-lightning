@@ -32945,9 +32945,9 @@ fn blip36_g2_channel_hash<'a, 'b, 'c>(
 /// with its latest monitor update id one higher. The wallet's values are unchanged by F9-0.
 ///
 /// Blocknil patch (BOLT 2, R2): the wallet's four values were taken again. It starts both
-/// rounds, so its channel now also writes the locktime of the transaction it built
-/// (`built_splice_locktimes` then, `started_splice_locktimes` now; cleared at the lock). Checked once, before retaking them: with that
-/// list cleared, all eight hashes are the values R2's G2 retake set (`cfa8703a…`, `73d11167…`,
+/// rounds, so its channel now also writes the locktimes of the rounds it started
+/// (`started_splice_locktimes`, first named `built_splice_locktimes`; cleared at the lock).
+/// Checked once, before retaking them: with that list cleared, all eight hashes are the values R2's G2 retake set (`cfa8703a…`, `73d11167…`,
 /// `51e138cb…`, `c43114cd…` for the wallet), and the provider's hashes are unchanged.
 #[cfg(test)]
 struct Blip36G2Before {

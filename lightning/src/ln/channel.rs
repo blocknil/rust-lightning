@@ -23778,17 +23778,20 @@ mod r2_splice_locktime_tests {
 
 	#[test]
 	fn the_record_keeps_heights_once_and_drops_its_oldest_when_full() {
-		let mut built = Vec::new();
-		record_started_splice_locktime(&mut built, LockTime::from_consensus(7));
-		record_started_splice_locktime(&mut built, LockTime::from_consensus(7));
-		record_started_splice_locktime(&mut built, LockTime::from_consensus(1_700_000_000));
-		assert_eq!(built, vec![7]);
+		let mut started = Vec::new();
+		record_started_splice_locktime(&mut started, LockTime::from_consensus(7));
+		record_started_splice_locktime(&mut started, LockTime::from_consensus(7));
+		record_started_splice_locktime(&mut started, LockTime::from_consensus(1_700_000_000));
+		assert_eq!(started, vec![7]);
 		for height in 0..MAX_UNMONITORED_SIGNED_SPLICE_TXIDS as u32 {
-			record_started_splice_locktime(&mut built, LockTime::from_consensus(1_000 + height));
+			record_started_splice_locktime(&mut started, LockTime::from_consensus(1_000 + height));
 		}
-		assert_eq!(built.len(), MAX_UNMONITORED_SIGNED_SPLICE_TXIDS);
-		assert!(!built.contains(&7));
-		assert_eq!(built[0], 1_000);
-		assert_eq!(*built.last().unwrap(), 1_000 + MAX_UNMONITORED_SIGNED_SPLICE_TXIDS as u32 - 1);
+		assert_eq!(started.len(), MAX_UNMONITORED_SIGNED_SPLICE_TXIDS);
+		assert!(!started.contains(&7));
+		assert_eq!(started[0], 1_000);
+		assert_eq!(
+			*started.last().unwrap(),
+			1_000 + MAX_UNMONITORED_SIGNED_SPLICE_TXIDS as u32 - 1
+		);
 	}
 }
