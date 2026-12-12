@@ -805,8 +805,8 @@ fn test_aborted_rounds_record_cleared_at_a_zero_conf_lock() {
 
 	// Node 0 builds a splice-out and calls it off. Node 1, which adds nothing, signed it at
 	// `tx_complete`, so it keeps the transaction in its record.
-	let contribution = r2_build_splice_out(&nodes, channel_id, None);
-	let aborted = r2_abort_built_round(&nodes, channel_id, contribution);
+	let contribution = r2_build_splice_out(&nodes, 0, channel_id, None);
+	let aborted = r2_abort_built_round(&nodes, 0, channel_id, contribution);
 	assert_eq!(
 		signed_unmonitored_splice_txids(&nodes[1], &nodes[0], channel_id),
 		vec![aborted.compute_txid()]

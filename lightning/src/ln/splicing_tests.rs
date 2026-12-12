@@ -36237,56 +36237,79 @@ fn do_r2_channel_written_by_r9_while_a_splice_awaits_signatures(r9_layout: bool)
 // and locktime builds the same transaction is up to the random order of its inputs and outputs.
 // Each round here checks the locktime used directly, which does not depend on that order.
 
-/// Node 0 starts a splice-out asking for `locktime`, and the transaction is built: node 1, which
-/// adds nothing, has signed it at `tx_complete`. Returns the contribution and the transaction.
+/// `nodes[from]` starts a splice-out asking for `locktime`, and the transaction is built: the
+/// other node, which adds nothing, has signed it at `tx_complete`. Returns the contribution.
 #[cfg(test)]
 pub(crate) fn r2_build_splice_out<'a, 'b, 'c>(
-	nodes: &Vec<Node<'a, 'b, 'c>>, channel_id: ChannelId, locktime: Option<u32>,
+	nodes: &Vec<Node<'a, 'b, 'c>>, from: usize, channel_id: ChannelId, locktime: Option<u32>,
 ) -> FundingContribution {
-	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (initiator, acceptor) = (&nodes[from], &nodes[1 - from]);
+	let acceptor_id = acceptor.node.get_our_node_id();
 	let outputs = vec![TxOut {
 		value: Amount::from_sat(1_000),
-		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+		script_pubkey: initiator.wallet_source.get_change_script().unwrap(),
 	}];
 	let contribution =
-		build_splice_out_contribution(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
-	nodes[0]
+		build_splice_out_contribution(initiator, acceptor, channel_id, outputs).unwrap();
+	initiator
 		.node
-		.funding_contributed(&channel_id, &node_id_1, contribution.clone(), locktime)
+		.funding_contributed(&channel_id, &acceptor_id, contribution.clone(), locktime)
 		.unwrap();
-	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, contribution.clone());
+	negotiate_splice_tx(initiator, acceptor, channel_id, contribution.clone());
 	contribution
 }
 
-/// Node 0 calls the built round off before it signs. Node 1 has signed it and sent its
-/// `commitment_signed`, so node 1 tracks the transaction and refuses to negotiate it again.
-/// Returns the round's transaction.
+/// `nodes[from]`, which started the built round, calls it off before it signs. The other node
+/// has signed it and sent its `commitment_signed`, so it tracks the transaction and refuses to
+/// negotiate it again. Returns the round's transaction.
 #[cfg(test)]
 pub(crate) fn r2_abort_built_round<'a, 'b, 'c>(
-	nodes: &Vec<Node<'a, 'b, 'c>>, channel_id: ChannelId, contribution: FundingContribution,
+	nodes: &Vec<Node<'a, 'b, 'c>>, from: usize, channel_id: ChannelId,
+	contribution: FundingContribution,
 ) -> Transaction {
-	let node_id_0 = nodes[0].node.get_our_node_id();
-	let node_id_1 = nodes[1].node.get_our_node_id();
-	let unsigned_transaction = match get_event!(nodes[0], Event::FundingTransactionReadyForSigning)
+	let (initiator, acceptor) = (&nodes[from], &nodes[1 - from]);
+	let initiator_id = initiator.node.get_our_node_id();
+	let acceptor_id = acceptor.node.get_our_node_id();
+	let unsigned_transaction = match get_event!(initiator, Event::FundingTransactionReadyForSigning)
 	{
 		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
 			unsigned_transaction
 		},
 		_ => unreachable!(),
 	};
-	check_added_monitors(&nodes[1], 1);
-	let _ = get_htlc_update_msgs(&nodes[1], &node_id_0);
-	nodes[0].node.cancel_funding_contributed(&channel_id, &node_id_1).unwrap();
+	check_added_monitors(acceptor, 1);
+	let _ = get_htlc_update_msgs(acceptor, &initiator_id);
+	initiator.node.cancel_funding_contributed(&channel_id, &acceptor_id).unwrap();
 	let reason = NegotiationFailureReason::LocallyCanceled;
-	expect_splice_failed_events(&nodes[0], &channel_id, contribution, reason);
-	let tx_abort = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
-	nodes[1].node.handle_tx_abort(node_id_0, &tx_abort);
-	let tx_abort_ack = get_event_msg!(nodes[1], MessageSendEvent::SendTxAbort, node_id_0);
-	nodes[0].node.handle_tx_abort(node_id_1, &tx_abort_ack);
-	let _ = nodes[1].node.get_and_clear_pending_events();
-	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
-	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	expect_splice_failed_events(initiator, &channel_id, contribution, reason);
+	let tx_abort = get_event_msg!(initiator, MessageSendEvent::SendTxAbort, acceptor_id);
+	acceptor.node.handle_tx_abort(initiator_id, &tx_abort);
+	let tx_abort_ack = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, initiator_id);
+	initiator.node.handle_tx_abort(acceptor_id, &tx_abort_ack);
+	let _ = acceptor.node.get_and_clear_pending_events();
+	assert!(initiator.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
 	unsigned_transaction
+}
+
+#[test]
+fn r2_a_round_the_peer_started_does_not_move_our_locktime() {
+	// Blocknil patch (BOLT 2, R2): only the rounds we start are recorded. Node 0 builds node 1's
+	// round as well, and then asks for the same locktime: it gets it, unmoved.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 50_000_000);
+
+	let contribution = r2_build_splice_out(&nodes, 1, channel_id, Some(0));
+	let theirs = r2_abort_built_round(&nodes, 1, channel_id, contribution);
+	assert_eq!(theirs.lock_time.to_consensus_u32(), 0);
+	let contribution = r2_build_splice_out(&nodes, 0, channel_id, Some(0));
+	let ours = r2_abort_built_round(&nodes, 0, channel_id, contribution);
+	assert_eq!(ours.lock_time.to_consensus_u32(), 0);
+	assert_ne!(ours.compute_txid(), theirs.compute_txid());
 }
 
 #[test]
@@ -36320,11 +36343,11 @@ fn do_r2_a_retry_never_builds_a_transaction_an_aborted_round_built(
 	let expected = |round: u32| if asked >= round { asked - round } else { round };
 
 	// Two rounds are built and called off: each uses a locktime of its own.
-	let contribution = r2_build_splice_out(&nodes, channel_id, locktime);
-	let first = r2_abort_built_round(&nodes, channel_id, contribution);
+	let contribution = r2_build_splice_out(&nodes, 0, channel_id, locktime);
+	let first = r2_abort_built_round(&nodes, 0, channel_id, contribution);
 	assert_eq!(first.lock_time.to_consensus_u32(), asked);
-	let contribution = r2_build_splice_out(&nodes, channel_id, locktime);
-	let second = r2_abort_built_round(&nodes, channel_id, contribution);
+	let contribution = r2_build_splice_out(&nodes, 0, channel_id, locktime);
+	let second = r2_abort_built_round(&nodes, 0, channel_id, contribution);
 	assert_eq!(second.lock_time.to_consensus_u32(), expected(1));
 	assert_ne!(second.compute_txid(), first.compute_txid());
 
@@ -36362,7 +36385,7 @@ fn do_r2_a_retry_never_builds_a_transaction_an_aborted_round_built(
 	}
 
 	// The third round uses another locktime still, is signed and locks.
-	let contribution = r2_build_splice_out(&nodes, channel_id, locktime);
+	let contribution = r2_build_splice_out(&nodes, 0, channel_id, locktime);
 	let _ = contribution;
 	let (splice_tx, _) =
 		sign_interactive_funding_tx(SignInteractiveFundingTxArgs::new(&nodes[0], &nodes[1]));
@@ -36404,8 +36427,8 @@ fn do_r2_a_retry_never_builds_a_transaction_an_aborted_round_built(
 
 	// The lock cleared the locktimes: the next splice uses the one asked for.
 	let asked = locktime.unwrap_or(nodes[0].best_block_info().1);
-	let contribution = r2_build_splice_out(&nodes, channel_id, locktime);
-	let fourth = r2_abort_built_round(&nodes, channel_id, contribution);
+	let contribution = r2_build_splice_out(&nodes, 0, channel_id, locktime);
+	let fourth = r2_abort_built_round(&nodes, 0, channel_id, contribution);
 	assert_eq!(fourth.lock_time.to_consensus_u32(), asked);
 }
 
