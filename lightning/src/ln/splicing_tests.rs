@@ -459,6 +459,27 @@ pub fn complete_interactive_funding_negotiation_for_both<'a, 'b, 'c, 'd>(
 	acceptor_contribution: Option<FundingContribution>, acceptor_funding_satoshis: i64,
 	new_funding_script: ScriptBuf,
 ) {
+	do_complete_interactive_funding_negotiation_for_both(
+		initiator,
+		acceptor,
+		channel_id,
+		initiator_contribution,
+		acceptor_contribution,
+		acceptor_funding_satoshis,
+		new_funding_script,
+		true,
+	);
+}
+
+/// Blocknil patch (BOLT 2, R2): [`complete_interactive_funding_negotiation_for_both`], with the
+/// last `tx_complete` left undelivered if `deliver_last_tx_complete` is false: its sender has
+/// built the transaction, and its counterparty has not.
+pub fn do_complete_interactive_funding_negotiation_for_both<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	initiator_contribution: FundingContribution,
+	acceptor_contribution: Option<FundingContribution>, acceptor_funding_satoshis: i64,
+	new_funding_script: ScriptBuf, deliver_last_tx_complete: bool,
+) {
 	let node_id_initiator = initiator.node.get_our_node_id();
 	let node_id_acceptor = acceptor.node.get_our_node_id();
 
@@ -539,6 +560,9 @@ pub fn complete_interactive_funding_negotiation_for_both<'a, 'b, 'c, 'd>(
 				initiator_sent_tx_complete = false;
 			},
 			MessageSendEvent::SendTxComplete { msg, .. } => {
+				if acceptor_sent_tx_complete && !deliver_last_tx_complete {
+					break;
+				}
 				acceptor.node.handle_tx_complete(node_id_initiator, msg);
 				initiator_sent_tx_complete = true;
 				if acceptor_sent_tx_complete {
@@ -582,6 +606,9 @@ pub fn complete_interactive_funding_negotiation_for_both<'a, 'b, 'c, 'd>(
 				acceptor_sent_tx_complete = false;
 			},
 			MessageSendEvent::SendTxComplete { msg, .. } => {
+				if initiator_sent_tx_complete && !deliver_last_tx_complete {
+					break;
+				}
 				initiator.node.handle_tx_complete(node_id_acceptor, msg);
 				acceptor_sent_tx_complete = true;
 				if initiator_sent_tx_complete {
@@ -32919,7 +32946,7 @@ fn blip36_g2_channel_hash<'a, 'b, 'c>(
 ///
 /// Blocknil patch (BOLT 2, R2): the wallet's four values were taken again. It starts both
 /// rounds, so its channel now also writes the locktime of the transaction it built
-/// (`built_splice_locktimes`, cleared at the lock). Checked once, before retaking them: with that
+/// (`built_splice_locktimes` then, `started_splice_locktimes` now; cleared at the lock). Checked once, before retaking them: with that
 /// list cleared, all eight hashes are the values R2's G2 retake set (`cfa8703a…`, `73d11167…`,
 /// `51e138cb…`, `c43114cd…` for the wallet), and the provider's hashes are unchanged.
 #[cfg(test)]
@@ -36310,6 +36337,73 @@ fn r2_a_round_the_peer_started_does_not_move_our_locktime() {
 	let ours = r2_abort_built_round(&nodes, 0, channel_id, contribution);
 	assert_eq!(ours.lock_time.to_consensus_u32(), 0);
 	assert_ne!(ours.compute_txid(), theirs.compute_txid());
+}
+
+#[test]
+fn r2_a_retry_after_the_peers_last_tx_complete_was_lost_uses_another_locktime() {
+	// Blocknil patch (BOLT 2, R2): the wallet starts a purchase (a fee-only part, locktime 0, as
+	// ldk-node's buyer asks) and the provider adds a coin. The wallet adds only the shared input
+	// and the new funding output, so the provider sends the last `tx_complete`: it builds the
+	// transaction, signs its coin and sends its `commitment_signed`, and tracks the transaction
+	// as signed for. That `tx_complete` never reaches the wallet, which never builds the
+	// transaction, and the reconnection drops the round. The wallet's retry asks for locktime 0
+	// again: it is moved, as the same transaction would be refused by the provider.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (provider, wallet) = (&nodes[0], &nodes[1]);
+	let provider_id = provider.node.get_our_node_id();
+	let wallet_id = wallet.node.get_our_node_id();
+	let channel_id = blip36_open_channel(&nodes);
+	let coin = Some(Amount::from_sat(50_000));
+
+	let contribution = blip36_queue_fee_only(wallet, provider, channel_id, Some(0));
+	let handshake = blip36_handshake(provider, wallet, channel_id, contribution, coin);
+	assert_eq!(handshake.splice_init.locktime, 0);
+	wallet.node.handle_splice_ack(provider_id, &handshake.splice_ack);
+	do_complete_interactive_funding_negotiation_for_both(
+		wallet,
+		provider,
+		channel_id,
+		handshake.wallet_contribution.clone(),
+		handshake.provider_contribution.clone(),
+		handshake.splice_ack.funding_contribution_satoshis,
+		handshake.new_funding_script(),
+		false,
+	);
+	let first = blip36_sign_funding_transaction(provider);
+	check_added_monitors(provider, 1);
+	let _ = get_htlc_update_msgs(provider, &wallet_id);
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_msg_events().is_empty());
+
+	// The wallet drops its unbuilt round at the disconnection, and the provider its built one at
+	// the reconnection, for the wallet's `tx_abort`.
+	provider.node.peer_disconnected(wallet_id);
+	wallet.node.peer_disconnected(provider_id);
+	assert!(!wallet.node.get_and_clear_pending_events().is_empty());
+	// The wallet sends `channel_ready` again: it has had no commitment update since the open.
+	let mut reconnect_args = ReconnectArgs::new(provider, wallet);
+	reconnect_args.send_channel_ready = (true, false);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_args.send_tx_abort = (true, false);
+	reconnect_nodes(reconnect_args);
+	assert!(!provider.node.get_and_clear_pending_events().is_empty());
+	assert!(wallet.node.get_and_clear_pending_events().is_empty());
+
+	let contribution = blip36_queue_fee_only(wallet, provider, channel_id, Some(0));
+	let handshake = blip36_handshake(provider, wallet, channel_id, contribution, coin);
+	assert_eq!(handshake.splice_init.locktime, 1);
+	blip36_build_splice_transaction(provider, wallet, channel_id, &handshake);
+	let second = match get_event!(wallet, Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { unsigned_transaction, .. } => {
+			unsigned_transaction
+		},
+		_ => unreachable!(),
+	};
+	assert_eq!(second.lock_time.to_consensus_u32(), 1);
+	assert_ne!(second.compute_txid(), first.compute_txid());
 }
 
 #[test]

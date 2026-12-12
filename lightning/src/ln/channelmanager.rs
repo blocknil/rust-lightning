@@ -7453,10 +7453,10 @@ impl<
 	/// new contribution once the purchase has locked.
 	///
 	/// Blocknil patch (BOLT 2, R2): `locktime` is the one asked for. A block height that a splice
-	/// negotiation we started since the channel's last splice lock built a transaction with is
-	/// not used again: the largest unused height below it is, or, near 0, the smallest unused one
-	/// above it. So a retry never builds again a transaction an earlier attempt built, which a
-	/// counterparty that signed for it would refuse. A time-based locktime is used as asked.
+	/// negotiation we started since the channel's last splice lock used is not used again: the
+	/// largest unused height below it is, or, near 0, the smallest unused one above it. So a retry
+	/// never builds again a transaction an earlier attempt may have built, which a counterparty
+	/// that signed for it would refuse. A time-based locktime is used as asked.
 	///
 	/// [`FundingTemplate::fee_only`]: crate::ln::funding::FundingTemplate::fee_only
 	/// [`FundingTemplate::nothing`]: crate::ln::funding::FundingTemplate::nothing

@@ -1035,45 +1035,45 @@ pub const MAX_CHAN_DUST_LIMIT_SATOSHIS: u64 = 10_000;
 pub(super) const MAX_UNMONITORED_SIGNED_SPLICE_TXIDS: usize = 100;
 
 /// Blocknil patch (BOLT 2, R2): the locktime a splice negotiation we start uses, for the locktime
-/// `asked` and the block-height locktimes our negotiations built transactions with since the last
-/// splice lock (`built`). A height in `built` is moved to the largest height below it that is not,
+/// `asked` and the block-height locktimes our negotiations started with since the last splice
+/// lock (`started`). A height in `started` is moved to the largest height below it that is not,
 /// or, if there is none (only near 0), to the smallest one above it. Moved down, the locktime is
-/// final wherever the one asked was; moved up, it is at most `built.len()`, a height long past on
+/// final wherever the one asked was; moved up, it is at most `started.len()`, a height long past on
 /// any real chain. A time-based locktime is never moved: a height below it might not be final.
-fn splice_locktime_to_use(asked: LockTime, built: &[u32]) -> LockTime {
+fn splice_locktime_to_use(asked: LockTime, started: &[u32]) -> LockTime {
 	if !asked.is_block_height() {
 		return asked;
 	}
 	let asked_height = asked.to_consensus_u32();
-	if !built.contains(&asked_height) {
+	if !started.contains(&asked_height) {
 		return asked;
 	}
-	let free = |height: &u32| !built.contains(height);
+	let free = |height: &u32| !started.contains(height);
 	let height = (0..asked_height)
 		.rev()
 		.find(free)
 		.or_else(|| (asked_height + 1..).find(free))
-		.expect("fewer heights are built than exist");
+		.expect("fewer heights are recorded than exist");
 	LockTime::from_consensus(height)
 }
 
-/// Blocknil patch (BOLT 2, R2): adds a block-height `locktime` to `built` (see
-/// [`splice_locktime_to_use`]), dropping the oldest entry when `built` is full. A start of ours is
+/// Blocknil patch (BOLT 2, R2): adds a block-height `locktime` to `started` (see
+/// [`splice_locktime_to_use`]), dropping the oldest entry when `started` is full. A start of ours is
 /// never refused for it: only a lock clears the list, and only a splice brings a lock, so a peer
-/// that aborted every round once built could otherwise keep the channel from splicing for good.
+/// that aborted every round we started could otherwise keep the channel from splicing for good.
 /// A dropped entry costs at most one retry refused by our counterparty.
-fn record_built_splice_locktime(built: &mut Vec<u32>, locktime: LockTime) {
+fn record_started_splice_locktime(started: &mut Vec<u32>, locktime: LockTime) {
 	if !locktime.is_block_height() {
 		return;
 	}
 	let height = locktime.to_consensus_u32();
-	if built.contains(&height) {
+	if started.contains(&height) {
 		return;
 	}
-	if built.len() >= MAX_UNMONITORED_SIGNED_SPLICE_TXIDS {
-		built.remove(0);
+	if started.len() >= MAX_UNMONITORED_SIGNED_SPLICE_TXIDS {
+		started.remove(0);
 	}
-	built.push(height);
+	started.push(height);
 }
 
 /// The dust limit is used for both the commitment transaction outputs as well as the closing
@@ -2397,20 +2397,6 @@ where
 		};
 
 		let signing_session = interactive_tx_constructor.into_signing_session();
-		// Blocknil patch (BOLT 2, R2): a splice transaction built by a negotiation we started,
-		// which our counterparty may now sign for: no negotiation we start uses its locktime again
-		// before the next lock (`built_splice_locktimes`).
-		if let ChannelPhase::Funded(chan) = &mut self.phase {
-			let started_by_us = chan
-				.pending_splice
-				.as_ref()
-				.and_then(|pending_splice| pending_splice.funding_negotiation.as_ref())
-				.map_or(false, |funding_negotiation| funding_negotiation.is_initiator());
-			if started_by_us {
-				let locktime = signing_session.unsigned_tx().tx().lock_time;
-				record_built_splice_locktime(&mut chan.context.built_splice_locktimes, locktime);
-			}
-		}
 		self.context_mut().interactive_tx_signing_session = Some(signing_session);
 		Ok(())
 	}
@@ -4393,16 +4379,17 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	/// them can confirm any longer.
 	unmonitored_signed_splice_txids: Vec<Txid>,
 
-	/// Blocknil patch (BOLT 2, R2): the block-height locktimes of the splice transactions built by
-	/// negotiations we started (both `tx_complete`s sent) since the last splice lock, oldest
-	/// first, at most [`MAX_UNMONITORED_SIGNED_SPLICE_TXIDS`] of them. A negotiation we start never
-	/// uses one of them again ([`splice_locktime_to_use`]), so it never builds again a transaction
-	/// an earlier one of ours built. Our counterparty may have signed for that transaction in a
+	/// Blocknil patch (BOLT 2, R2): the block-height locktimes of the splice negotiations we
+	/// started (recorded as `splice_init` or `tx_init_rbf` goes out) since the last splice lock,
+	/// oldest first, at most [`MAX_UNMONITORED_SIGNED_SPLICE_TXIDS`] of them. A negotiation we
+	/// start never uses one of them again ([`splice_locktime_to_use`]), so it never builds again a
+	/// transaction an earlier one of ours may have built. Our counterparty may have built and
+	/// signed for that transaction, even when its last `tx_complete` never reached us, in a
 	/// negotiation that was then aborted, and then refuses to negotiate it again (as we do, in
 	/// `unmonitored_signed_splice_txids`). BOLT 2 leaves `splice_init`'s and `tx_init_rbf`'s
 	/// `locktime` to the sender. Cleared at a splice lock, and written with the channel so that a
 	/// retry after a restart is moved too.
-	built_splice_locktimes: Vec<u32>,
+	started_splice_locktimes: Vec<u32>,
 }
 
 #[cfg(test)]
@@ -5093,7 +5080,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 			interactive_tx_signing_session: None,
 			unmonitored_signed_splice_txids: Vec::new(),
-			built_splice_locktimes: Vec::new(),
+			started_splice_locktimes: Vec::new(),
 		};
 
 		// check if the funder's amount for the initial commitment tx is sufficient
@@ -5408,7 +5395,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 			interactive_tx_signing_session: None,
 			unmonitored_signed_splice_txids: Vec::new(),
-			built_splice_locktimes: Vec::new(),
+			started_splice_locktimes: Vec::new(),
 		};
 
 		let htlc_candidate = None;
@@ -13708,7 +13695,7 @@ where
 		self.context.interactive_tx_signing_session = None;
 		self.context.unmonitored_signed_splice_txids.clear();
 		// Blocknil patch (BOLT 2, R2): every negotiation from here spends the new funding output.
-		self.context.built_splice_locktimes.clear();
+		self.context.started_splice_locktimes.clear();
 		// Blocknil patch (Fix, F9-0): a round still being signed is dropped with the pending
 		// splice, and our initial `commitment_signed` held for it with it. Defensive: promotion
 		// needs `splice_locked` both ways, and LDK defers `splice_locked` while a round is being
@@ -17743,17 +17730,24 @@ where
 					let our_funding_contribution = contribution.net_value();
 					let funding_feerate_per_kw = contribution.feerate().to_sat_per_kwu() as u32;
 					let (our_funding_inputs, our_funding_outputs) = contribution.clone().into_tx_parts();
-					// Blocknil patch (BOLT 2, R2): never a locktime one of our negotiations built a
-					// transaction with since the last lock (`built_splice_locktimes`).
+					// Blocknil patch (BOLT 2, R2): never a locktime one of our negotiations started
+					// with since the last lock (`started_splice_locktimes`), and this one's is
+					// recorded now, before `splice_init` or `tx_init_rbf` goes out. Our counterparty
+					// may finish building the transaction, and sign for it, before we do: its last
+					// `tx_complete` may never reach us.
 					let asked_locktime = locktime;
 					let locktime = splice_locktime_to_use(
 						asked_locktime,
-						&self.context.built_splice_locktimes,
+						&self.context.started_splice_locktimes,
+					);
+					record_started_splice_locktime(
+						&mut self.context.started_splice_locktimes,
+						locktime,
 					);
 					if locktime != asked_locktime {
 						log_info!(
 							logger,
-							"Splice locktime {} moved to {}: a negotiation we started since the last splice lock built a transaction with {}",
+							"Splice locktime {} moved to {}: a negotiation we started since the last splice lock used {}",
 							asked_locktime,
 							locktime,
 							asked_locktime,
@@ -19602,7 +19596,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			(83, self.context.unmonitored_signed_splice_txids, optional_vec), // Added in 0.3+backported
 			(410411, pending_outbound_custom_tlvs, option), // Blocknil patch (blip36-c8)
 			(410413, holding_cell_custom_tlvs, option), // Blocknil patch (blip36-c8)
-			(410415, self.context.built_splice_locktimes, optional_vec), // Blocknil patch (BOLT 2, R2)
+			(410415, self.context.started_splice_locktimes, optional_vec), // Blocknil patch (BOLT 2, R2)
 		});
 
 		Ok(())
@@ -19989,7 +19983,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 
 		let mut pending_splice: Option<PendingFunding> = None;
 		let mut unmonitored_signed_splice_txids: Option<Vec<Txid>> = None;
-		let mut built_splice_locktimes: Option<Vec<u32>> = None;
+		let mut started_splice_locktimes: Option<Vec<u32>> = None;
 
 		let mut pending_outbound_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
 		let mut holding_cell_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
@@ -20059,7 +20053,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			(83, unmonitored_signed_splice_txids, optional_vec), // Added in 0.3+backported
 			(410411, pending_outbound_custom_tlvs, option), // Blocknil patch (blip36-c8)
 			(410413, holding_cell_custom_tlvs, option), // Blocknil patch (blip36-c8)
-			(410415, built_splice_locktimes, optional_vec), // Blocknil patch (BOLT 2, R2)
+			(410415, started_splice_locktimes, optional_vec), // Blocknil patch (BOLT 2, R2)
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -20548,7 +20542,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				interactive_tx_signing_session,
 				unmonitored_signed_splice_txids: unmonitored_signed_splice_txids
 					.unwrap_or_default(),
-				built_splice_locktimes: built_splice_locktimes.unwrap_or_default(),
+				started_splice_locktimes: started_splice_locktimes.unwrap_or_default(),
 			},
 			holder_commitment_point,
 			pending_splice,
@@ -23755,7 +23749,7 @@ mod tests {
 mod r2_splice_locktime_tests {
 	// Blocknil patch (BOLT 2, R2): the locktime of a splice negotiation we start.
 	use super::{
-		record_built_splice_locktime, splice_locktime_to_use, MAX_UNMONITORED_SIGNED_SPLICE_TXIDS,
+		record_started_splice_locktime, splice_locktime_to_use, MAX_UNMONITORED_SIGNED_SPLICE_TXIDS,
 	};
 	use bitcoin::absolute::LockTime;
 
@@ -23785,12 +23779,12 @@ mod r2_splice_locktime_tests {
 	#[test]
 	fn the_record_keeps_heights_once_and_drops_its_oldest_when_full() {
 		let mut built = Vec::new();
-		record_built_splice_locktime(&mut built, LockTime::from_consensus(7));
-		record_built_splice_locktime(&mut built, LockTime::from_consensus(7));
-		record_built_splice_locktime(&mut built, LockTime::from_consensus(1_700_000_000));
+		record_started_splice_locktime(&mut built, LockTime::from_consensus(7));
+		record_started_splice_locktime(&mut built, LockTime::from_consensus(7));
+		record_started_splice_locktime(&mut built, LockTime::from_consensus(1_700_000_000));
 		assert_eq!(built, vec![7]);
 		for height in 0..MAX_UNMONITORED_SIGNED_SPLICE_TXIDS as u32 {
-			record_built_splice_locktime(&mut built, LockTime::from_consensus(1_000 + height));
+			record_started_splice_locktime(&mut built, LockTime::from_consensus(1_000 + height));
 		}
 		assert_eq!(built.len(), MAX_UNMONITORED_SIGNED_SPLICE_TXIDS);
 		assert!(!built.contains(&7));
