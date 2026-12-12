@@ -4804,7 +4804,9 @@ fn test_onchain_preimage_after_fail_back_in_holding_cell() {
 	check_added_monitors(&nodes[1], 1);
 
 	// Have C claim the payment and go on chain with an HTLC-Success transaction.
-	nodes[2].node.claim_funds(payment_preimage, ClaimFundsOptions::default());
+	// Blocknil patch (Fix, #5707 port): upstream's test is on main, where `claim_funds` takes
+	// `ClaimFundsOptions`; its default (no even custom TLV known) is 0.3's one-argument call.
+	nodes[2].node.claim_funds(payment_preimage);
 	expect_payment_claimed!(nodes[2], payment_hash, 3_000_000);
 	check_added_monitors(&nodes[2], 1);
 	let _ = get_htlc_update_msgs(&nodes[2], &node_b_id);
