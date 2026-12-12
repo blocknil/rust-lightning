@@ -7549,6 +7549,10 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			}
 			self.signer_pending_funding = false;
 
+			// Blocknil patch (Fix, F9-0): a splice round is tracked already where its hold is set
+			// (`splice_initial_commitment_signed_barrier`), so this call adds nothing on the paths
+			// we know. It is upstream's own and stays: it covers a channel written before that
+			// patch, and keeps this function as upstream has it.
 			self.track_unmonitored_signed_splice_txid(funding);
 
 			Some(msgs::CommitmentSigned {
