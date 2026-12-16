@@ -2546,13 +2546,18 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	///   id is at least `expected.latest_update_id` (a monitor store rolled back holds another);
 	/// - neither the current nor the previous holder commitment has an HTLC
 	///   (`holder_commitment_htlcs!`): a cooperative close has none;
-	/// - no holder commitment was signed for broadcast before (`holder_tx_signed`), and no spend of
-	///   the funding output has been seen.
+	/// - no spend of the funding output has been seen;
+	/// - no holder commitment was signed for broadcast before (`holder_tx_signed`). This one is
+	///   checked last: [`CooperativeCloseRefusal::AlreadyBroadcast`] means every other check passed,
+	///   and the monitor already holds the claim for exactly `expected`.
 	///
 	/// On success the monitor queues the commitment as `broadcast_latest_holder_commitment_txn`
-	/// does, and returns its txid.
+	/// does, and returns its txid. The claim lives in memory until the `ChainMonitor` persists the
+	/// monitor (at the next block when it has pending claims), so a crash before then loses it and
+	/// `holder_tx_signed` with it: the caller calls again, at every start and tick, while the
+	/// funding output is unspent.
 	///
-	/// CHECKPOINT (2026-12-16): written after the review.
+	/// CHECKPOINT (2026-12-16, after the security and deep reviews): written after the review.
 	#[cfg(feature = "unsafe_coop_close_last_resort")]
 	pub fn unsafe_broadcast_holder_commitment_after_cooperative_close<
 		B: BroadcasterInterface,
