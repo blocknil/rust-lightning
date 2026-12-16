@@ -1107,6 +1107,10 @@ pub struct CooperativeCloseCommitment {
 	/// The cooperative closing transaction the monitor holds
 	/// ([`ChannelMonitor::cooperative_closing_tx`]), `None` for any other close.
 	pub cooperative_closing_txid: Option<Txid>,
+	/// Our `to_local` output in the latest holder commitment, in sats: 0 when we have no output
+	/// of our own there. BOLT 5 then lets us simply wait (`05-onchain.md`, "MAY simply wait"), so
+	/// a caller spends nothing on an anchor bump for a commitment that returns it nothing.
+	pub holder_to_self_sats: u64,
 }
 
 /// Blocknil patch (LDK API, bitcoin-wallet #526): why
@@ -1429,6 +1433,12 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	/// no spend of the funding output is in the best chain and no holder commitment was signed
 	/// for broadcast.
 	cooperative_closing_tx: Option<Transaction>,
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): not persisted. The best block height at
+	/// which the closing transaction was last rebroadcast, `None` since the load or a
+	/// disconnection: `rebroadcast_pending_claims` sends it only while `None` (once after a
+	/// start), and a block only once per height (a block can reach `block_confirmed` twice: its
+	/// transactions, then the best block).
+	cooperative_closing_tx_sent_at: Option<u32>,
 
 	/// True if the commitment transaction fee is paid by us.
 	/// Added in 0.0.124.
@@ -2162,6 +2172,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 			locked_ancestor_fundings: Vec::new(),
 			ancestor_funding_spent: None,
 			cooperative_closing_tx: None,
+			cooperative_closing_tx_sent_at: None,
 
 			written_by_0_1_or_later: true,
 		};
@@ -2559,9 +2570,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	/// other close, and for an open channel. The monitor rebroadcasts it itself; this is for the
 	/// caller's view (its age, its outputs, a bump).
 	///
-	/// CHECKPOINT (2026-12-16, monitor TLV design): written after the re-review.
 	pub fn cooperative_closing_tx(&self) -> Option<Transaction> {
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		self.inner.lock().unwrap().cooperative_closing_tx.clone()
 	}
 
 	/// Blocknil patch (LDK API, bitcoin-wallet #526): a [`BumpTransactionEvent::CooperativeClose`]
@@ -2581,22 +2591,55 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	///
 	/// [`BumpTransactionEvent::CooperativeClose`]: crate::events::bump_transaction::BumpTransactionEvent::CooperativeClose
 	///
-	/// CHECKPOINT (2026-12-16, monitor TLV design): written after the re-review.
 	pub fn cooperative_close_bump_event(
 		&self, package_target_feerate_sat_per_1000_weight: u32,
 	) -> Option<crate::events::bump_transaction::BumpTransactionEvent> {
-		let _ = package_target_feerate_sat_per_1000_weight;
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		let inner = self.inner.lock().unwrap();
+		let closing_tx = inner.cooperative_closing_tx.as_ref()?;
+		if inner.funding_spend_in_chain() || inner.holder_tx_signed {
+			return None;
+		}
+		let ours = inner.shutdown_script.as_ref()?;
+		let (vout, output) =
+			closing_tx.output.iter().enumerate().find(|(_, o)| &o.script_pubkey == ours)?;
+		let witness_weight = if ours.is_p2wpkh() {
+			crate::sign::P2WPKH_WITNESS_WEIGHT
+		} else if ours.is_p2tr() {
+			crate::sign::P2TR_KEY_PATH_WITNESS_WEIGHT
+		} else {
+			// A script the wallet signs some other way: its spend weight is unknown here.
+			return None;
+		};
+		if output.value <= output.script_pubkey.minimal_non_dust() {
+			return None;
+		}
+		let funding_value = get_holder_funding_scope!(inner).channel_parameters.channel_value_satoshis;
+		let outputs: u64 = closing_tx.output.iter().map(|o| o.value.to_sat()).sum();
+		let closing_txid = closing_tx.compute_txid();
+		Some(crate::events::bump_transaction::BumpTransactionEvent::CooperativeClose {
+			channel_id: inner.channel_id,
+			counterparty_node_id: inner.counterparty_node_id,
+			claim_id: crate::chain::ClaimId(closing_txid.to_byte_array()),
+			package_target_feerate_sat_per_1000_weight,
+			closing_tx: closing_tx.clone(),
+			closing_tx_fee_satoshis: funding_value.saturating_sub(outputs),
+			holder_output: crate::util::wallet_utils::Utxo {
+				outpoint: BitcoinOutPoint { txid: closing_txid, vout: vout as u32 },
+				output: output.clone(),
+				satisfaction_weight: crate::ln::chan_utils::EMPTY_SCRIPT_SIG_WEIGHT
+					+ witness_weight,
+				sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+			},
+		})
 	}
 
 	/// Blocknil patch (LDK API, bitcoin-wallet #526): what this monitor says about a channel
 	/// closed cooperatively, read under the monitor's lock, to hand back to
 	/// [`Self::unsafe_broadcast_holder_commitment_after_cooperative_close`] in the same tick.
 	///
-	/// CHECKPOINT (2026-12-16, monitor TLV design): written after the re-review.
 	#[cfg(feature = "unsafe_coop_close_last_resort")]
 	pub fn cooperative_close_commitment(&self) -> CooperativeCloseCommitment {
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		self.inner.lock().unwrap().cooperative_close_commitment()
 	}
 
 	/// Blocknil patch (LDK API, bitcoin-wallet #526): broadcasts our latest holder commitment for a
@@ -2640,7 +2683,6 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	/// `holder_tx_signed` with it: the caller calls again, at every start and tick, while the
 	/// funding output is unspent.
 	///
-	/// CHECKPOINT (2026-12-16, monitor TLV design): written after the re-review.
 	#[cfg(feature = "unsafe_coop_close_last_resort")]
 	pub fn unsafe_broadcast_holder_commitment_after_cooperative_close<
 		B: BroadcasterInterface,
@@ -2650,8 +2692,52 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		&self, expected: &CooperativeCloseCommitment, broadcaster: &B, fee_estimator: &F,
 		logger: &L,
 	) -> Result<Txid, CooperativeCloseRefusal> {
-		let _ = (expected, broadcaster, fee_estimator, logger);
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
+		let mut inner = self.inner.lock().unwrap();
+		let fee_estimator = LowerBoundedFeeEstimator::new(fee_estimator);
+		let logger = WithChannelMonitor::from_impl(logger, &*inner, None);
+		let now = inner.cooperative_close_commitment();
+		let refusal = if !now.locked {
+			Some(CooperativeCloseRefusal::NotLocked)
+		} else if now.cooperative_closing_txid.is_none() {
+			Some(CooperativeCloseRefusal::NoCooperativeClosingTx)
+		} else if now.cooperative_closing_txid != expected.cooperative_closing_txid {
+			Some(CooperativeCloseRefusal::ClosingTxMismatch)
+		} else if now.funding != expected.funding {
+			Some(CooperativeCloseRefusal::FundingMismatch)
+		} else if !inner.pending_funding.is_empty() {
+			Some(CooperativeCloseRefusal::PendingFunding)
+		} else if inner.alternative_funding_confirmed.is_some() {
+			Some(CooperativeCloseRefusal::AlternativeFundingConfirmed)
+		} else if now.commitment_txid != expected.commitment_txid {
+			Some(CooperativeCloseRefusal::CommitmentMismatch)
+		} else if now.latest_update_id < expected.latest_update_id {
+			Some(CooperativeCloseRefusal::UpdateIdBehind)
+		} else if holder_commitment_htlcs!(inner, CURRENT).next().is_some() {
+			Some(CooperativeCloseRefusal::HasHtlcs)
+		} else if now.funding_spend_in_chain {
+			Some(CooperativeCloseRefusal::FundingSpendInChain)
+		} else if inner.holder_tx_signed {
+			Some(CooperativeCloseRefusal::AlreadyBroadcast)
+		} else {
+			None
+		};
+		if let Some(refusal) = refusal {
+			log_info!(logger, "Refused the last resort after a cooperative close: {:?}", refusal);
+			return Err(refusal);
+		}
+		log_error!(
+			logger,
+			"Broadcasting our latest holder commitment {} after a cooperative close whose closing transaction {} never confirmed (the last resort)",
+			now.commitment_txid,
+			now.cooperative_closing_txid.unwrap(),
+		);
+		inner.queue_latest_holder_commitment_txn_for_broadcast(
+			broadcaster,
+			&fee_estimator,
+			&logger,
+			false,
+		);
+		Ok(now.commitment_txid)
 	}
 
 	/// Unsafe test-only version of `broadcast_latest_holder_commitment_txn` used by our test framework
@@ -2831,6 +2917,11 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 			current_height, FeerateStrategy::HighestOfPreviousOrNew, &broadcaster, conf_target,
 			&inner.destination_script, &fee_estimator, &logger,
 		);
+		// Blocknil patch (LDK API, bitcoin-wallet #526): the cooperative closing transaction once
+		// after a start, then only at blocks (`block_confirmed`), not every 30 s.
+		if inner.cooperative_closing_tx_sent_at.is_none() {
+			inner.rebroadcast_cooperative_closing_tx(current_height, &broadcaster, &logger);
+		}
 	}
 
 	/// Returns true if the monitor has pending claim requests that are not fully confirmed yet.
@@ -4328,6 +4419,92 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		(claimable_outpoints, watch_outputs)
 	}
 
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): keeps `closing_tx` from the update that
+	/// locks the monitor at a cooperative close, and from no other. Called before the update sets
+	/// `lockdown_from_offchain`, so the monitor must not be locked yet, nor have signed a holder
+	/// commitment, nor have seen a spend of its funding output: a tx arriving on any later update
+	/// (a monitor locked by a `fallen_behind` close, say) is dropped with an error, never kept,
+	/// or the last resort could broadcast a revoked commitment. The tx must spend the holder
+	/// funding outpoint and nothing else. Set once: never replaced nor cleared.
+	fn note_cooperative_closing_tx<L: Logger>(&mut self, closing_tx: &Transaction, logger: &L) {
+		let txid = closing_tx.compute_txid();
+		if self.lockdown_from_offchain || self.holder_tx_signed || self.funding_spend_seen
+			|| self.cooperative_closing_tx.is_some()
+		{
+			log_error!(
+				logger,
+				"Dropped cooperative closing transaction {} on an update that doesn't lock the monitor",
+				txid
+			);
+			return;
+		}
+		let funding = get_holder_funding_scope!(self).funding_outpoint().into_bitcoin_outpoint();
+		match closing_tx.input.as_slice() {
+			[only] if only.previous_output == funding => {},
+			_ => {
+				log_error!(
+					logger,
+					"Dropped cooperative closing transaction {}: it doesn't spend the funding output {} alone",
+					txid,
+					funding
+				);
+				return;
+			},
+		}
+		log_info!(logger, "Keeping cooperative closing transaction {} to rebroadcast", txid);
+		self.cooperative_closing_tx = Some(closing_tx.clone());
+	}
+
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): a spend of the funding output is in the
+	/// best chain, confirmed past `ANTI_REORG_DELAY` or awaiting it. A block disconnected takes a
+	/// pending one out; unlike `funding_spend_seen`, which is never reset.
+	fn funding_spend_in_chain(&self) -> bool {
+		self.funding_spend_confirmed.is_some()
+			|| self
+				.onchain_events_awaiting_threshold_conf
+				.iter()
+				.any(|e| matches!(e.event, OnchainEvent::FundingSpendConfirmation { .. }))
+	}
+
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): sends the cooperative closing transaction
+	/// again, unless a spend of the funding output is in the chain or a holder commitment was
+	/// signed for broadcast (the last resort fired: its package replaces the closing transaction).
+	fn rebroadcast_cooperative_closing_tx<B: BroadcasterInterface, L: Logger>(
+		&mut self, height: u32, broadcaster: &B, logger: &L,
+	) {
+		let tx = match &self.cooperative_closing_tx {
+			Some(tx) => tx,
+			None => return,
+		};
+		if self.funding_spend_in_chain() || self.holder_tx_signed {
+			return;
+		}
+		log_debug!(logger, "Rebroadcasting cooperative closing transaction {}", tx.compute_txid());
+		broadcaster.broadcast_transactions(&[(
+			tx,
+			crate::chain::chaininterface::TransactionType::CooperativeClose {
+				counterparty_node_id: self.counterparty_node_id,
+				channel_id: self.channel_id,
+			},
+		)]);
+		self.cooperative_closing_tx_sent_at = Some(height);
+	}
+
+	#[cfg(feature = "unsafe_coop_close_last_resort")]
+	fn cooperative_close_commitment(&self) -> CooperativeCloseCommitment {
+		let funding = get_holder_funding_scope!(self);
+		CooperativeCloseCommitment {
+			funding: funding.funding_outpoint(),
+			commitment_txid: funding.current_holder_commitment_tx.trust().txid(),
+			latest_update_id: self.latest_update_id,
+			holder_is_funder: funding.channel_parameters.is_outbound_from_holder,
+			locked: self.lockdown_from_offchain,
+			funding_spend_in_chain: self.funding_spend_in_chain(),
+			cooperative_closing_txid: self.cooperative_closing_tx.as_ref().map(|tx| tx.compute_txid()),
+			holder_to_self_sats: funding.current_holder_commitment_tx.to_broadcaster_value_sat(),
+		}
+	}
+
 	#[rustfmt::skip]
 	/// Note: For channels where the funding transaction is being manually managed (see
 	/// [`crate::ln::channelmanager::ChannelManager::funding_transaction_generated_manual_broadcast`]),
@@ -4337,31 +4514,12 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	/// See also [`ChannelMonitor::broadcast_latest_holder_commitment_txn`].
 	///
 	/// [`ChannelMonitor::broadcast_latest_holder_commitment_txn`]: crate::chain::channelmonitor::ChannelMonitor::broadcast_latest_holder_commitment_txn
-	/// Blocknil patch (LDK API, bitcoin-wallet #526): keeps `closing_tx` from the lock update, the
-	/// first one only (a later update never replaces or clears it), once it is checked to spend
-	/// the holder funding outpoint alone. Logged with its txid.
-	///
-	/// CHECKPOINT (2026-12-16, monitor TLV design): written after the re-review; until then
-	/// `shutdown_result_coop_close` puts none on the update.
-	fn note_cooperative_closing_tx<L: Logger>(&mut self, closing_tx: &Transaction, logger: &L) {
-		let _ = (closing_tx, logger);
-		unimplemented!("bitcoin-wallet #526: written after the checkpoint's review")
-	}
-
-	pub(crate) fn queue_latest_holder_commitment_txn_for_broadcast<
-		B: BroadcasterInterface,
-		F: FeeEstimator,
-		L: Logger,
-	>(
-		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>,
-		logger: &WithContext<L>, require_funding_seen: bool,
+	pub(crate) fn queue_latest_holder_commitment_txn_for_broadcast<B: BroadcasterInterface, F: FeeEstimator, L: Logger>(
+		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
+		require_funding_seen: bool,
 	) {
 		self.queue_latest_holder_commitment_txn_for_broadcast_as_of(
-			broadcaster,
-			fee_estimator,
-			logger,
-			require_funding_seen,
-			None,
+			broadcaster, fee_estimator, logger, require_funding_seen, None,
 		);
 	}
 
@@ -6153,6 +6311,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			self.onchain_tx_handler.blocks_disconnected(
 				height, &broadcaster, conf_target, &self.destination_script, fee_estimator, logger,
 			);
+			// Blocknil patch (bitcoin-wallet #526): the replacing block is a new block.
+			self.cooperative_closing_tx_sent_at = None;
+			self.rebroadcast_cooperative_closing_tx(height, &broadcaster, logger);
 			Vec::new()
 		} else { Vec::new() }
 	}
@@ -6750,6 +6911,16 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				}
 			}
 		}
+		// Blocknil patch (LDK API, bitcoin-wallet #526): at each new block, after this block's
+		// spends are noted.
+		// Once per new block: a block's transactions (before or after its header makes it the
+		// best block) and its header can each come here, and an older block's transactions can be
+		// confirmed again at any time (that is no new block).
+		if conf_height >= self.best_block.height
+			&& self.cooperative_closing_tx_sent_at != Some(conf_height)
+		{
+			self.rebroadcast_cooperative_closing_tx(conf_height, broadcaster, logger);
+		}
 		watch_outputs
 	}
 
@@ -6759,6 +6930,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	) {
 		let new_height = fork_point.height;
 		log_trace!(logger, "Block(s) disconnected to height {}", new_height);
+		// Blocknil patch (bitcoin-wallet #526): the next block at a height already sent at is
+		// another block.
+		self.cooperative_closing_tx_sent_at = None;
 		assert!(self.best_block.height > fork_point.height,
 			"Blocks disconnected must indicate disconnection from the current best height, i.e. the new chain tip must be lower than the previous best height");
 
@@ -6837,6 +7011,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 
 		if let Some(removed_height) = removed_height {
+			// Blocknil patch (bitcoin-wallet #526): as at `blocks_disconnected`.
+			self.cooperative_closing_tx_sent_at = None;
 			log_info!(logger, "transaction_unconfirmed of txid {} implies height {} was reorg'd out", txid, removed_height);
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| if entry.height >= removed_height {
 				log_info!(logger, "Transaction {} reorg'd out", entry.txid);
@@ -7828,6 +8004,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			locked_ancestor_fundings: locked_ancestor_fundings.unwrap(),
 			ancestor_funding_spent,
 			cooperative_closing_tx,
+			cooperative_closing_tx_sent_at: None,
 
 			written_by_0_1_or_later,
 		});
