@@ -10049,6 +10049,13 @@ impl<
 		NotifyOption::DoPersist
 	}
 
+	/// Blocknil patch (LDK API, bitcoin-wallet #526), tests only: whether a `ChannelManager` write
+	/// (which takes `total_consistency_lock` for writing) would wait now. Never waits itself.
+	#[cfg(all(test, feature = "unsafe_coop_close_last_resort"))]
+	pub(crate) fn test_manager_write_would_wait(&self) -> bool {
+		self.total_consistency_lock.try_write().is_err()
+	}
+
 	#[cfg(any(test, feature = "_test_utils"))]
 	/// Process background events, for functional testing
 	pub fn test_process_background_events(&self) {
