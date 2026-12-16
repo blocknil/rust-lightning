@@ -12916,15 +12916,56 @@ where
 		})
 	}
 
-	fn shutdown_result_coop_close(&self) -> ShutdownResult {
+	/// Blocknil patch (Fix, #525): the cooperative close locks the `ChannelMonitor` with a
+	/// `ChannelForceClosed { should_broadcast: false }` update. Without it the monitor stays open
+	/// until the closing transaction confirms, and a restart before then finds it without a
+	/// channel and force closes it with a broadcast, whose commitment can replace the closing
+	/// transaction (upstream #2238). Locking it doesn't broadcast: the monitor still claims any
+	/// commitment that confirms, and the closing transaction resolves it as before.
+	fn shutdown_result_coop_close(&mut self) -> ShutdownResult {
 		let closure_reason = if self.initiated_shutdown() {
 			ClosureReason::LocallyInitiatedCooperativeClosure
 		} else {
 			ClosureReason::CounterpartyInitiatedCooperativeClosure
 		};
+		// A cooperative close starts only once no update is in flight and no HTLC is left
+		// (`closing_signed` waits for both), so the lock follows the last update the monitor
+		// has. None should be blocked either; if one were, it is dropped with the channel, and
+		// the lock takes the id after the last unblocked update, as `force_shutdown`'s does.
+		debug_assert!(self.context.blocked_monitor_updates.is_empty());
+		debug_assert!(!self.context.channel_state.is_monitor_update_in_progress());
+		debug_assert!(self.context.pending_inbound_htlcs.is_empty());
+		debug_assert!(self.context.pending_outbound_htlcs.is_empty());
+		let monitor_update = self.funding.get_funding_txo().map(|funding_txo| {
+			self.context.latest_monitor_update_id =
+				self.context.get_latest_unblocked_monitor_update_id() + 1;
+			// Failures waiting on a `revoke_and_ack`'s update would go with it; none can be
+			// left once both sides have no HTLC, but hand them to the monitor as a force close
+			// does rather than drop them.
+			let counterparty_failed_htlcs = self
+				.context
+				.monitor_pending_failures
+				.drain(..)
+				.map(|(source, payment_hash, _)| (source, payment_hash))
+				.collect();
+			let update = ChannelMonitorUpdate {
+				update_id: self.context.latest_monitor_update_id,
+				updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
+					should_broadcast: false,
+					counterparty_failed_htlcs,
+				}],
+				channel_id: Some(self.context.channel_id()),
+			};
+			(
+				self.context.get_counterparty_node_id(),
+				funding_txo,
+				self.context.channel_id(),
+				update,
+			)
+		});
 		ShutdownResult {
 			closure_reason,
-			monitor_update: None,
+			monitor_update,
 			dropped_outbound_htlcs: Vec::new(),
 			unbroadcasted_batch_funding_txid: self
 				.context
