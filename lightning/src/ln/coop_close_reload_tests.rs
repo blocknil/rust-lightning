@@ -20,11 +20,15 @@
 //! "SHOULD sign and broadcast the final closing transaction"; nothing there or in BOLT 5 asks
 //! for our commitment after an agreed close. BOLT 5 (05-onchain.md L59-72) still requires us to
 //! watch the funding output until it is irrevocably resolved, so a commitment of the peer's that
-//! confirms instead is still claimed (the last test here).
+//! confirms instead is still claimed, and a revoked one punished.
 //!
 //! The restarted node's disk is either both writes after the close, or the `ChannelManager`
 //! written after the close with the monitor as it was before (the order a deferred
 //! `ChainMonitor` writes in, as ldk-node runs it).
+//!
+//! With the fix, a closing transaction that never confirms has no exit of its own: nothing
+//! rebroadcasts it and nothing force closes. [`Resolution::Never`] records that; the escape is
+//! bitcoin-wallet#526, which must ship with or before this patch.
 //!
 //! Design: bitcoin-wallet `docs/empty-wallet-force-close.md`.
 
@@ -34,7 +38,7 @@ use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::BaseMessageHandler;
 use crate::util::ser::Writeable;
 
-use bitcoin::Transaction;
+use bitcoin::{OutPoint, Transaction};
 
 use core::sync::atomic::Ordering;
 
@@ -48,23 +52,34 @@ enum Disk {
 	ManagerOnly,
 }
 
-/// How the funding output ends up spent after the restart.
+/// How the funding output ends up spent after the restart, as the restarted node sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Resolution {
 	/// The agreed closing transaction confirms.
 	ClosingTx,
-	/// The peer's latest commitment confirms instead (it was published by the peer, or by
-	/// someone holding its state): we must still claim our output (BOLT 5).
+	/// The closing transaction confirms, is reorged out, then confirms again.
+	ClosingTxReorged,
+	/// The peer's latest commitment confirms instead: our output of it is claimed (BOLT 5).
 	PeerCommitment,
+	/// A commitment the peer has revoked confirms instead: it is punished (BOLT 5).
+	RevokedPeerCommitment,
+	/// The closing transaction never reaches a block (its broadcast lost, the peer withholding
+	/// it): nothing is broadcast, and the balance stays in the funding output. #526's case.
+	Never,
 }
 
 const CHANNEL_VALUE_SAT: u64 = 100_000;
 const MANAGER: &str = "lightning::ln::channelmanager";
 const MONITOR: &str = "lightning::chain::channelmonitor";
+/// The first of the monitor's three ERROR lines for `ChannelForceClosed { should_broadcast:
+/// false }` with no holder commitment signed. Expected once per cooperative close on each side
+/// (Esra, 2026-12-16: no field tells the monitor the close was cooperative).
+const MANUAL_ACTION_WARNING: &str = "potentially-unsafe holder commitment";
 
-/// Opens a channel from `nodes[0]` to `nodes[1]`, moves `10_000` sat to `nodes[1]`, closes it
-/// cooperatively (the closer is `nodes[1]` if `fundee_closes`), restarts `nodes[restarted]`
-/// from `disk` before the closing transaction confirms, and resolves the funding output with
+/// Opens a channel from `nodes[0]` to `nodes[1]`, moves 10,000 sat then 5,000 sat to `nodes[1]`
+/// (so both sides have an output in every commitment, and the peer has a revoked one), closes it
+/// cooperatively (the closer is `nodes[1]` if `fundee_closes`), restarts `nodes[restarted]` from
+/// `disk` before the closing transaction confirms, and resolves the funding output with
 /// `resolution`.
 fn do_test_coop_close_restart(
 	fundee_closes: bool, restarted: usize, disk: Disk, resolution: Resolution,
@@ -88,11 +103,13 @@ fn do_test_coop_close_restart(
 
 	let (_, _, channel_id, funding_tx) =
 		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, CHANNEL_VALUE_SAT, 0);
+	let funding_outpoint = OutPoint { txid: funding_tx.compute_txid(), vout: 0 };
 	send_payment(&nodes[0], &[&nodes[1]], 10_000_000);
-
-	// The peer's latest commitment, for `Resolution::PeerCommitment`.
-	let peer_commitment = get_local_commitment_txn!(nodes[other], channel_id);
-	let peer_commitment = peer_commitment[0].clone();
+	// The peer's commitment of this state, revoked by the next payment.
+	let revoked_peer_commitment = get_local_commitment_txn!(nodes[other], channel_id)[0].clone();
+	send_payment(&nodes[0], &[&nodes[1]], 5_000_000);
+	let peer_commitment = get_local_commitment_txn!(nodes[other], channel_id)[0].clone();
+	assert_ne!(peer_commitment.compute_txid(), revoked_peer_commitment.compute_txid());
 
 	// What the restarted node held before the close, as a deferred `ChainMonitor` would still
 	// have it on disk if the node stopped before flushing.
@@ -121,10 +138,17 @@ fn do_test_coop_close_restart(
 	assert!(nodes[0].node.list_channels().is_empty());
 	assert!(nodes[1].node.list_channels().is_empty());
 
-	// A cooperative close is not an error (upstream #5544, picked).
+	// A cooperative close is not an error (upstream #5544).
 	for node in nodes.iter() {
 		node.logger.assert_log_contains(MANAGER, "Closed channel due to close-required error", 0);
 	}
+	// Each side's monitor is locked at the close, which logs the manual-action warning once; the
+	// restarted node's queued update (`ManagerOnly`) is not applied before it stops.
+	let other_monitor = &nodes[other].chain_monitor.chain_monitor;
+	other_monitor.flush(other_monitor.pending_operation_count(), &nodes[other].logger);
+	nodes[other].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, 1);
+	let warned_at_close = if disk == Disk::ManagerOnly { 0 } else { 1 };
+	nodes[restarted].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, warned_at_close);
 
 	// The restarted node stops before the closing transaction confirms.
 	let manager_encoded = nodes[restarted].node.encode();
@@ -174,69 +198,121 @@ fn do_test_coop_close_restart(
 	let monitor = get_monitor!(nodes[restarted], channel_id);
 	assert!(monitor.no_further_updates_allowed());
 	drop(monitor);
-	// The monitor was locked exactly once, at the close or at the replay. Its ERROR warning that
-	// a holder commitment is left to broadcast by hand is expected at every cooperative close
-	// (Esra, 2026-12-16: no field to tell the monitor the close was cooperative).
-	nodes[restarted].logger.assert_log_contains(MONITOR, "potentially-unsafe holder commitment", 1);
+	// Locked exactly once in all: at the close, or at the replay.
+	nodes[restarted].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, 1);
 
+	let node = &nodes[restarted];
 	match resolution {
-		Resolution::ClosingTx => {
-			// The closing transaction confirms, and nothing is left to the restarted node.
-			mine_transaction(&nodes[restarted], &closing_tx);
-			connect_blocks(&nodes[restarted], ANTI_REORG_DELAY - 1);
-			assert!(nodes[restarted].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
-			assert_eq!(
-				nodes[restarted].chain_monitor.chain_monitor.get_claimable_balances(&[]),
-				Vec::<Balance>::new()
-			);
-			assert!(nodes[restarted]
-				.chain_monitor
-				.chain_monitor
-				.get_and_clear_pending_events()
-				.is_empty());
+		Resolution::ClosingTx => closing_tx_resolves(node, &closing_tx),
+		Resolution::ClosingTxReorged => {
+			mine_transaction(node, &closing_tx);
+			disconnect_blocks(node, 1);
+			// Nothing reacts to the reorg: no commitment, and no rebroadcast of the closing
+			// transaction either (#526).
+			assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
+			closing_tx_resolves(node, &closing_tx);
 		},
 		Resolution::PeerCommitment => {
-			// BOLT 5: the funding output is still watched, and our output of the peer's
-			// commitment is claimed.
 			check_spends!(peer_commitment, funding_tx);
-			claim_after_peer_commitment(&nodes[restarted], &peer_commitment);
+			mine_transaction(node, &peer_commitment);
+			assert!(node.node.get_and_clear_pending_events().is_empty());
+			connect_blocks(node, ANTI_REORG_DELAY - 1);
+			let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+			let spendable =
+				events.iter().filter(|e| matches!(e, Event::SpendableOutputs { .. })).count();
+			assert_eq!(spendable, 1, "events: {events:?}");
+			assert_no_spend_of(node, funding_outpoint);
+		},
+		Resolution::RevokedPeerCommitment => {
+			check_spends!(revoked_peer_commitment, funding_tx);
+			mine_transaction(node, &revoked_peer_commitment);
+			assert!(node.node.get_and_clear_pending_events().is_empty());
+			// The justice transaction takes the peer's output of its revoked commitment.
+			let revoked_txid = revoked_peer_commitment.compute_txid();
+			let justice = node
+				.tx_broadcaster
+				.txn_broadcasted
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|tx| tx.input.iter().any(|i| i.previous_output.txid == revoked_txid))
+				.count();
+			assert!(justice >= 1, "no justice transaction");
+			assert_no_spend_of(node, funding_outpoint);
+			connect_blocks(node, ANTI_REORG_DELAY - 1);
+			node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+		},
+		Resolution::Never => {
+			// A day of blocks and timer ticks: nothing goes out, and the balance waits in the
+			// funding output. Without the fix, the restart's commitment was this case's only
+			// (accidental) exit; #526 is the real one.
+			for _ in 0..144 {
+				connect_blocks(node, 1);
+				node.node.timer_tick_occurred();
+				node.chain_monitor.chain_monitor.rebroadcast_pending_claims();
+			}
+			assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
+			let balances = node.chain_monitor.chain_monitor.get_claimable_balances(&[]);
+			assert!(
+				balances.iter().any(|b| matches!(b, Balance::ClaimableOnChannelClose { .. })),
+				"balances: {balances:?}"
+			);
+			assert!(node.chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
 		},
 	}
+	nodes[restarted].node.get_and_clear_pending_msg_events();
 }
 
-/// Mines `peer_commitment` on `node` and checks `node` claims its output of it (both nodes have
-/// one above dust).
-fn claim_after_peer_commitment(node: &Node, peer_commitment: &Transaction) {
-	mine_transaction(node, peer_commitment);
-	// The manager has no channel left to close; the monitor resolves the output.
-	assert!(node.node.get_and_clear_pending_events().is_empty());
+/// Mines `closing_tx` on `node`: nothing is broadcast, and nothing is left to it.
+fn closing_tx_resolves(node: &Node, closing_tx: &Transaction) {
+	mine_transaction(node, closing_tx);
 	connect_blocks(node, ANTI_REORG_DELAY - 1);
-	let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
-	let spendable =
-		events.iter().filter(|e| matches!(e, Event::SpendableOutputs { .. })).count();
-	assert_eq!(spendable, 1, "events: {events:?}");
-	// Our own commitment was never broadcast.
+	assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
+	assert_eq!(node.chain_monitor.chain_monitor.get_claimable_balances(&[]), Vec::<Balance>::new());
+	assert!(node.chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
+}
+
+/// `node` never broadcast a transaction spending `funding_outpoint`: our own commitment never
+/// went out.
+fn assert_no_spend_of(node: &Node, funding_outpoint: OutPoint) {
 	for tx in node.tx_broadcaster.txn_broadcasted.lock().unwrap().iter() {
-		assert_ne!(tx.input[0].previous_output, peer_commitment.input[0].previous_output);
+		assert!(tx.input.iter().all(|i| i.previous_output != funding_outpoint), "broadcast {tx:?}");
 	}
 }
 
-#[test]
-fn coop_close_restart_before_confirmation_keeps_the_closing_tx() {
+fn for_each_case(resolution: Resolution) {
 	for fundee_closes in [false, true] {
 		for restarted in [0, 1] {
 			for disk in [Disk::BothAfterClose, Disk::ManagerOnly] {
-				do_test_coop_close_restart(fundee_closes, restarted, disk, Resolution::ClosingTx);
+				do_test_coop_close_restart(fundee_closes, restarted, disk, resolution);
 			}
 		}
 	}
 }
 
 #[test]
+fn coop_close_restart_before_confirmation_keeps_the_closing_tx() {
+	for_each_case(Resolution::ClosingTx);
+}
+
+#[test]
+fn coop_close_restart_then_closing_tx_reorged_out_and_back() {
+	for_each_case(Resolution::ClosingTxReorged);
+}
+
+#[test]
 fn coop_close_restart_before_confirmation_still_claims_a_peer_commitment() {
-	for restarted in [0, 1] {
-		for disk in [Disk::BothAfterClose, Disk::ManagerOnly] {
-			do_test_coop_close_restart(false, restarted, disk, Resolution::PeerCommitment);
-		}
-	}
+	for_each_case(Resolution::PeerCommitment);
+}
+
+#[test]
+fn coop_close_restart_before_confirmation_still_punishes_a_revoked_peer_commitment() {
+	for_each_case(Resolution::RevokedPeerCommitment);
+}
+
+/// Records the gap #526 closes: after the fix a closing transaction that never confirms has no
+/// exit at all.
+#[test]
+fn coop_close_restart_with_the_closing_tx_lost_broadcasts_nothing_until_526() {
+	for_each_case(Resolution::Never);
 }
