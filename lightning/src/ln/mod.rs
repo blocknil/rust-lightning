@@ -122,6 +122,9 @@ mod reorg_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod shutdown_tests;
+/// Blocknil patch (Fix, #525): a cooperative close survives a restart before it confirms.
+#[cfg(test)]
+mod coop_close_reload_tests;
 // Blocknil patch (I10)
 #[cfg(test)]
 #[allow(unused_mut)]
