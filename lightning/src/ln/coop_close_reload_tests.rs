@@ -93,9 +93,9 @@ fn do_test_coop_close_restart(
 	} else {
 		create_node_cfgs(2, &chanmon_cfgs)
 	};
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let persister;
 	let new_chain_monitor;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
 	let restarted_manager;
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let other = 1 - restarted;

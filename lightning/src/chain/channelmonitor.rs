@@ -1087,6 +1087,7 @@ pub struct CooperativeCloseCommitment {
 	pub funding: OutPoint,
 	/// The latest holder commitment: what the last resort would broadcast.
 	pub commitment_txid: Txid,
+	/// The monitor's latest update id; a caller's record from a later id means a rolled-back store.
 	pub latest_update_id: u64,
 	/// We are the funder (`is_outbound_from_holder`).
 	pub holder_is_funder: bool,
@@ -1102,14 +1103,23 @@ pub struct CooperativeCloseCommitment {
 #[cfg(feature = "unsafe_coop_close_last_resort")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CooperativeCloseRefusal {
+	/// No close update has locked the monitor: the channel is open.
 	NotLocked,
+	/// The expected funding outpoint is not the holder funding scope's.
 	FundingMismatch,
+	/// A splice or other funding is pending alongside the holder's.
 	PendingFunding,
+	/// A funding other than the holder's has confirmed.
 	AlternativeFundingConfirmed,
+	/// The expected commitment is not the monitor's latest holder commitment.
 	CommitmentMismatch,
+	/// The caller's record is from an update this monitor does not have.
 	UpdateIdBehind,
+	/// The latest holder commitment carries HTLCs.
 	HasHtlcs,
+	/// Every other check passed and the commitment was already signed for broadcast.
 	AlreadyBroadcast,
+	/// A spend of the funding output has been seen.
 	FundingSpendSeen,
 }
 
