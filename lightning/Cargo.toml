@@ -23,6 +23,11 @@ _externalize_tests = ["inventory", "_test_utils"]
 # Allow signing of local transactions that may have been revoked or will be revoked, for functional testing (e.g. justice tx handling).
 # This is unsafe to use in production because it may result in the counterparty publishing taking our funds.
 unsafe_revoked_tx_signing = []
+# Blocknil patch (LDK API, bitcoin-wallet #526): our latest holder commitment for a channel closed
+# cooperatively whose closing transaction never confirmed. Unsafe: broadcast for a monitor locked by
+# anything else (a peer that proved us behind) it hands the peer our whole side. Its only caller is
+# ldk-node's guarded wrapper, and that one is called only by blocknil-shared's coop_close_rescue.
+unsafe_coop_close_last_resort = []
 
 std = ["chacha20-poly1305/std"]
 
