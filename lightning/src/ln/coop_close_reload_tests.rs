@@ -242,6 +242,10 @@ fn do_test_coop_close_restart(
 	assert!(events.iter().all(|e| matches!(e, Event::PaymentClaimed { .. })), "{events:?}");
 	let monitor = get_monitor!(nodes[restarted], channel_id);
 	assert!(monitor.no_further_updates_allowed());
+	// #526: the reloaded monitor holds the closing transaction, from the monitor written after
+	// the close (`BothAfterClose`) or from the close's update replayed out of the manager's
+	// in-flight updates (`ManagerOnly`), which carries it.
+	assert_eq!(monitor.cooperative_closing_tx().as_ref(), Some(&closing_tx), "{disk:?}");
 	drop(monitor);
 	// Each monitor is locked exactly once, which logs the manual-action warning once (expected):
 	// the other node's and, on the restarted node, at the close, or at the replay in
@@ -287,9 +291,9 @@ fn do_test_coop_close_restart(
 		Resolution::ClosingTxReorged => {
 			mine_transaction(node, &closing_tx);
 			disconnect_blocks(node, 1);
-			// Nothing reacts to the reorg: no commitment, and no rebroadcast of the closing
-			// transaction either (#526).
-			assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
+			// Nothing reacts to the reorg itself: no commitment, and no rebroadcast of the closing
+			// transaction until the next block (#526).
+			assert_only_the_closing_tx(node, &closing_tx);
 			closing_tx_resolves(node, &closing_tx);
 		},
 		Resolution::PeerCommitment => {
@@ -301,7 +305,7 @@ fn do_test_coop_close_restart(
 			let spendable =
 				events.iter().filter(|e| matches!(e, Event::SpendableOutputs { .. })).count();
 			assert_eq!(spendable, 1, "events: {events:?}");
-			assert_no_spend_of(node, funding_outpoint);
+			assert_no_spend_of(node, funding_outpoint, &closing_tx);
 		},
 		Resolution::RevokedPeerCommitment => {
 			check_spends!(revoked_peer_commitment, funding_tx);
@@ -318,20 +322,23 @@ fn do_test_coop_close_restart(
 				.filter(|tx| tx.input.iter().any(|i| i.previous_output.txid == revoked_txid))
 				.count();
 			assert!(justice >= 1, "no justice transaction");
-			assert_no_spend_of(node, funding_outpoint);
+			assert_no_spend_of(node, funding_outpoint, &closing_tx);
 			connect_blocks(node, ANTI_REORG_DELAY - 1);
 			node.chain_monitor.chain_monitor.get_and_clear_pending_events();
 		},
 		Resolution::Never => {
-			// A day of blocks and timer ticks: nothing goes out, and the balance waits in the
-			// funding output. Without the fix, the restart's commitment was this case's only
-			// (accidental) exit; #526 is the real one.
+			// A day of blocks and timer ticks: no commitment goes out, and the balance waits in
+			// the funding output. Without the fix, the restart's commitment was this case's only
+			// (accidental) exit; #526 is the real one. #526's monitor sends the closing
+			// transaction again, at each block and nothing else.
 			for _ in 0..144 {
 				connect_blocks(node, 1);
 				node.node.timer_tick_occurred();
 				node.chain_monitor.chain_monitor.rebroadcast_pending_claims();
 			}
-			assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
+			let sent = node.tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+			assert_eq!(sent.len(), 144, "each block; the timer adds none once a block sent it");
+			assert!(sent.iter().all(|tx| *tx == closing_tx), "{sent:?}");
 			let balances = node.chain_monitor.chain_monitor.get_claimable_balances(&[]);
 			assert!(
 				balances.iter().any(|b| matches!(b, Balance::ClaimableOnChannelClose { .. })),
@@ -412,7 +419,7 @@ fn log_count(node: &Node, module: &str, needle: &str) -> usize {
 fn closing_tx_resolves(node: &Node, closing_tx: &Transaction) {
 	mine_transaction(node, closing_tx);
 	connect_blocks(node, ANTI_REORG_DELAY - 1);
-	assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
+	assert_only_the_closing_tx(node, closing_tx);
 	assert_eq!(node.chain_monitor.chain_monitor.get_claimable_balances(&[]), Vec::<Balance>::new());
 	let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
 	let closing_txid = closing_tx.compute_txid();
@@ -427,10 +434,18 @@ fn closing_tx_resolves(node: &Node, closing_tx: &Transaction) {
 	}
 }
 
+/// `node` broadcast nothing but (#526) the closing transaction: the monitor rebroadcasts it at a
+/// block, and a connection style that connects the best block before its transactions sends it
+/// once at the block that mines it, before the monitor sees the spend. Clears the broadcasts.
+fn assert_only_the_closing_tx(node: &Node, closing_tx: &Transaction) {
+	let sent = node.tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+	assert!(sent.iter().all(|tx| tx == closing_tx), "{sent:?}");
+}
+
 /// `node` never broadcast a transaction spending `funding_outpoint`: our own commitment never
 /// went out.
-fn assert_no_spend_of(node: &Node, funding_outpoint: OutPoint) {
-	for tx in node.tx_broadcaster.txn_broadcasted.lock().unwrap().iter() {
+fn assert_no_spend_of(node: &Node, funding_outpoint: OutPoint, closing_tx: &Transaction) {
+	for tx in node.tx_broadcaster.txn_broadcasted.lock().unwrap().iter().filter(|tx| *tx != closing_tx) {
 		assert!(tx.input.iter().all(|i| i.previous_output != funding_outpoint), "broadcast {tx:?}");
 	}
 }
