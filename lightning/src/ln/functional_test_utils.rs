@@ -2409,6 +2409,11 @@ macro_rules! check_spends {
 pub fn get_closing_signed_broadcast(
 	node: &Node, dest_pubkey: PublicKey,
 ) -> (msgs::ChannelUpdate, Option<msgs::ClosingSigned>) {
+	// Blocknil patch (Fix, #525): the close locked the node's `ChannelMonitor` with a
+	// `ChannelForceClosed { should_broadcast: false }` update, its last.
+	let (_, monitor) =
+		node.chain_monitor.added_monitors.lock().unwrap().pop().expect("the close's monitor lock");
+	assert!(monitor.no_further_updates_allowed());
 	let events = node.node.get_and_clear_pending_msg_events();
 	assert!(events.len() == 1 || events.len() == 2);
 	(

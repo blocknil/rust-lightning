@@ -1477,6 +1477,8 @@ fn do_test_closing_signed_reinit_timeout(timeout_step: TimeoutStep) {
 		let node_0_2nd_closing_signed = get_closing_signed_broadcast(&nodes[0], node_b_id);
 		if timeout_step == TimeoutStep::NoTimeout {
 			nodes[1].node.handle_closing_signed(node_a_id, &node_0_2nd_closing_signed.1.unwrap());
+			// Blocknil patch (Fix, #525): the close locks nodes[1]'s `ChannelMonitor`.
+			check_added_monitors(&nodes[1], 1);
 			let reason_b = ClosureReason::CounterpartyInitiatedCooperativeClosure;
 			check_closed_event(&nodes[1], 1, reason_b, &[node_a_id], 100000);
 		}
