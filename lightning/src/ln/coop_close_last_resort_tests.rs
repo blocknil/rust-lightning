@@ -33,9 +33,8 @@
 //! journal write was registered.
 //!
 //! CHECKPOINT (2026-12-16, after the security and deep reviews): both methods are
-//! `unimplemented!`, and the tests of them fail on them. The three ordering tests were written
-//! without being run: their message recipes, the timer path's above all, are checked at
-//! implementation.
+//! `unimplemented!`, and the tests of them fail on them. The three ordering tests need no new code
+//! and pass against r10 (first run 2026-12-16).
 
 use crate::chain::chaininterface::TransactionType;
 use crate::chain::channelmonitor::{CooperativeCloseCommitment, CooperativeCloseRefusal};
@@ -44,7 +43,6 @@ use crate::chain::ChannelMonitorUpdateStatus;
 use crate::events::ClosureReason;
 use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
-use crate::util::config::UserConfig;
 use crate::util::ser::Writeable;
 use crate::util::test_channel_signer::SignerOp;
 use crate::util::test_utils::ON_BROADCAST;
@@ -235,11 +233,13 @@ fn manager_write_waits_for_the_closing_broadcast(node: &Node, trigger: impl FnOn
 		}));
 	});
 	let waited = std::thread::scope(|scope| {
-		let writer = scope.spawn(|| {
+		let returned = &returned;
+		let manager = node.node;
+		let writer = scope.spawn(move || {
 			if wait.recv_timeout(Duration::from_secs(10)).is_err() {
 				return false;
 			}
-			let _ = node.node.encode();
+			let _ = manager.encode();
 			returned.load(Ordering::Acquire)
 		});
 		trigger();
@@ -247,6 +247,36 @@ fn manager_write_waits_for_the_closing_broadcast(node: &Node, trigger: impl FnOn
 	});
 	ON_BROADCAST.with(|hook| *hook.borrow_mut() = None);
 	waited
+}
+
+/// What an ordering test leaves behind: the messages that finish the close, its `ChannelClosed`
+/// events and its monitor updates, which `Node`'s drop checks would otherwise call excess.
+fn settle(nodes: &[Node]) {
+	for node in nodes {
+		node.node.get_and_clear_pending_msg_events();
+		node.node.get_and_clear_pending_events();
+		node.chain_monitor.added_monitors.lock().unwrap().clear();
+	}
+}
+
+/// The one `$variant` message `node` sends `peer`, ignoring the channel updates an announced
+/// channel broadcasts as it closes.
+macro_rules! take_msg {
+	($node: expr, $variant: ident, $peer: expr) => {{
+		let mut found = None;
+		for event in $node.node.get_and_clear_pending_msg_events() {
+			match event {
+				MessageSendEvent::$variant { node_id, msg }
+					if node_id == $peer && found.is_none() =>
+				{
+					found = Some(msg)
+				},
+				MessageSendEvent::BroadcastChannelUpdate { .. } => {},
+				other => panic!("unexpected message event {other:?}"),
+			}
+		}
+		found.expect(stringify!($variant))
+	}};
 }
 
 /// A channel from `nodes[0]` closed by it, up to `nodes[1]`'s counter-proposal, which the caller
@@ -258,13 +288,13 @@ macro_rules! up_to_the_counter_proposal {
 		let (_, _, chan_id, _) = create_announced_chan_between_nodes(&$nodes, 0, 1);
 		send_payment(&$nodes[0], &[&$nodes[1]], 8_000_000);
 		$nodes[0].node.close_channel(&chan_id, &node_b_id).unwrap();
-		let shutdown_a = get_event_msg!($nodes[0], MessageSendEvent::SendShutdown, node_b_id);
+		let shutdown_a = take_msg!($nodes[0], SendShutdown, node_b_id);
 		$nodes[1].node.handle_shutdown(node_a_id, &shutdown_a);
-		let shutdown_b = get_event_msg!($nodes[1], MessageSendEvent::SendShutdown, node_a_id);
+		let shutdown_b = take_msg!($nodes[1], SendShutdown, node_a_id);
 		$nodes[0].node.handle_shutdown(node_b_id, &shutdown_b);
-		let proposal = get_event_msg!($nodes[0], MessageSendEvent::SendClosingSigned, node_b_id);
+		let proposal = take_msg!($nodes[0], SendClosingSigned, node_b_id);
 		$nodes[1].node.handle_closing_signed(node_a_id, &proposal);
-		let response = get_event_msg!($nodes[1], MessageSendEvent::SendClosingSigned, node_a_id);
+		let response = take_msg!($nodes[1], SendClosingSigned, node_a_id);
 		(chan_id, response)
 	}};
 }
@@ -283,6 +313,7 @@ fn the_message_path_broadcast_holds_the_manager_write() {
 		nodes[0].node.handle_closing_signed(node_b_id, &response);
 	}));
 	assert!(nodes[0].node.list_channels().is_empty());
+	settle(&nodes);
 }
 
 /// The signer-unblocked path (`channelmanager.rs:15799-15808`): the funder accepts the
@@ -302,34 +333,39 @@ fn the_signer_unblocked_broadcast_holds_the_manager_write() {
 	assert!(manager_write_waits_for_the_closing_broadcast(&nodes[0], || {
 		nodes[0].node.signer_unblocked(None);
 	}));
+	settle(&nodes);
 }
 
 /// `maybe_generate_initial_closing_signed` (`channelmanager.rs:15943-15950`): the fundee's monitor
 /// update (its shutdown script, not committed up front) is in flight when the funder's proposal
 /// arrives, so the proposal is held (`pending_counterparty_closing_signed`); the fundee accepts it
-/// (its fee floor is below the proposal) and broadcasts once the update completes, when its
-/// messages are next polled.
+/// (the funder's range is one fee, which the fundee picks) and broadcasts once the update
+/// completes, when its messages are next polled.
 #[test]
 fn the_timer_path_broadcast_holds_the_manager_write() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
-	*chanmon_cfgs[1].fee_estimator.sat_per_kw.lock().unwrap() = 253;
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let mut fundee_config = UserConfig::default();
+	// The funder's range is one fee (no force-close avoidance on top, one feerate for every
+	// target), so its first proposal is its maximum, which the fundee picks and accepts.
+	let mut funder_config = test_default_channel_config();
+	funder_config.channel_config.force_close_avoidance_max_fee_satoshis = 0;
+	let mut fundee_config = test_default_channel_config();
 	fundee_config.channel_handshake_config.commit_upfront_shutdown_pubkey = false;
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(fundee_config)]);
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(funder_config), Some(fundee_config)]);
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
 	let (_, _, chan_id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
 	send_payment(&nodes[0], &[&nodes[1]], 8_000_000);
 	nodes[0].node.close_channel(&chan_id, &node_b_id).unwrap();
-	let shutdown_a = get_event_msg!(nodes[0], MessageSendEvent::SendShutdown, node_b_id);
+	let shutdown_a = take_msg!(nodes[0], SendShutdown, node_b_id);
 	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
 	nodes[1].node.handle_shutdown(node_a_id, &shutdown_a);
 	check_added_monitors(&nodes[1], 1);
-	let shutdown_b = get_event_msg!(nodes[1], MessageSendEvent::SendShutdown, node_a_id);
+	let shutdown_b = take_msg!(nodes[1], SendShutdown, node_a_id);
 	nodes[0].node.handle_shutdown(node_b_id, &shutdown_b);
-	let proposal = get_event_msg!(nodes[0], MessageSendEvent::SendClosingSigned, node_b_id);
+	let proposal = take_msg!(nodes[0], SendClosingSigned, node_b_id);
 	nodes[1].node.handle_closing_signed(node_a_id, &proposal);
 	assert!(
 		nodes[1].tx_broadcaster.txn_broadcast().is_empty(),
@@ -340,4 +376,5 @@ fn the_timer_path_broadcast_holds_the_manager_write() {
 	assert!(manager_write_waits_for_the_closing_broadcast(&nodes[1], || {
 		nodes[1].node.get_and_clear_pending_msg_events();
 	}));
+	settle(&nodes);
 }
