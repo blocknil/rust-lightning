@@ -20,22 +20,24 @@
 //! [`ChannelManager::received_amount_msat`]: crate::ln::channelmanager::ChannelManager::received_amount_msat
 
 use crate::blinded_path::payment::{
-	BlindedPaymentPath, Bolt12RefundContext, DummyTlvs, PaymentConstraints, PaymentContext,
-	ReceiveTlvs,
+	BlindedPaymentPath, Bolt12OfferContext, Bolt12RefundContext, DummyTlvs, PaymentConstraints,
+	PaymentContext, ReceiveTlvs,
 };
 use crate::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER;
 use crate::chain::ChannelMonitorUpdateStatus;
 use crate::events::Event;
 use crate::ln::blinded_payment_tests::blinded_payment_path;
 use crate::ln::channelmanager::{
-	FailureCode, HTLCForwardInfo, HTLCSource, OfferedHtlc, OfferedHtlcFailure, PaymentId,
-	PendingAddHTLCInfo, PendingHTLCInfo, MPP_TIMEOUT_TICKS,
+	FailureCode, HTLCForwardInfo, HTLCSource, OfferedHtlc, OfferedHtlcFailure, OfferedPaymentKind,
+	PaymentId, PendingAddHTLCInfo, PendingHTLCInfo, MPP_TIMEOUT_TICKS,
 };
 use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::{self, BaseMessageHandler, ChannelMessageHandler};
 use crate::ln::onion_utils::{self, LocalHTLCFailureReason};
 use crate::ln::outbound_payment::RecipientOnionFields;
 use crate::ln::types::ChannelId;
+use crate::offers::invoice_request::InvoiceRequestFields;
+use crate::offers::offer::OfferId;
 use crate::routing::router::{PaymentParameters, Route, RouteParameters};
 use crate::sign::NodeSigner;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
@@ -341,6 +343,7 @@ fn offered_htlc_accepted_then_added_and_claimed() {
 	assert_eq!(offered.onion_amount_msat, AMOUNT_MSAT);
 	assert_eq!(offered.total_msat, AMOUNT_MSAT);
 	assert_eq!(offered.payment_secret, Some(payment_secret));
+	assert_eq!(offered.payment_kind(), OfferedPaymentKind::Bolt11Invoice);
 	assert_eq!(nodes[WALLET].node.received_amount_msat(payment_hash), None);
 	// The offer is not remembered: checked again, it is accepted again.
 	assert_eq!(check_offer(&nodes, &offer.add).unwrap(), offered);
@@ -524,6 +527,7 @@ fn offered_htlc_accepted_as_a_keysend() {
 	assert_eq!(offered.onion_amount_msat, AMOUNT_MSAT);
 	assert_eq!(offered.total_msat, AMOUNT_MSAT);
 	assert_eq!(offered.payment_secret, None);
+	assert_eq!(offered.payment_kind(), OfferedPaymentKind::Spontaneous);
 
 	add(&nodes, &offer);
 	let events = nodes[WALLET].node.get_and_clear_pending_events();
@@ -1006,6 +1010,8 @@ fn do_blinded(wallet_introduces: bool, dummy_hop: bool, refused: bool) {
 	assert_eq!(offered.onion_amount_msat, AMOUNT_MSAT);
 	assert_eq!(offered.total_msat, AMOUNT_MSAT);
 	assert_eq!(offered.payment_secret, Some(payment_secret));
+	// Both paths are made for a refund.
+	assert_eq!(offered.payment_kind(), OfferedPaymentKind::Bolt12Refund);
 
 	// A failure for a reason found later is the one the HTLC itself gets.
 	let made = offered.failure(LocalHTLCFailureReason::TemporaryNodeFailure).unwrap();
@@ -1053,6 +1059,158 @@ fn offered_htlc_accepted_in_a_blinded_path_with_a_dummy_hop() {
 #[test]
 fn offered_htlc_refused_in_a_blinded_path_with_a_dummy_hop() {
 	do_blinded(true, true, true);
+}
+
+// Blocknil patch (bitcoin-wallet#541): the kind of payment an accepted offer names, from the
+// blinded path's payment context, and the refusals that keep a payment over a blinded path from
+// being taken for one to a path of ours.
+
+/// The offer ID the paths below name.
+const OFFER_ID: OfferId = OfferId([7; 32]);
+
+fn offer_context() -> PaymentContext {
+	PaymentContext::Bolt12Offer(Bolt12OfferContext {
+		offer_id: OFFER_ID,
+		invoice_request: InvoiceRequestFields {
+			payer_signing_pubkey: crate::util::test_utils::pubkey(9),
+			quantity: None,
+			payer_note_truncated: None,
+			human_readable_name: None,
+		},
+		payment_metadata: None,
+	})
+}
+
+/// The payer sends `AMOUNT_MSAT` through the provider to a blinded path the wallet introduces,
+/// with a dummy hop for the wallet to peel, carrying `context`. The path's receive data is
+/// authenticated with the receive key of `authenticated_by`'s keys: the wallet's own, or
+/// another node's. `keysend_preimage` makes the payment a keysend. Returns the offer the
+/// provider makes the wallet.
+fn offer_over_a_path(
+	nodes: &[Node<'_, '_, '_>], chanmon_cfgs: &[TestChanMonCfg],
+	channel_update: &msgs::UnsignedChannelUpdate, payment_hash: PaymentHash,
+	payment_secret: PaymentSecret, context: PaymentContext, authenticated_by: usize,
+	keysend_preimage: Option<PaymentPreimage>,
+) -> Offer {
+	let wallet_keys = &chanmon_cfgs[WALLET].keys_manager;
+	let payee_tlvs = ReceiveTlvs {
+		payment_secret,
+		payment_constraints: PaymentConstraints {
+			max_cltv_expiry: u32::MAX,
+			htlc_minimum_msat: channel_update.htlc_minimum_msat,
+		},
+		payment_context: context,
+	};
+	let path = BlindedPaymentPath::new_with_dummy_hops(
+		&[],
+		id(nodes, WALLET),
+		&[DummyTlvs::default()],
+		chanmon_cfgs[authenticated_by].keys_manager.get_receive_auth_key(),
+		payee_tlvs,
+		u64::MAX,
+		TEST_FINAL_CLTV as u16,
+		wallet_keys,
+		&Secp256k1::new(),
+	)
+	.unwrap();
+	let route_params = RouteParameters::from_payment_params_and_value(
+		PaymentParameters::blinded(vec![path]),
+		AMOUNT_MSAT,
+	);
+	let route = get_route(&nodes[PAYER], &route_params).unwrap();
+	let fields = RecipientOnionFields::spontaneous_empty(AMOUNT_MSAT);
+	send(nodes, &route, payment_hash, fields, keysend_preimage);
+	forward(nodes)
+}
+
+macro_rules! network_with_update {
+	($nodes: ident, $chanmon_cfgs: ident, $channel_update: ident) => {
+		let $chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &$chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+		let $nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes(&$nodes, PAYER, PROVIDER);
+		let $channel_update =
+			create_announced_chan_between_nodes(&$nodes, PROVIDER, WALLET).0.contents;
+	};
+}
+
+/// An offer over a path made for one of our offers names that offer, and is received as a
+/// payment to it.
+#[test]
+fn offered_htlc_names_the_offer_its_path_was_made_for() {
+	network_with_update!(nodes, chanmon_cfgs, channel_update);
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let offer = offer_over_a_path(
+		&nodes,
+		&chanmon_cfgs,
+		&channel_update,
+		payment_hash,
+		payment_secret,
+		offer_context(),
+		WALLET,
+		None,
+	);
+	let offered = check_offer(&nodes, &offer.add).unwrap();
+	assert_eq!(offered.payment_kind(), OfferedPaymentKind::Bolt12Offer { offer_id: OFFER_ID });
+	// Printed, it names the kind (the offer ID is no secret).
+	assert!(format!("{:?}", offered).contains("Bolt12Offer"));
+
+	// The HTLC itself is received as a payment to that offer.
+	add(&nodes, &offer);
+	let events = nodes[WALLET].node.get_and_clear_pending_events();
+	match &events[..] {
+		[Event::PaymentClaimable {
+			purpose: crate::events::PaymentPurpose::Bolt12OfferPayment { payment_context, .. },
+			..
+		}] => assert_eq!(payment_context.offer_id, OFFER_ID),
+		_ => panic!("{:?}", events),
+	}
+}
+
+/// A path whose receive data another node authenticated (here the provider, with its own
+/// receive key) is not ours: the offer is refused with the failure the HTLC itself gets.
+#[test]
+fn offered_htlc_refused_for_receive_data_another_node_authenticated() {
+	network_with_update!(nodes, chanmon_cfgs, channel_update);
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let offer = offer_over_a_path(
+		&nodes,
+		&chanmon_cfgs,
+		&channel_update,
+		payment_hash,
+		payment_secret,
+		offer_context(),
+		PROVIDER,
+		None,
+	);
+	// The wallet introduces the path, so the provider's add carries no `blinding_point`, and
+	// receive data it can't authenticate doesn't decode: LDK answers as for any onion payload it
+	// can't read, encrypted (upstream's behaviour, as for the HTLC itself).
+	let (refusal, _) =
+		assert_refused_as_the_htlc(&nodes, &offer, LocalHTLCFailureReason::InvalidOnionPayload);
+	assert!(matches!(refusal, OfferedHtlcFailure::Fail { .. }), "{:?}", refusal);
+}
+
+/// A keysend over a path made for an offer (not an async one) is refused, as the HTLC would be:
+/// a keysend can't stand for a payment to one of our offers.
+#[test]
+fn offered_htlc_refused_for_a_keysend_over_an_offers_path() {
+	network_with_update!(nodes, chanmon_cfgs, channel_update);
+	let (_, _, payment_secret) = invoice(&nodes);
+	let preimage = PaymentPreimage([42; 32]);
+	let payment_hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+	let offer = offer_over_a_path(
+		&nodes,
+		&chanmon_cfgs,
+		&channel_update,
+		payment_hash,
+		payment_secret,
+		offer_context(),
+		WALLET,
+		Some(preimage),
+	);
+	assert_refused_as_the_htlc(&nodes, &offer, LocalHTLCFailureReason::InvalidOnionBlinding);
 }
 
 // Offers of one payment checked against each other. The first part comes through the

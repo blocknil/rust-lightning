@@ -101,7 +101,7 @@ use crate::offers::invoice::{Bolt12Invoice, UnsignedBolt12Invoice};
 use crate::offers::invoice_error::InvoiceError;
 use crate::offers::invoice_request::{InvoiceRequest, InvoiceRequestVerifiedFromOffer};
 use crate::offers::nonce::Nonce;
-use crate::offers::offer::{Offer, OfferFromHrn};
+use crate::offers::offer::{Offer, OfferFromHrn, OfferId};
 use crate::offers::parse::Bolt12SemanticError;
 use crate::offers::refund::Refund;
 use crate::offers::static_invoice::StaticInvoice;
@@ -3928,6 +3928,57 @@ pub struct OfferedHtlc {
 	// that made it.
 	update_add_htlc: msgs::UpdateAddHTLC,
 	counterparty_node_id: PublicKey,
+	// What the payment is, as the code that receives an HTLC found it. Set before the offer is
+	// returned as accepted, so always `Some` in an `OfferedHtlc` a caller holds.
+	payment_kind: Option<OfferedPaymentKind>,
+}
+
+/// Blocknil patch (LDK API): what a payment that an offered HTLC is part of is, as
+/// [`ChannelManager::check_offered_htlc`] found it: the kind of the [`PaymentPurpose`] the HTLC
+/// would be received with if it were added now, which is what [`Event::PaymentClaimable`] would
+/// report. Only the kind is given, never the purpose itself, which holds the preimage and the
+/// payment secret.
+///
+/// It says what the receive code verified, with our keys, before it accepted the offer:
+/// - [`Self::Bolt11Invoice`]: the payment secret is one we made (`inbound_payment`), with no
+///   blinded path.
+/// - [`Self::Bolt12Offer`]: the HTLC came over a blinded path whose receive data we made and
+///   authenticated with our [`ReceiveAuthKey`], for a payment to the offer named. For an async
+///   payment (a static invoice), the invoice request in the onion was also verified as one for
+///   our offer, and the total is at least its amount.
+/// - [`Self::Bolt12Refund`]: as for an offer, over a path made for a refund.
+/// - [`Self::Spontaneous`]: a keysend: nothing ties it to anything we made.
+///
+/// [`PaymentPurpose`]: crate::events::PaymentPurpose
+/// [`Event::PaymentClaimable`]: crate::events::Event::PaymentClaimable
+/// [`ReceiveAuthKey`]: crate::sign::ReceiveAuthKey
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferedPaymentKind {
+	/// A payment to a BOLT 11 invoice we made (`PaymentPurpose::Bolt11InvoicePayment`).
+	Bolt11Invoice,
+	/// A payment to a BOLT 12 offer we made, async payments to it included
+	/// (`PaymentPurpose::Bolt12OfferPayment`).
+	Bolt12Offer {
+		/// The offer paid.
+		offer_id: OfferId,
+	},
+	/// A payment for a BOLT 12 refund (`PaymentPurpose::Bolt12RefundPayment`).
+	Bolt12Refund,
+	/// A spontaneous (keysend) payment (`PaymentPurpose::SpontaneousPayment`).
+	Spontaneous,
+}
+
+impl OfferedPaymentKind {
+	fn of(purpose: &events::PaymentPurpose) -> Self {
+		match purpose {
+			events::PaymentPurpose::Bolt11InvoicePayment { .. } => Self::Bolt11Invoice,
+			events::PaymentPurpose::Bolt12OfferPayment { payment_context, .. } => {
+				Self::Bolt12Offer { offer_id: payment_context.offer_id }
+			},
+			events::PaymentPurpose::Bolt12RefundPayment { .. } => Self::Bolt12Refund,
+			events::PaymentPurpose::SpontaneousPayment(..) => Self::Spontaneous,
+		}
+	}
 }
 
 // Written by hand to leave the onion and its shared secrets out.
@@ -3939,6 +3990,7 @@ impl core::fmt::Debug for OfferedHtlc {
 			.field("payment_secret", &self.payment_secret.map(|_| "(set)"))
 			.field("last_height", &self.last_height)
 			.field("payment_expiry_time", &self.payment_expiry_time)
+			.field("payment_kind", &self.payment_kind)
 			.finish_non_exhaustive()
 	}
 }
@@ -3968,6 +4020,14 @@ impl OfferedHtlc {
 	/// whose secret, if it has one, is the sender's.
 	pub fn payment_expiry_time(&self) -> Option<u64> {
 		self.payment_expiry_time
+	}
+
+	/// What the payment is: the kind of the purpose the code that receives an HTLC found for
+	/// this offer when it accepted it (see [`OfferedPaymentKind`]). The parts of one payment
+	/// all have the same: the receive code refuses a part whose purpose differs from that of
+	/// the parts before it.
+	pub fn payment_kind(&self) -> OfferedPaymentKind {
+		self.payment_kind.expect("set before the offer is accepted")
 	}
 
 	/// The failure to answer the offer with when it is refused for `reason`, found after
@@ -17178,15 +17238,27 @@ impl<
 			blinded_failure: info.routing.blinded_failure(),
 			update_add_htlc,
 			counterparty_node_id: *counterparty_node_id,
+			payment_kind: None,
 		};
 
 		// The offer being checked comes after those accepted before, and has the index after
 		// theirs.
-		let mut failures = self.offered_htlcs_failures(accepted, Some((&offered_htlc, info)));
+		let (mut failures, payment_kind) =
+			self.offered_htlcs_outcome(accepted, Some((&offered_htlc, info)));
 		let checked_failure = failures.iter().position(|(index, _)| *index == accepted.len());
-		let result = match checked_failure {
-			Some(position) => Err(failures.remove(position).1),
-			None => Ok(offered_htlc),
+		let result = match (checked_failure, payment_kind) {
+			(Some(position), _) => Err(failures.remove(position).1),
+			(None, Some(payment_kind)) => {
+				Ok(OfferedHtlc { payment_kind: Some(payment_kind), ..offered_htlc })
+			},
+			// A passed offer was added to the copy of our claimable payments, with its purpose.
+			(None, None) => {
+				debug_assert!(false, "an offer that passed has a purpose");
+				let failure = offered_htlc
+					.failure(LocalHTLCFailureReason::TemporaryNodeFailure)
+					.expect("temporary_node_failure carries no data");
+				Err(failure)
+			},
 		};
 		(result, failures)
 	}
@@ -17223,6 +17295,17 @@ impl<
 	fn offered_htlcs_failures(
 		&self, offered_htlcs: &[&OfferedHtlc], checked: Option<(&OfferedHtlc, PendingHTLCInfo)>,
 	) -> Vec<(usize, OfferedHtlcFailure)> {
+		self.offered_htlcs_outcome(offered_htlcs, checked).0
+	}
+
+	/// Blocknil patch (LDK API): [`Self::offered_htlcs_failures`], and, if `checked` is given
+	/// and passed, the kind of the purpose it was added with (see [`OfferedPaymentKind`]):
+	/// `None` if it was not given or failed. Only `checked`'s, never an offer's of
+	/// `offered_htlcs`, which [`Self::recheck_offered_htlcs`] also reads.
+	fn offered_htlcs_outcome(
+		&self, offered_htlcs: &[&OfferedHtlc], checked: Option<(&OfferedHtlc, PendingHTLCInfo)>,
+	) -> (Vec<(usize, OfferedHtlcFailure)>, Option<OfferedPaymentKind>) {
+		let checked_hash = checked.as_ref().map(|(offered_htlc, _)| offered_htlc.payment_hash());
 		// The amounts received so far for each payment hash: those of the parts we hold, and
 		// then of each offer that is added below. See the bound on them there.
 		let mut received_msat: HashMap<PaymentHash, Option<u64>> = new_hash_map();
@@ -17366,7 +17449,18 @@ impl<
 			}
 		}
 		failures.sort_by_key(|(index, _)| *index);
-		failures
+		// The purpose `checked` was added with: the one its payment holds in the copy, since
+		// the receive code refuses a part whose purpose differs from the parts' before it. Read
+		// only if `checked` passed, so after every check of the receive code (the payment
+		// secret, the blinded path's receive data, an async payment's invoice request).
+		let checked_index = offered_htlcs.len();
+		let payment_kind = checked_hash
+			.filter(|_| !failures.iter().any(|(index, _)| *index == checked_index))
+			.and_then(|payment_hash| {
+				offered_claimable_payments.claimable_payments.get(&payment_hash)
+			})
+			.map(|payment| OfferedPaymentKind::of(&payment.purpose));
+		(failures, payment_kind)
 	}
 
 	/// Blocknil patch (LDK API): the first half of [`Self::check_offered_htlc`], what is done
