@@ -841,7 +841,9 @@ impl<B: BroadcasterInterface, C: CoinSelectionSource, SP: SignerProvider, L: Log
 		closing_tx_fee_satoshis: u64, holder_output: &Utxo,
 	) -> Result<(), ()> {
 		let closing_txid = closing_tx.compute_txid();
-		let closing_weight = closing_tx.weight().to_wu();
+		// Each weight rounded up to whole vbytes: mempools rate a package by its transactions'
+		// virtual sizes, each rounded up, so an exact-weight fee can fall just short of the target.
+		let closing_weight = closing_tx.weight().to_wu().next_multiple_of(4);
 		let closing_type = TransactionType::CooperativeClose { counterparty_node_id, channel_id };
 		let bump_type = TransactionType::CooperativeCloseBump { counterparty_node_id, channel_id };
 		if compute_feerate_sat_per_1000_weight(closing_tx_fee_satoshis, closing_weight)
@@ -867,8 +869,9 @@ impl<B: BroadcasterInterface, C: CoinSelectionSource, SP: SignerProvider, L: Log
 			input: vec![holder_input.clone()],
 			output: vec![TxOut { value: Amount::ZERO, script_pubkey: script.clone() }],
 		};
-		let child_weight = child.weight().to_wu() - EMPTY_SCRIPT_SIG_WEIGHT
-			+ 2 /* wit marker */ + holder_output.satisfaction_weight;
+		let child_weight = (child.weight().to_wu() - EMPTY_SCRIPT_SIG_WEIGHT
+			+ 2 /* wit marker */ + holder_output.satisfaction_weight)
+			.next_multiple_of(4);
 		let package_fee =
 			fee_for_weight(package_target_feerate_sat_per_1000_weight, closing_weight + child_weight);
 		let child_fee = package_fee.saturating_sub(closing_tx_fee_satoshis);
