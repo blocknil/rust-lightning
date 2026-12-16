@@ -1516,6 +1516,28 @@ fn offered_htlc_refused_for_a_payment_of_another_kind_than_an_offers() {
 	);
 }
 
+/// The kind is the checked offer's own, never that of an offer accepted before it: here a
+/// keysend of another hash is accepted first, and the invoice payment checked after it is
+/// still named a BOLT 11 one (review L2: red if the kind were read by the first offer's hash).
+#[test]
+fn offered_htlc_names_its_own_kind_after_an_offer_of_another_payment() {
+	network!(nodes, chanmon_cfgs);
+	create_announced_chan_between_nodes(&nodes, PAYER, WALLET);
+	let route = route_to_wallet(&nodes, AMOUNT_MSAT);
+	let preimage = PaymentPreimage([42; 32]);
+	let keysend_hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+	let fields = RecipientOnionFields::spontaneous_empty(AMOUNT_MSAT);
+	send(&nodes, &route, keysend_hash, fields, Some(preimage));
+	let keysend_offer = forward(&nodes);
+	let (_, payment_hash, payment_secret) = invoice(&nodes);
+	let invoice_offer = send_direct(&nodes, payment_hash, secret_only(payment_secret), None);
+
+	let keysend = check_offer_from(&nodes, PROVIDER, &keysend_offer.add, &[]).unwrap();
+	assert_eq!(keysend.payment_kind(), OfferedPaymentKind::Spontaneous);
+	let checked = check_offer_from(&nodes, PAYER, &invoice_offer.add, &[&keysend]).unwrap();
+	assert_eq!(checked.payment_kind(), OfferedPaymentKind::Bolt11Invoice);
+}
+
 #[test]
 fn offered_htlc_accepted_before_counts_as_often_as_it_is_given() {
 	// Every offer passed counts as an HTLC of its own. Given twice, the first half here is
