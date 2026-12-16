@@ -3928,9 +3928,10 @@ pub struct OfferedHtlc {
 	// that made it.
 	update_add_htlc: msgs::UpdateAddHTLC,
 	counterparty_node_id: PublicKey,
-	// What the payment is, as the code that receives an HTLC found it. Set before the offer is
-	// returned as accepted, so always `Some` in an `OfferedHtlc` a caller holds.
-	payment_kind: Option<OfferedPaymentKind>,
+	// What the payment is, as the code that receives an HTLC found it. Set from the receive
+	// code's purpose before the offer is returned as accepted; while it is being checked it holds
+	// `Spontaneous`, the kind a buyer refuses, so a slip could only make it refused.
+	payment_kind: OfferedPaymentKind,
 }
 
 /// Blocknil patch (LDK API): what a payment that an offered HTLC is part of is, as
@@ -4027,7 +4028,7 @@ impl OfferedHtlc {
 	/// all have the same: the receive code refuses a part whose purpose differs from that of
 	/// the parts before it.
 	pub fn payment_kind(&self) -> OfferedPaymentKind {
-		self.payment_kind.expect("set before the offer is accepted")
+		self.payment_kind
 	}
 
 	/// The failure to answer the offer with when it is refused for `reason`, found after
@@ -17238,7 +17239,8 @@ impl<
 			blinded_failure: info.routing.blinded_failure(),
 			update_add_htlc,
 			counterparty_node_id: *counterparty_node_id,
-			payment_kind: None,
+			// Replaced below by the kind the receive code finds; see the field.
+			payment_kind: OfferedPaymentKind::Spontaneous,
 		};
 
 		// The offer being checked comes after those accepted before, and has the index after
@@ -17248,9 +17250,7 @@ impl<
 		let checked_failure = failures.iter().position(|(index, _)| *index == accepted.len());
 		let result = match (checked_failure, payment_kind) {
 			(Some(position), _) => Err(failures.remove(position).1),
-			(None, Some(payment_kind)) => {
-				Ok(OfferedHtlc { payment_kind: Some(payment_kind), ..offered_htlc })
-			},
+			(None, Some(payment_kind)) => Ok(OfferedHtlc { payment_kind, ..offered_htlc }),
 			// A passed offer was added to the copy of our claimable payments, with its purpose.
 			(None, None) => {
 				debug_assert!(false, "an offer that passed has a purpose");
