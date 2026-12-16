@@ -17450,9 +17450,12 @@ impl<
 		}
 		failures.sort_by_key(|(index, _)| *index);
 		// The purpose `checked` was added with: the one its payment holds in the copy, since
-		// the receive code refuses a part whose purpose differs from the parts' before it. Read
-		// only if `checked` passed, so after every check of the receive code (the payment
-		// secret, the blinded path's receive data, an async payment's invoice request).
+		// the receive code refuses a part whose purpose differs from the parts' before it, so
+		// it is read after every check of the receive code (the payment secret, the blinded
+		// path's receive data, an async payment's invoice request). What guarantees a refused
+		// offer is never given a kind is `check_offered_htlc`'s match order: a failure of
+		// `checked` is matched first and wins over any kind. This filter, which drops the kind
+		// when `checked` failed, is defence in depth.
 		let checked_index = offered_htlcs.len();
 		let payment_kind = checked_hash
 			.filter(|_| !failures.iter().any(|(index, _)| *index == checked_index))
