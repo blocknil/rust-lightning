@@ -1258,8 +1258,25 @@ impl TestBroadcaster {
 	}
 }
 
+#[cfg(all(test, feature = "unsafe_coop_close_last_resort"))]
+std::thread_local! {
+	/// Blocknil patch (LDK API, bitcoin-wallet #526), tests only: called with each transaction a
+	/// `TestBroadcaster` is handed on this thread, before it is recorded. Per thread, so tests
+	/// running side by side never see each other's.
+	pub static ON_BROADCAST: core::cell::RefCell<Option<Box<dyn Fn(&Transaction, &TransactionType)>>> =
+		core::cell::RefCell::new(None);
+}
+
 impl chaininterface::BroadcasterInterface for TestBroadcaster {
 	fn broadcast_transactions(&self, txs: &[(&Transaction, TransactionType)]) {
+		#[cfg(all(test, feature = "unsafe_coop_close_last_resort"))]
+		ON_BROADCAST.with(|hook| {
+			if let Some(hook) = &*hook.borrow() {
+				for (tx, tx_type) in txs {
+					hook(tx, tx_type);
+				}
+			}
+		});
 		// Assert that any batch of transactions of length greater than 1 is sorted
 		// topologically, and is a `child-with-parents` package as defined in
 		// <https://github.com/bitcoin/bitcoin/blob/master/doc/policy/packages.md>.
