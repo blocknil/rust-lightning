@@ -3993,3 +3993,162 @@ fn htlc_hold_is_only_advertised_in_init_to_peers_with_only_private_channels() {
 	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 2, 100_000, 0);
 	assert!(!lsp.node.provided_init_features(router_id).supports_htlc_hold());
 }
+
+// Blocknil patch (bitcoin-wallet#541): an async payment offered to the recipient without being
+// added to a channel (bLIP-36's `will_add_htlc`), checked with `check_offered_htlc`. The server
+// (node 1) introduces the static invoice's blinded path, so its offer carries the blinding
+// point, as our provider's do.
+
+/// The always-online sender (0) pays the async offer of the recipient (2) through the server
+/// (1), which forwards the HTLC. `tamper` may change the sender's pending payment before it is
+/// released. Returns the offer paid, the server's `update_add_htlc` for the recipient (not yet
+/// delivered) with the signature that commits it, and the payment's amount.
+fn offered_async_payment(
+	nodes: &[Node], tamper: impl FnOnce(&Node, &Offer, PaymentId),
+) -> (Offer, msgs::UpdateAddHTLC, Vec<msgs::CommitmentSigned>, u64) {
+	let recipient_id = vec![42; 32];
+	let inv_server_paths =
+		nodes[1].node.blinded_paths_for_async_recipient(recipient_id.clone(), None).unwrap();
+	nodes[2].node.set_paths_to_static_invoice_server(inv_server_paths).unwrap();
+	expect_offer_paths_requests(&nodes[2], &[&nodes[0], &nodes[1]]);
+	let invoice_flow_res =
+		pass_static_invoice_server_messages(&nodes[1], &nodes[2], recipient_id.clone());
+	let offer = nodes[2].node.get_async_receive_offer().unwrap();
+	let amt_msat = 5000;
+	let payment_id = PaymentId([1; 32]);
+	nodes[0].node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
+	let release_held_htlc_om = pass_async_payments_oms(
+		invoice_flow_res.invoice,
+		&nodes[0],
+		&nodes[1],
+		&nodes[2],
+		recipient_id,
+		invoice_flow_res.invoice_request_path,
+	)
+	.1;
+	tamper(&nodes[0], &offer, payment_id);
+	nodes[0]
+		.onion_messenger
+		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
+	check_added_monitors(&nodes[0], 1);
+
+	// The server takes the sender's HTLC and forwards it; the recipient doesn't get it yet.
+	let sender_event = SendEvent::from_node(&nodes[0]);
+	nodes[1].node.handle_update_add_htlc(nodes[0].node.get_our_node_id(), &sender_event.msgs[0]);
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &sender_event.commitment_msg, false, false);
+	nodes[1].node.test_process_pending_update_add_htlcs();
+	nodes[1].node.process_pending_htlc_forwards();
+	check_added_monitors(&nodes[1], 1);
+	let mut server_event = SendEvent::from_node(&nodes[1]);
+	assert_eq!(server_event.node_id, nodes[2].node.get_our_node_id());
+	let add = server_event.msgs.remove(0);
+	assert!(add.blinding_point.is_some());
+	(offer, add, server_event.commitment_msg, amt_msat)
+}
+
+fn check_offered(
+	nodes: &[Node], add: &msgs::UpdateAddHTLC,
+) -> Result<crate::ln::channelmanager::OfferedHtlc, crate::ln::channelmanager::OfferedHtlcFailure> {
+	let (result, others) = nodes[2].node.check_offered_htlc(
+		&nodes[1].node.get_our_node_id(),
+		add.amount_msat,
+		add.payment_hash,
+		add.cltv_expiry,
+		add.onion_routing_packet.clone(),
+		add.blinding_point,
+		&[],
+	);
+	assert!(others.is_empty());
+	result
+}
+
+/// Three nodes: the sender, the server with a channel to each, and the recipient.
+macro_rules! async_network {
+	($nodes: ident) => {
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let mut allow_priv_chan_fwds_cfg = test_default_channel_config();
+		allow_priv_chan_fwds_cfg.accept_forwards_to_priv_channels = true;
+		let node_chanmgrs =
+			create_node_chanmgrs(3, &node_cfgs, &[None, Some(allow_priv_chan_fwds_cfg), None]);
+		let $nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes_with_value(&$nodes, 0, 1, 1_000_000, 0);
+		create_unannounced_chan_between_nodes_with_value(&$nodes, 1, 2, 1_000_000, 0);
+	};
+}
+
+/// An async payment to our offer, offered, names that offer: a keysend on the wire, but one the
+/// receive code verified as a payment to our offer.
+#[test]
+fn offered_async_payment_names_the_offer_paid() {
+	use crate::ln::channelmanager::OfferedPaymentKind;
+	async_network!(nodes);
+	let (offer, add, commitment_signed, amt_msat) = offered_async_payment(&nodes, |_, _, _| {});
+
+	let offered = check_offered(&nodes, &add).unwrap();
+	assert_eq!(offered.payment_kind(), OfferedPaymentKind::Bolt12Offer { offer_id: offer.id() });
+	// Not a keysend, though its preimage is the sender's.
+	assert_ne!(offered.payment_kind(), OfferedPaymentKind::Spontaneous);
+
+	// Added, it is received and claimed as a payment to that offer.
+	nodes[2].node.handle_update_add_htlc(nodes[1].node.get_our_node_id(), &add);
+	do_commitment_signed_dance(&nodes[2], &nodes[1], &commitment_signed, false, false);
+	while nodes[2].node.needs_pending_htlc_processing() {
+		nodes[2].node.process_pending_htlc_forwards();
+	}
+	let events = nodes[2].node.get_and_clear_pending_events();
+	let preimage = match &events[..] {
+		[Event::PaymentClaimable {
+			purpose: PaymentPurpose::Bolt12OfferPayment { payment_context, payment_preimage, .. },
+			amount_msat,
+			..
+		}] => {
+			assert_eq!(payment_context.offer_id, offer.id());
+			assert_eq!(*amount_msat, amt_msat);
+			payment_preimage.unwrap()
+		},
+		_ => panic!("{:?}", events),
+	};
+	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, preimage));
+}
+
+/// An async payment whose onion carries an invoice request for another node's offer is not one
+/// to our offer: the offer is refused, with the one failure a blinded hop gives.
+#[test]
+fn offered_async_payment_refused_for_another_nodes_invoice_request() {
+	async_network!(nodes);
+	let secp_ctx = Secp256k1::new();
+	let (_, add, _, _) = offered_async_payment(&nodes, |sender, _, payment_id| {
+		let others_offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
+		sender.node.test_modify_pending_payment(&payment_id, |pmt| {
+			if let PendingOutboundPayment::StaticInvoiceReceived { invoice_request, .. } = pmt {
+				*invoice_request = others_offer
+					.request_invoice(
+						&sender.keys_manager.get_expanded_key(),
+						Nonce::from_entropy_source(sender.keys_manager),
+						&secp_ctx,
+						payment_id,
+					)
+					.unwrap()
+					.amount_msats(5000)
+					.unwrap()
+					.chain_hash(ChainHash::using_genesis_block(Network::Testnet))
+					.unwrap()
+					.build_and_sign()
+					.unwrap();
+			} else {
+				panic!()
+			}
+		});
+	});
+
+	let refusal = check_offered(&nodes, &add).unwrap_err();
+	assert_eq!(
+		refusal,
+		crate::ln::channelmanager::OfferedHtlcFailure::Malformed {
+			sha256_of_onion: [0; 32],
+			failure_code: LocalHTLCFailureReason::InvalidOnionBlinding.failure_code(),
+		}
+	);
+}
