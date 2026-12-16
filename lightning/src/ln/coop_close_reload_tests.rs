@@ -35,7 +35,9 @@
 use crate::chain::channelmonitor::{Balance, ANTI_REORG_DELAY};
 use crate::events::{ClosureReason, Event};
 use crate::ln::functional_test_utils::*;
-use crate::ln::msgs::BaseMessageHandler;
+use crate::ln::msgs::{self, BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+use crate::ln::types::ChannelId;
+use crate::sign::SpendableOutputDescriptor;
 use crate::util::ser::Writeable;
 
 use bitcoin::{OutPoint, Transaction};
@@ -76,16 +78,22 @@ const MONITOR: &str = "lightning::chain::channelmonitor";
 /// (Esra, 2026-12-16: no field tells the monitor the close was cooperative).
 const MANUAL_ACTION_WARNING: &str = "potentially-unsafe holder commitment";
 
+/// The nodes commit to a shutdown script at the open (`upfront_shutdown`), or give it only at
+/// the close, as our app and provider do (`commit_upfront_shutdown_pubkey = false`): the close
+/// then also sends each monitor a `ShutdownScript` update.
+///
 /// Opens a channel from `nodes[0]` to `nodes[1]`, moves 10,000 sat then 5,000 sat to `nodes[1]`
 /// (so both sides have an output in every commitment, and the peer has a revoked one), closes it
 /// cooperatively (the closer is `nodes[1]` if `fundee_closes`), restarts `nodes[restarted]` from
 /// `disk` before the closing transaction confirms, and resolves the funding output with
 /// `resolution`.
 fn do_test_coop_close_restart(
-	fundee_closes: bool, restarted: usize, disk: Disk, resolution: Resolution,
+	upfront_shutdown: bool, fundee_closes: bool, restarted: usize, disk: Disk,
+	resolution: Resolution,
 ) {
 	println!(
-		"coop close restart: fundee_closes {fundee_closes}, restarted {restarted}, {disk:?}, {resolution:?}"
+		"coop close restart: upfront_shutdown {upfront_shutdown}, fundee_closes {fundee_closes}, \
+		restarted {restarted}, {disk:?}, {resolution:?}"
 	);
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = if disk == Disk::ManagerOnly {
@@ -93,9 +101,12 @@ fn do_test_coop_close_restart(
 	} else {
 		create_node_cfgs(2, &chanmon_cfgs)
 	};
-	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	// Declared before the managers, which borrow them after the reload.
 	let persister;
 	let new_chain_monitor;
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.commit_upfront_shutdown_pubkey = upfront_shutdown;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
 	let restarted_manager;
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let other = 1 - restarted;
@@ -111,15 +122,19 @@ fn do_test_coop_close_restart(
 	let peer_commitment = get_local_commitment_txn!(nodes[other], channel_id)[0].clone();
 	assert_ne!(peer_commitment.compute_txid(), revoked_peer_commitment.compute_txid());
 
-	// What the restarted node held before the close, as a deferred `ChainMonitor` would still
-	// have it on disk if the node stopped before flushing.
-	let monitor_before_close = get_monitor!(nodes[restarted], channel_id).encode();
-	if disk == Disk::ManagerOnly {
-		nodes[restarted].chain_monitor.pause_flush.store(true, Ordering::Release);
-	}
-
-	let (_, _, closing_tx) =
-		close_channel(&nodes[0], &nodes[1], &channel_id, funding_tx.clone(), fundee_closes);
+	// What the restarted node held before the close locked it, as a deferred `ChainMonitor`
+	// would still have it on disk if the node stopped before flushing. A shutdown script given at
+	// the close is in it: `closing_signed` waits for that update to persist.
+	let mut monitor_before_close = Vec::new();
+	let closer = if fundee_closes { 1 } else { 0 };
+	let closing_tx = coop_close(&nodes, closer, &channel_id, &funding_tx, || {
+		let chain_monitor = &nodes[restarted].chain_monitor.chain_monitor;
+		chain_monitor.flush(chain_monitor.pending_operation_count(), &nodes[restarted].logger);
+		monitor_before_close = get_monitor!(nodes[restarted], channel_id).encode();
+		if disk == Disk::ManagerOnly {
+			nodes[restarted].chain_monitor.pause_flush.store(true, Ordering::Release);
+		}
+	});
 	let (reason_0, reason_1) = if fundee_closes {
 		(
 			ClosureReason::CounterpartyInitiatedCooperativeClosure,
@@ -137,18 +152,23 @@ fn do_test_coop_close_restart(
 	check_closed_event(&nodes[1], 1, reason_1, &[node_0_id], CHANNEL_VALUE_SAT);
 	assert!(nodes[0].node.list_channels().is_empty());
 	assert!(nodes[1].node.list_channels().is_empty());
+	// The close's monitor updates, checked below, after the restart's broadcast: that is what
+	// fails without the fix.
+	let added_at_close: Vec<usize> = nodes
+		.iter()
+		.map(|node| node.chain_monitor.added_monitors.lock().unwrap().split_off(0).len())
+		.collect();
 
 	// A cooperative close is not an error (upstream #5544).
 	for node in nodes.iter() {
 		node.logger.assert_log_contains(MANAGER, "Closed channel due to close-required error", 0);
 	}
-	// Each side's monitor is locked at the close, which logs the manual-action warning once; the
-	// restarted node's queued update (`ManagerOnly`) is not applied before it stops.
+	// The manual-action warnings each side's monitor logged at the close, checked after the
+	// restart's broadcast.
 	let other_monitor = &nodes[other].chain_monitor.chain_monitor;
 	other_monitor.flush(other_monitor.pending_operation_count(), &nodes[other].logger);
-	nodes[other].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, 1);
-	let warned_at_close = if disk == Disk::ManagerOnly { 0 } else { 1 };
-	nodes[restarted].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, warned_at_close);
+	let warned_at_close: Vec<usize> =
+		nodes.iter().map(|node| log_count(node, MONITOR, MANUAL_ACTION_WARNING)).collect();
 
 	// The restarted node stops before the closing transaction confirms.
 	let manager_encoded = nodes[restarted].node.encode();
@@ -179,6 +199,12 @@ fn do_test_coop_close_restart(
 			);
 		},
 	}
+	if disk == Disk::ManagerOnly {
+		// The replayed update is the close's own, which doesn't broadcast; the read's "missing
+		// channel" `should_broadcast: true` is dropped as its duplicate.
+		*nodes[restarted].chain_monitor.expect_channel_force_closed.lock().unwrap() =
+			Some((channel_id, false));
+	}
 	nodes[restarted].node.test_process_background_events();
 	let chain_monitor = &nodes[restarted].chain_monitor.chain_monitor;
 	chain_monitor.flush(chain_monitor.pending_operation_count(), &nodes[restarted].logger);
@@ -186,20 +212,74 @@ fn do_test_coop_close_restart(
 	// The restart broadcasts nothing: no commitment replaces the closing transaction.
 	let broadcast = nodes[restarted].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
 	assert!(broadcast.is_empty(), "the restart broadcast {broadcast:?}");
+	// The channels have anchors, so a holder commitment would go out through a
+	// `BumpTransactionEvent::ChannelClose` rather than the broadcaster: none is queued.
+	let bumps = chain_monitor.get_and_clear_pending_events();
+	assert!(bumps.is_empty(), "the restart queued {bumps:?}");
+	// The read logs the "missing channel" force close when the monitor on disk isn't locked
+	// yet (`ManagerOnly`), before it finds the replayed update and drops its own as a duplicate
+	// (`channelmanager.rs:22174-22205`); with the monitor locked on disk it queues nothing.
+	let queued_log = if disk == Disk::ManagerOnly { 1 } else { 0 };
 	nodes[restarted].logger.assert_log_contains(
 		MANAGER,
 		"to ensure missing channel is force closed",
-		0,
+		queued_log,
 	);
+	// Each side's close sent its monitor one update, the lock, and one more for a shutdown
+	// script given at the close.
+	let per_close = if upfront_shutdown { 1 } else { 2 };
+	assert_eq!(added_at_close, vec![per_close, per_close]);
 	// A monitor written before the close gets the closing update, replayed from the
 	// `ChannelManager`'s in-flight updates; one written after it needs nothing.
 	let replayed = if disk == Disk::ManagerOnly { 1 } else { 0 };
-	check_added_monitors(&nodes[restarted], replayed);
+	// The payee's restart claims its payment again from the preimage in the monitor, as upstream
+	// does at every startup until the monitor is archived: a `PaymentClaimed` event and a
+	// post-close preimage update, unrelated to the close.
+	let reclaimed = if restarted == 1 { 1 } else { 0 };
+	check_added_monitors(&nodes[restarted], replayed + reclaimed);
+	let events = nodes[restarted].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), reclaimed, "events: {events:?}");
+	assert!(events.iter().all(|e| matches!(e, Event::PaymentClaimed { .. })), "{events:?}");
 	let monitor = get_monitor!(nodes[restarted], channel_id);
 	assert!(monitor.no_further_updates_allowed());
 	drop(monitor);
-	// Locked exactly once in all: at the close, or at the replay.
+	// Each monitor is locked exactly once, which logs the manual-action warning once (expected):
+	// the other node's and, on the restarted node, at the close, or at the replay in
+	// `ManagerOnly` (its queued update was not applied before it stopped).
+	let mut expected_at_close = vec![1, 1];
+	if disk == Disk::ManagerOnly {
+		expected_at_close[restarted] = 0;
+	}
+	assert_eq!(warned_at_close, expected_at_close);
 	nodes[restarted].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, 1);
+	nodes[other].logger.assert_log_contains(MONITOR, MANUAL_ACTION_WARNING, 1);
+	assert!(nodes[restarted].chain_monitor.expect_channel_force_closed.lock().unwrap().is_none());
+
+	// The nodes reconnect: neither has the channel, so no `channel_reestablish` goes either way
+	// and nothing is closed again (a side still holding it would get the bogus reestablish and
+	// force close).
+	let init = msgs::Init {
+		features: nodes[0].node.init_features(),
+		networks: None,
+		remote_network_address: None,
+		option_will_fund: Default::default(),
+	};
+	let other_id = nodes[other].node.get_our_node_id();
+	nodes[other].node.peer_connected(restarted_id, &init, true).unwrap();
+	nodes[restarted].node.peer_connected(other_id, &init, false).unwrap();
+	for node in [&nodes[0], &nodes[1]] {
+		for event in node.node.get_and_clear_pending_msg_events() {
+			assert!(
+				!matches!(
+					event,
+					MessageSendEvent::SendChannelReestablish { .. }
+						| MessageSendEvent::HandleError { .. }
+				),
+				"{event:?}"
+			);
+		}
+	}
+	assert!(nodes[restarted].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
 
 	let node = &nodes[restarted];
 	match resolution {
@@ -263,13 +343,88 @@ fn do_test_coop_close_restart(
 	nodes[restarted].node.get_and_clear_pending_msg_events();
 }
 
-/// Mines `closing_tx` on `node`: nothing is broadcast, and nothing is left to it.
+/// Closes `channel_id` cooperatively from `nodes[closer]`. Both `shutdown`s are handled first, so
+/// a shutdown script given at the close has its monitor update persisted; then `before_signing`
+/// runs (to stop a monitor's writes before the close locks it), and the nodes exchange
+/// `closing_signed` until both have broadcast the same closing transaction, which it returns.
+fn coop_close(
+	nodes: &[Node], closer: usize, channel_id: &ChannelId, funding_tx: &Transaction,
+	before_signing: impl FnOnce(),
+) -> Transaction {
+	let ids = [nodes[0].node.get_our_node_id(), nodes[1].node.get_our_node_id()];
+	let peer = 1 - closer;
+	nodes[closer].node.close_channel(channel_id, &ids[peer]).unwrap();
+	let shutdown = get_event_msg!(nodes[closer], MessageSendEvent::SendShutdown, ids[peer]);
+	nodes[peer].node.handle_shutdown(ids[closer], &shutdown);
+	before_signing();
+	loop {
+		let mut delivered = false;
+		for from in [closer, peer] {
+			let to = 1 - from;
+			for event in nodes[from].node.get_and_clear_pending_msg_events() {
+				match event {
+					MessageSendEvent::SendShutdown { node_id, msg } => {
+						assert_eq!(node_id, ids[to]);
+						nodes[to].node.handle_shutdown(ids[from], &msg);
+					},
+					MessageSendEvent::SendClosingSigned { node_id, msg } => {
+						assert_eq!(node_id, ids[to]);
+						nodes[to].node.handle_closing_signed(ids[from], &msg);
+					},
+					MessageSendEvent::BroadcastChannelUpdate { msg, .. } => {
+						assert_eq!(msg.contents.channel_flags & 2, 2);
+					},
+					_ => panic!("unexpected {event:?}"),
+				}
+				delivered = true;
+			}
+		}
+		if !delivered {
+			break;
+		}
+	}
+	// The close queued nothing on chain beyond the closing transaction: no commitment, which
+	// with anchors would go out as a `BumpTransactionEvent::ChannelClose`.
+	for node in nodes {
+		let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+		assert!(events.is_empty(), "the close queued {events:?}");
+	}
+	let mut closing_txs = nodes.iter().map(|node| {
+		let broadcast = node.tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+		assert_eq!(broadcast.len(), 1, "{broadcast:?}");
+		broadcast.into_iter().next().unwrap()
+	});
+	let closing_tx = closing_txs.next().unwrap();
+	assert_eq!(Some(&closing_tx), closing_txs.next().as_ref());
+	check_spends!(closing_tx, funding_tx);
+	closing_tx
+}
+
+/// How many lines `node` logged in `module` containing `needle`.
+fn log_count(node: &Node, module: &str, needle: &str) -> usize {
+	let lines = node.logger.lines.lock().unwrap();
+	lines.iter().filter(|((m, l), _)| *m == module && l.contains(needle)).map(|(_, c)| *c).sum()
+}
+
+/// Mines `closing_tx` on `node`: nothing is broadcast, and nothing is left to it. The monitor
+/// reports the node's own output of the closing transaction, which pays its shutdown script, as
+/// a `StaticOutput` (upstream does for every confirmed close).
 fn closing_tx_resolves(node: &Node, closing_tx: &Transaction) {
 	mine_transaction(node, closing_tx);
 	connect_blocks(node, ANTI_REORG_DELAY - 1);
 	assert!(node.tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
 	assert_eq!(node.chain_monitor.chain_monitor.get_claimable_balances(&[]), Vec::<Balance>::new());
-	assert!(node.chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
+	let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+	let closing_txid = closing_tx.compute_txid();
+	match &events[..] {
+		[Event::SpendableOutputs { outputs, .. }] => match &outputs[..] {
+			[SpendableOutputDescriptor::StaticOutput { outpoint, .. }] => {
+				assert_eq!(outpoint.txid, closing_txid)
+			},
+			_ => panic!("outputs: {outputs:?}"),
+		},
+		_ => panic!("events: {events:?}"),
+	}
 }
 
 /// `node` never broadcast a transaction spending `funding_outpoint`: our own commitment never
@@ -280,11 +435,21 @@ fn assert_no_spend_of(node: &Node, funding_outpoint: OutPoint) {
 	}
 }
 
+/// Every test runs all 16 cases: shutdown script at the open or at the close, funder or fundee
+/// closing, either node restarted, either disk.
 fn for_each_case(resolution: Resolution) {
-	for fundee_closes in [false, true] {
-		for restarted in [0, 1] {
-			for disk in [Disk::BothAfterClose, Disk::ManagerOnly] {
-				do_test_coop_close_restart(fundee_closes, restarted, disk, resolution);
+	for upfront_shutdown in [true, false] {
+		for fundee_closes in [false, true] {
+			for restarted in [0, 1] {
+				for disk in [Disk::BothAfterClose, Disk::ManagerOnly] {
+					do_test_coop_close_restart(
+						upfront_shutdown,
+						fundee_closes,
+						restarted,
+						disk,
+						resolution,
+					);
+				}
 			}
 		}
 	}
