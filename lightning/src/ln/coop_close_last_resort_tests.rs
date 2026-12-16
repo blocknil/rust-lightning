@@ -26,9 +26,6 @@
 //! cooperative close (it needs no splice pending and no HTLC); they are tested at implementation
 //! on a monitor brought there by its own updates.
 //!
-//! CHECKPOINT (2026-12-16, monitor TLV design): the new methods are `unimplemented!` and
-//! `shutdown_result_coop_close` doesn't put the closing transaction on the update yet, so these
-//! tests fail on the stubs or on their asserts.
 
 use crate::chain::channelmonitor::{
 	ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep, CooperativeCloseCommitment,
@@ -37,7 +34,7 @@ use crate::chain::channelmonitor::{
 use crate::chain::transaction::OutPoint;
 use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus};
 use crate::events::bump_transaction::BumpTransactionEvent;
-use crate::events::ClosureReason;
+use crate::events::{ClosureReason, Event};
 use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
 use crate::ln::script::ShutdownScript;
@@ -94,8 +91,20 @@ fn fire(
 	)
 }
 
+/// What `node` sent on chain since the last call: its broadcasts, and the commitment of each
+/// `BumpTransactionEvent::ChannelClose` its monitors queued (an anchor channel's commitment goes
+/// out through the bump handler, not the broadcaster).
 fn broadcast(node: &Node) -> Vec<Transaction> {
-	node.tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0)
+	let mut sent = node.tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+	for event in node.chain_monitor.chain_monitor.get_and_clear_pending_events() {
+		if let Event::BumpTransaction(BumpTransactionEvent::ChannelClose {
+			commitment_tx, ..
+		}) = event
+		{
+			sent.push(commitment_tx);
+		}
+	}
+	sent
 }
 
 #[test]
@@ -114,6 +123,14 @@ fn the_guarded_broadcast_sends_exactly_the_commitment_named_at_the_coop_close() 
 	assert!(facts.locked, "#525's close update locks the monitor");
 	assert!(facts.holder_is_funder);
 	assert!(!facts.funding_spend_in_chain);
+	// F6: our side of the latest commitment, which the last resort would return.
+	let to_self = get_local_commitment_txn!(nodes[0], channel_id)[0]
+		.output
+		.iter()
+		.map(|o| o.value.to_sat())
+		.max()
+		.unwrap();
+	assert_eq!(facts.holder_to_self_sats, to_self);
 	assert!(broadcast(&nodes[0]).is_empty(), "reading the facts broadcasts nothing");
 
 	assert_eq!(fire(&nodes[0], channel_id, &facts), Ok(latest));
@@ -209,7 +226,10 @@ fn a_funding_spend_in_the_chain_is_refused() {
 		fire(&nodes[0], channel_id, &facts),
 		Err(CooperativeCloseRefusal::FundingSpendInChain)
 	);
-	assert!(broadcast(&nodes[0]).is_empty());
+	// No commitment; at most the closing transaction itself, sent at the block that mines it by
+	// a connection style that connects the best block before its transactions.
+	let sent = broadcast(&nodes[0]);
+	assert!(sent.iter().all(|tx| *tx == closing_tx), "{sent:?}");
 	settle(&nodes);
 }
 
@@ -226,6 +246,9 @@ fn a_funding_spend_reorganised_out_no_longer_refuses() {
 	let facts = get_monitor!(nodes[0], channel_id).cooperative_close_commitment();
 
 	mine_transaction(&nodes[0], &closing_tx);
+	// At most the closing transaction, at the block that mines it (connection style).
+	let sent = broadcast(&nodes[0]);
+	assert!(sent.iter().all(|tx| *tx == closing_tx), "{sent:?}");
 	connect_blocks(&nodes[0], 2);
 	assert!(
 		get_monitor!(nodes[0], channel_id).cooperative_close_commitment().funding_spend_in_chain
@@ -234,7 +257,10 @@ fn a_funding_spend_reorganised_out_no_longer_refuses() {
 	let after = get_monitor!(nodes[0], channel_id).cooperative_close_commitment();
 	assert!(!after.funding_spend_in_chain, "the reorg took the spend out");
 	assert_eq!(after.commitment_txid, facts.commitment_txid);
-	assert!(broadcast(&nodes[0]).is_empty(), "the reorg alone broadcasts nothing");
+	// The reorg alone broadcasts no commitment; the closing transaction goes out again at a
+	// replacing block (the monitor rebroadcasts it while no spend is in the chain).
+	let sent = broadcast(&nodes[0]);
+	assert!(sent.iter().all(|tx| *tx == closing_tx), "the reorg alone sends no commitment: {sent:?}");
 
 	assert_eq!(fire(&nodes[0], channel_id, &facts), Ok(facts.commitment_txid));
 	let sent = broadcast(&nodes[0]);
@@ -251,7 +277,7 @@ fn an_open_channels_monitor_is_refused() {
 	let (_, _, channel_id, _) =
 		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, CHANNEL_VALUE_SAT, 0);
 	send_payment(&nodes[0], &[&nodes[1]], 10_000_000);
-	nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	broadcast(&nodes[0]);
 
 	let facts = get_monitor!(nodes[0], channel_id).cooperative_close_commitment();
 	assert!(!facts.locked);
@@ -460,6 +486,9 @@ fn a_monitor_locked_by_any_other_close_holds_no_closing_tx_and_never_fires() {
 		.node
 		.force_close_broadcasting_latest_txn(&forced, &node_b_id, "test".to_string())
 		.unwrap();
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	nodes[0].node.get_and_clear_pending_events();
 	assert_eq!(get_monitor!(nodes[0], forced).cooperative_closing_tx(), None);
 	let facts = get_monitor!(nodes[0], forced).cooperative_close_commitment();
 	assert_eq!(facts.cooperative_closing_txid, None);
@@ -488,12 +517,152 @@ fn a_monitor_locked_by_any_other_close_holds_no_closing_tx_and_never_fires() {
 	drop(monitor);
 	assert!(facts.locked);
 	assert_eq!(facts.cooperative_closing_txid, None);
-	nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	broadcast(&nodes[0]);
 	assert_eq!(
 		fire(&nodes[0], locked, &facts),
 		Err(CooperativeCloseRefusal::NoCooperativeClosingTx)
 	);
 	assert!(broadcast(&nodes[0]).is_empty());
+	settle(&nodes);
+}
+
+/// F1 (re-review): a monitor locked with no closing transaction (a `fallen_behind` close's shape)
+/// never takes one from a later update: the tx is dropped with an error, and the last resort
+/// still refuses the monitor.
+#[test]
+fn a_closing_tx_on_a_later_update_is_dropped_by_a_monitor_locked_without_one() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, channel_id, funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, CHANNEL_VALUE_SAT, 0);
+	let monitor = get_monitor!(nodes[0], channel_id);
+	let funding = OutPoint { txid: funding_tx.compute_txid(), index: 0 };
+	// A transaction spending the funding output alone: what a closing transaction looks like.
+	let mut spend = funding_tx.clone();
+	spend.input = vec![bitcoin::TxIn {
+		previous_output: funding.into_bitcoin_outpoint(),
+		..Default::default()
+	}];
+	for carried in [None, Some(spend)] {
+		let update = ChannelMonitorUpdate {
+			update_id: monitor.get_latest_update_id() + 1,
+			updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
+				should_broadcast: false,
+				counterparty_failed_htlcs: Vec::new(),
+				cooperative_closing_tx: carried,
+			}],
+			channel_id: Some(channel_id),
+		};
+		let _ = monitor.update_monitor(
+			&update,
+			&nodes[0].tx_broadcaster,
+			&nodes[0].fee_estimator,
+			nodes[0].logger,
+		);
+	}
+	assert_eq!(monitor.cooperative_closing_tx(), None);
+	let facts = monitor.cooperative_close_commitment();
+	drop(monitor);
+	assert!(facts.locked);
+	assert_eq!(facts.cooperative_closing_txid, None);
+	nodes[0].logger.assert_log_contains(
+		"lightning::chain::channelmonitor",
+		"on an update that doesn't lock the monitor",
+		1,
+	);
+	broadcast(&nodes[0]);
+	assert_eq!(
+		fire(&nodes[0], channel_id, &facts),
+		Err(CooperativeCloseRefusal::NoCooperativeClosingTx)
+	);
+	assert!(broadcast(&nodes[0]).is_empty());
+	settle(&nodes);
+}
+
+/// F1 (re-review): the lock's own transaction is kept only if it spends the holder funding outpoint
+/// and nothing else.
+#[test]
+fn a_closing_tx_that_doesnt_spend_the_funding_output_alone_is_dropped() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (_, _, first, funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, CHANNEL_VALUE_SAT, 0);
+	let (_, _, second, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 2, CHANNEL_VALUE_SAT, 0);
+	let funding = OutPoint { txid: funding_tx.compute_txid(), index: 0 }.into_bitcoin_outpoint();
+	let input = |previous_output| bitcoin::TxIn { previous_output, ..Default::default() };
+	let other = bitcoin::OutPoint { txid: Txid::from_byte_array([0xab; 32]), vout: 0 };
+	let mut two_inputs = funding_tx.clone();
+	two_inputs.input = vec![input(funding), input(other)];
+	let mut elsewhere = funding_tx.clone();
+	elsewhere.input = vec![input(other)];
+	// `first`'s funding spent with another input; `second` given `first`'s funding.
+	for (channel_id, carried) in [(first, two_inputs), (second, elsewhere)] {
+		let monitor = get_monitor!(nodes[0], channel_id);
+		let update = ChannelMonitorUpdate {
+			update_id: monitor.get_latest_update_id() + 1,
+			updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
+				should_broadcast: false,
+				counterparty_failed_htlcs: Vec::new(),
+				cooperative_closing_tx: Some(carried),
+			}],
+			channel_id: Some(channel_id),
+		};
+		monitor
+			.update_monitor(&update, &nodes[0].tx_broadcaster, &nodes[0].fee_estimator, nodes[0].logger)
+			.unwrap();
+		assert_eq!(monitor.cooperative_closing_tx(), None);
+		assert!(monitor.cooperative_close_commitment().locked);
+	}
+	nodes[0].logger.assert_log_contains(
+		"lightning::chain::channelmonitor",
+		"doesn't spend the funding output",
+		2,
+	);
+	settle(&nodes);
+}
+
+/// F2 (re-review): the update's own encoding, which is on disk in the manager's in-flight updates
+/// (and in ldk-node's monitor-update entries), carries the closing transaction as odd TLV 410417
+/// once; with it renamed to an unknown odd type (410419) the update still reads, without it, as a
+/// reader without #526 reads 410417.
+#[test]
+fn the_lock_updates_closing_tx_is_an_odd_tlv_that_an_older_reader_skips() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (channel_id, _, closing_tx, _) = coop_closed!(nodes);
+	let lock = nodes[0].chain_monitor.monitor_updates.lock().unwrap()[&channel_id]
+		.last()
+		.unwrap()
+		.clone();
+	let bytes = lock.encode();
+	let read = |bytes: &[u8]| {
+		let mut reader = bytes;
+		let update = <ChannelMonitorUpdate as crate::util::ser::Readable>::read(&mut reader).unwrap();
+		assert!(reader.is_empty());
+		match &update.updates[..] {
+			[ChannelMonitorUpdateStep::ChannelForceClosed {
+				should_broadcast: false,
+				cooperative_closing_tx,
+				..
+			}] => cooperative_closing_tx.clone(),
+			other => panic!("{other:?}"),
+		}
+	};
+	const TYPE_410417: [u8; 5] = [0xfe, 0x00, 0x06, 0x43, 0x31];
+	let at: Vec<usize> =
+		bytes.windows(5).enumerate().filter(|(_, w)| *w == TYPE_410417).map(|(i, _)| i).collect();
+	assert_eq!(at.len(), 1, "the closing transaction's TLV, once");
+	assert_eq!(read(&bytes), Some(closing_tx));
+	let mut unknown = bytes.clone();
+	unknown[at[0] + 4] = 0x33;
+	assert_eq!(read(&unknown), None, "skipped, as an older reader does");
 	settle(&nodes);
 }
 
@@ -507,9 +676,9 @@ fn a_later_close_update_never_replaces_the_closing_tx() {
 	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let (channel_id, _, closing_tx, funding_tx) = coop_closed!(nodes);
 	let monitor = get_monitor!(nodes[0], channel_id);
-	for (n, other) in [None, Some(funding_tx.clone())].into_iter().enumerate() {
+	for other in [None, Some(funding_tx.clone())] {
 		let update = ChannelMonitorUpdate {
-			update_id: monitor.get_latest_update_id() + 1 + n as u64,
+			update_id: monitor.get_latest_update_id() + 1,
 			updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
 				should_broadcast: false,
 				counterparty_failed_htlcs: Vec::new(),
@@ -529,9 +698,10 @@ fn a_later_close_update_never_replaces_the_closing_tx() {
 	settle(&nodes);
 }
 
-/// The monitor rebroadcasts the closing transaction at each block and each
-/// `rebroadcast_pending_claims` while no spend of the funding output is in the chain; not while
-/// one is (under six confirmations as well); again once a reorg takes it out.
+/// The monitor rebroadcasts the closing transaction at each block while no spend of the funding
+/// output is in the chain; not while one is (under six confirmations as well); again once a reorg
+/// takes it out. The 30 s timer (`rebroadcast_pending_claims`) sends it only once after a start
+/// (F10, re-review): a monitor just read sends it at its first tick, and not again until a block.
 #[test]
 fn the_monitor_rebroadcasts_the_closing_tx_while_no_spend_is_in_the_chain() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
@@ -544,9 +714,27 @@ fn the_monitor_rebroadcasts_the_closing_tx_while_no_spend_is_in_the_chain() {
 	connect_blocks(&nodes[0], 1);
 	assert!(sent_closing(&nodes[0]), "at a block");
 	nodes[0].chain_monitor.chain_monitor.rebroadcast_pending_claims();
-	assert!(sent_closing(&nodes[0]), "at the timer");
+	assert!(!sent_closing(&nodes[0]), "not at every timer tick");
+
+	// A monitor read back, as at a start: its first timer tick sends it, the next doesn't.
+	let bytes = get_monitor!(nodes[0], channel_id).encode();
+	let (_, read) = <(BlockLocator, ChannelMonitor<TestChannelSigner>)>::read(
+		&mut &bytes[..],
+		(nodes[0].keys_manager, nodes[0].keys_manager),
+	)
+	.unwrap();
+	let tick = || {
+		read.rebroadcast_pending_claims(nodes[0].tx_broadcaster, nodes[0].fee_estimator, nodes[0].logger)
+	};
+	tick();
+	assert!(sent_closing(&nodes[0]), "at the first tick after a start");
+	tick();
+	assert!(!sent_closing(&nodes[0]), "once");
 
 	mine_transaction(&nodes[0], &closing_tx);
+	// A connection style that connects the best block before its transactions sends it at the
+	// block that mines it, before the monitor sees the spend.
+	broadcast(&nodes[0]);
 	connect_blocks(&nodes[0], 2);
 	nodes[0].chain_monitor.chain_monitor.rebroadcast_pending_claims();
 	assert!(!sent_closing(&nodes[0]), "in the chain");
@@ -554,7 +742,6 @@ fn the_monitor_rebroadcasts_the_closing_tx_while_no_spend_is_in_the_chain() {
 	disconnect_blocks(&nodes[0], 3);
 	connect_blocks(&nodes[0], 1);
 	assert!(sent_closing(&nodes[0]), "reorganised out");
-	let _ = channel_id;
 	settle(&nodes);
 }
 
