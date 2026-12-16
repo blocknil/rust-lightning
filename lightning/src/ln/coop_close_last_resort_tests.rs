@@ -25,15 +25,36 @@
 //! cooperative close (it needs no splice pending and no HTLC); they are tested at implementation
 //! on a monitor brought there by its own updates.
 //!
-//! CHECKPOINT (2026-12-16): both methods are `unimplemented!`; every test fails on them.
+//! Also here, though they need no new method and run against r10's code: one test per closing
+//! broadcast site (`internal_closing_signed`, the signer-unblocked path, and
+//! `maybe_generate_initial_closing_signed`) that a `ChannelManager` write started from inside the
+//! broadcast of a `CooperativeClose` transaction only completes after that broadcast returned.
+//! ldk-node's journal (F1) rests on it: a manager written without the channel is encoded after its
+//! journal write was registered.
+//!
+//! CHECKPOINT (2026-12-16, after the security and deep reviews): both methods are
+//! `unimplemented!`, and the tests of them fail on them. The three ordering tests were written
+//! without being run: their message recipes, the timer path's above all, are checked at
+//! implementation.
 
+use crate::chain::chaininterface::TransactionType;
 use crate::chain::channelmonitor::{CooperativeCloseCommitment, CooperativeCloseRefusal};
 use crate::chain::transaction::OutPoint;
+use crate::chain::ChannelMonitorUpdateStatus;
 use crate::events::ClosureReason;
 use crate::ln::functional_test_utils::*;
+use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+use crate::util::config::UserConfig;
+use crate::util::ser::Writeable;
+use crate::util::test_channel_signer::SignerOp;
+use crate::util::test_utils::ON_BROADCAST;
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Transaction, Txid};
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 const CHANNEL_VALUE_SAT: u64 = 100_000;
 
@@ -106,8 +127,15 @@ fn the_guarded_broadcast_sends_exactly_the_commitment_named_at_the_coop_close() 
 	assert!(sent.iter().any(|tx| tx.compute_txid() == latest), "{sent:?}");
 	check_spends!(sent.iter().find(|tx| tx.compute_txid() == latest).unwrap(), funding_tx);
 
-	// Once: the monitor has signed its commitment for broadcast now.
+	// Again: the monitor has signed its commitment for broadcast now, and every other check
+	// passed. Another commitment is still refused for what it is.
 	assert_eq!(fire(&nodes[0], channel_id, &facts), Err(CooperativeCloseRefusal::AlreadyBroadcast));
+	let other = CooperativeCloseCommitment { commitment_txid: Txid::all_zeros(), ..facts };
+	assert_eq!(
+		fire(&nodes[0], channel_id, &other),
+		Err(CooperativeCloseRefusal::CommitmentMismatch)
+	);
+	assert!(broadcast(&nodes[0]).is_empty());
 }
 
 #[test]
@@ -183,4 +211,133 @@ fn an_open_channels_monitor_is_refused() {
 	assert!(!facts.locked);
 	assert_eq!(fire(&nodes[0], channel_id, &facts), Err(CooperativeCloseRefusal::NotLocked));
 	assert!(broadcast(&nodes[0]).is_empty());
+}
+
+// The three closing broadcast sites hold the `ChannelManager`'s consistency lock (ldk-node F1).
+
+/// Runs `trigger` on this thread while another thread, signalled from inside `node`'s broadcast of
+/// a `CooperativeClose` transaction, encodes `node`'s `ChannelManager` (what a write does, under
+/// `total_consistency_lock` for writing). Returns whether a closing transaction was broadcast and
+/// the encode only finished after that broadcast returned.
+fn manager_write_waits_for_the_closing_broadcast(node: &Node, trigger: impl FnOnce()) -> bool {
+	let returned = Arc::new(AtomicBool::new(false));
+	let (signal, wait) = mpsc::channel::<()>();
+	let signal = Mutex::new(signal);
+	let hook_returned = Arc::clone(&returned);
+	ON_BROADCAST.with(|hook| {
+		*hook.borrow_mut() = Some(Box::new(move |_: &Transaction, tx_type: &TransactionType| {
+			if matches!(tx_type, TransactionType::CooperativeClose { .. }) {
+				signal.lock().unwrap().send(()).unwrap();
+				// Long enough for an encode that doesn't wait to finish first.
+				std::thread::sleep(Duration::from_millis(300));
+				hook_returned.store(true, Ordering::Release);
+			}
+		}));
+	});
+	let waited = std::thread::scope(|scope| {
+		let writer = scope.spawn(|| {
+			if wait.recv_timeout(Duration::from_secs(10)).is_err() {
+				return false;
+			}
+			let _ = node.node.encode();
+			returned.load(Ordering::Acquire)
+		});
+		trigger();
+		writer.join().unwrap()
+	});
+	ON_BROADCAST.with(|hook| *hook.borrow_mut() = None);
+	waited
+}
+
+/// A channel from `nodes[0]` closed by it, up to `nodes[1]`'s counter-proposal, which the caller
+/// delivers. Returns the channel id and that `closing_signed`.
+macro_rules! up_to_the_counter_proposal {
+	($nodes: ident) => {{
+		let node_a_id = $nodes[0].node.get_our_node_id();
+		let node_b_id = $nodes[1].node.get_our_node_id();
+		let (_, _, chan_id, _) = create_announced_chan_between_nodes(&$nodes, 0, 1);
+		send_payment(&$nodes[0], &[&$nodes[1]], 8_000_000);
+		$nodes[0].node.close_channel(&chan_id, &node_b_id).unwrap();
+		let shutdown_a = get_event_msg!($nodes[0], MessageSendEvent::SendShutdown, node_b_id);
+		$nodes[1].node.handle_shutdown(node_a_id, &shutdown_a);
+		let shutdown_b = get_event_msg!($nodes[1], MessageSendEvent::SendShutdown, node_a_id);
+		$nodes[0].node.handle_shutdown(node_b_id, &shutdown_b);
+		let proposal = get_event_msg!($nodes[0], MessageSendEvent::SendClosingSigned, node_b_id);
+		$nodes[1].node.handle_closing_signed(node_a_id, &proposal);
+		let response = get_event_msg!($nodes[1], MessageSendEvent::SendClosingSigned, node_a_id);
+		(chan_id, response)
+	}};
+}
+
+/// `internal_closing_signed` (`channelmanager.rs:14101-14110`): the funder accepts the
+/// counter-proposal and broadcasts while handling the message.
+#[test]
+fn the_message_path_broadcast_holds_the_manager_write() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let (_chan_id, response) = up_to_the_counter_proposal!(nodes);
+	assert!(manager_write_waits_for_the_closing_broadcast(&nodes[0], || {
+		nodes[0].node.handle_closing_signed(node_b_id, &response);
+	}));
+	assert!(nodes[0].node.list_channels().is_empty());
+}
+
+/// The signer-unblocked path (`channelmanager.rs:15799-15808`): the funder accepts the
+/// counter-proposal while its signature is unavailable, and broadcasts once the signer returns.
+#[test]
+fn the_signer_unblocked_broadcast_holds_the_manager_write() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let (chan_id, response) = up_to_the_counter_proposal!(nodes);
+	nodes[0].disable_channel_signer_op(&node_b_id, &chan_id, SignerOp::SignClosingTransaction);
+	nodes[0].node.handle_closing_signed(node_b_id, &response);
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	nodes[0].enable_channel_signer_op(&node_b_id, &chan_id, SignerOp::SignClosingTransaction);
+	assert!(manager_write_waits_for_the_closing_broadcast(&nodes[0], || {
+		nodes[0].node.signer_unblocked(None);
+	}));
+}
+
+/// `maybe_generate_initial_closing_signed` (`channelmanager.rs:15943-15950`): the fundee's monitor
+/// update (its shutdown script, not committed up front) is in flight when the funder's proposal
+/// arrives, so the proposal is held (`pending_counterparty_closing_signed`); the fundee accepts it
+/// (its fee floor is below the proposal) and broadcasts once the update completes, when its
+/// messages are next polled.
+#[test]
+fn the_timer_path_broadcast_holds_the_manager_write() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	*chanmon_cfgs[1].fee_estimator.sat_per_kw.lock().unwrap() = 253;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut fundee_config = UserConfig::default();
+	fundee_config.channel_handshake_config.commit_upfront_shutdown_pubkey = false;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(fundee_config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let (_, _, chan_id, _) = create_announced_chan_between_nodes(&nodes, 0, 1);
+	send_payment(&nodes[0], &[&nodes[1]], 8_000_000);
+	nodes[0].node.close_channel(&chan_id, &node_b_id).unwrap();
+	let shutdown_a = get_event_msg!(nodes[0], MessageSendEvent::SendShutdown, node_b_id);
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[1].node.handle_shutdown(node_a_id, &shutdown_a);
+	check_added_monitors(&nodes[1], 1);
+	let shutdown_b = get_event_msg!(nodes[1], MessageSendEvent::SendShutdown, node_a_id);
+	nodes[0].node.handle_shutdown(node_b_id, &shutdown_b);
+	let proposal = get_event_msg!(nodes[0], MessageSendEvent::SendClosingSigned, node_b_id);
+	nodes[1].node.handle_closing_signed(node_a_id, &proposal);
+	assert!(
+		nodes[1].tx_broadcaster.txn_broadcast().is_empty(),
+		"held while the update is in flight"
+	);
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	nodes[1].chain_monitor.complete_sole_pending_chan_update(&chan_id);
+	assert!(manager_write_waits_for_the_closing_broadcast(&nodes[1], || {
+		nodes[1].node.get_and_clear_pending_msg_events();
+	}));
 }
