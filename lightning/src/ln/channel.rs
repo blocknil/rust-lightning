@@ -7313,6 +7313,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 					updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
 						should_broadcast: broadcast,
 						counterparty_failed_htlcs,
+						cooperative_closing_tx: None,
 					}],
 					channel_id: Some(self.channel_id()),
 				};
@@ -7787,10 +7788,12 @@ pub(super) struct FundingNegotiationContext {
 	#[allow(dead_code)] // TODO(splicing): Remove once splicing is enabled.
 	pub shared_funding_input: Option<SharedOwnedInput>,
 	/// The funding inputs we will be contributing to the channel.
-	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
+	#[allow(dead_code)]
+	// TODO(dual_funding): Remove once contribution to V2 channels is enabled.
 	pub our_funding_inputs: Vec<ConfirmedUtxo>,
 	/// The funding outputs we will be contributing to the channel.
-	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
+	#[allow(dead_code)]
+	// TODO(dual_funding): Remove once contribution to V2 channels is enabled.
 	pub our_funding_outputs: Vec<TxOut>,
 	/// Blocknil patch (bLIP-36 2/6): whether this round is a purchase of liquidity: the
 	/// initiator asked for funds with liquidity ads' `request_funding` and the acceptor sells
@@ -8747,7 +8750,8 @@ where
 			- if self.funding.is_outbound() { total_fee_satoshis as i64 } else { 0 };
 		let mut value_to_counterparty: i64 =
 			((self.funding.get_value_satoshis() * 1000 - self.funding.value_to_self_msat) as i64
-				/ 1000) - if self.funding.is_outbound() { 0 } else { total_fee_satoshis as i64 };
+				/ 1000)
+				- if self.funding.is_outbound() { 0 } else { total_fee_satoshis as i64 };
 
 		if value_to_holder < 0 {
 			assert!(self.funding.is_outbound());
@@ -11739,7 +11743,7 @@ where
 																			 &self.funding.get_counterparty_pubkeys().funding_pubkey).is_ok());
 							Some(self.build_signed_closing_transaction(&closing_tx, &counterparty_sig, signature))
 						} else { None };
-						let shutdown_result = signed_tx.as_ref().map(|_| self.shutdown_result_coop_close());
+						let shutdown_result = signed_tx.as_ref().map(|tx| self.shutdown_result_coop_close(tx));
 						(closing_signed, signed_tx, shutdown_result)
 					}
 					Err(err) => {
@@ -12922,7 +12926,15 @@ where
 	/// channel and force closes it with a broadcast, whose commitment can replace the closing
 	/// transaction (upstream #2238). Locking it doesn't broadcast: the monitor still claims any
 	/// commitment that confirms, and the closing transaction resolves it as before.
-	fn shutdown_result_coop_close(&mut self) -> ShutdownResult {
+	///
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): the same update carries `closing_tx`, the
+	/// signed closing transaction each of the three closing sites builds beside this call, for the
+	/// monitor to keep (an odd TLV) and rebroadcast. One update, so no monitor is ever locked by a
+	/// cooperative close without its closing transaction, which would look like a `fallen_behind`
+	/// close (and not a second step: a later `ChannelForceClosed` must come alone, as
+	/// `update_monitor` asserts once the monitor is locked).
+	fn shutdown_result_coop_close(&mut self, closing_tx: &Transaction) -> ShutdownResult {
+		let _ = closing_tx; // CHECKPOINT (#526): on the update below after the re-review.
 		let closure_reason = if self.initiated_shutdown() {
 			ClosureReason::LocallyInitiatedCooperativeClosure
 		} else {
@@ -12953,6 +12965,9 @@ where
 				updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
 					should_broadcast: false,
 					counterparty_failed_htlcs,
+					// CHECKPOINT (2026-12-16, monitor TLV design): `Some(closing_tx.clone())`
+					// after the re-review, with the monitor's side.
+					cooperative_closing_tx: None,
 				}],
 				channel_id: Some(self.context.channel_id()),
 			};
@@ -13087,9 +13102,9 @@ where
 			self.context.last_sent_closing_fee
 		{
 			if last_fee == msg.fee_satoshis && last_skip_remote_output == skip_remote_output {
-				let shutdown_result = self.shutdown_result_coop_close();
 				let tx =
 					self.build_signed_closing_transaction(&mut closing_tx, &msg.signature, &sig);
+				let shutdown_result = self.shutdown_result_coop_close(&tx);
 				self.context.channel_state = ChannelState::ShutdownComplete;
 				self.context.update_time_counter += 1;
 				return Ok((None, Some((tx, shutdown_result))));
@@ -13119,13 +13134,13 @@ where
 					self.context.update_time_counter += 1;
 					self.context.last_received_closing_sig = Some(msg.signature.clone());
 					if let Some(ClosingSigned { signature, .. }) = &closing_signed {
-						let shutdown_result = self.shutdown_result_coop_close();
-						self.context.channel_state = ChannelState::ShutdownComplete;
 						let tx = self.build_signed_closing_transaction(
 							&closing_tx,
 							&msg.signature,
 							signature,
 						);
+						let shutdown_result = self.shutdown_result_coop_close(&tx);
+						self.context.channel_state = ChannelState::ShutdownComplete;
 						Some((tx, shutdown_result))
 					} else {
 						None

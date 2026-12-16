@@ -22010,6 +22010,7 @@ impl<
 					updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
 						should_broadcast: true,
 						counterparty_failed_htlcs: Vec::new(),
+						cooperative_closing_tx: None,
 					}],
 					channel_id: Some(monitor.channel_id()),
 				};
