@@ -7788,12 +7788,10 @@ pub(super) struct FundingNegotiationContext {
 	#[allow(dead_code)] // TODO(splicing): Remove once splicing is enabled.
 	pub shared_funding_input: Option<SharedOwnedInput>,
 	/// The funding inputs we will be contributing to the channel.
-	#[allow(dead_code)]
-	// TODO(dual_funding): Remove once contribution to V2 channels is enabled.
+	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
 	pub our_funding_inputs: Vec<ConfirmedUtxo>,
 	/// The funding outputs we will be contributing to the channel.
-	#[allow(dead_code)]
-	// TODO(dual_funding): Remove once contribution to V2 channels is enabled.
+	#[allow(dead_code)] // TODO(dual_funding): Remove once contribution to V2 channels is enabled.
 	pub our_funding_outputs: Vec<TxOut>,
 	/// Blocknil patch (bLIP-36 2/6): whether this round is a purchase of liquidity: the
 	/// initiator asked for funds with liquidity ads' `request_funding` and the acceptor sells
@@ -8750,8 +8748,7 @@ where
 			- if self.funding.is_outbound() { total_fee_satoshis as i64 } else { 0 };
 		let mut value_to_counterparty: i64 =
 			((self.funding.get_value_satoshis() * 1000 - self.funding.value_to_self_msat) as i64
-				/ 1000)
-				- if self.funding.is_outbound() { 0 } else { total_fee_satoshis as i64 };
+				/ 1000) - if self.funding.is_outbound() { 0 } else { total_fee_satoshis as i64 };
 
 		if value_to_holder < 0 {
 			assert!(self.funding.is_outbound());
@@ -12934,7 +12931,6 @@ where
 	/// close (and not a second step: a later `ChannelForceClosed` must come alone, as
 	/// `update_monitor` asserts once the monitor is locked).
 	fn shutdown_result_coop_close(&mut self, closing_tx: &Transaction) -> ShutdownResult {
-		let _ = closing_tx; // CHECKPOINT (#526): on the update below after the re-review.
 		let closure_reason = if self.initiated_shutdown() {
 			ClosureReason::LocallyInitiatedCooperativeClosure
 		} else {
@@ -12965,9 +12961,7 @@ where
 				updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
 					should_broadcast: false,
 					counterparty_failed_htlcs,
-					// CHECKPOINT (2026-12-16, monitor TLV design): `Some(closing_tx.clone())`
-					// after the re-review, with the monitor's side.
-					cooperative_closing_tx: None,
+					cooperative_closing_tx: Some(closing_tx.clone()),
 				}],
 				channel_id: Some(self.context.channel_id()),
 			};
