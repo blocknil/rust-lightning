@@ -60,6 +60,17 @@ pub enum TransactionType {
 		/// The ID of the channel being closed.
 		channel_id: ChannelId,
 	},
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): a child spending our output of a
+	/// cooperative closing transaction to bump its fee, broadcast in one batch after that
+	/// transaction ([`BumpTransactionEvent::CooperativeClose`]).
+	///
+	/// [`BumpTransactionEvent::CooperativeClose`]: crate::events::bump_transaction::BumpTransactionEvent::CooperativeClose
+	CooperativeCloseBump {
+		/// The `node_id` of the channel counterparty.
+		counterparty_node_id: PublicKey,
+		/// The ID of the channel whose closing transaction is bumped.
+		channel_id: ChannelId,
+	},
 	/// A transaction being broadcast to force-close the channel.
 	///
 	/// A transaction of this type will be broadcast when unilaterally closing a channel via

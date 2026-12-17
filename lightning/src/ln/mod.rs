@@ -122,6 +122,12 @@ mod reorg_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod shutdown_tests;
+/// Blocknil patch (Fix, #525): a cooperative close survives a restart before it confirms.
+#[cfg(test)]
+mod coop_close_reload_tests;
+/// Blocknil patch (LDK API, bitcoin-wallet #526): the guarded last resort after a cooperative close.
+#[cfg(all(test, feature = "unsafe_coop_close_last_resort"))]
+mod coop_close_last_resort_tests;
 // Blocknil patch (I10)
 #[cfg(test)]
 #[allow(unused_mut)]

@@ -7313,6 +7313,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 					updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
 						should_broadcast: broadcast,
 						counterparty_failed_htlcs,
+						cooperative_closing_tx: None,
 					}],
 					channel_id: Some(self.channel_id()),
 				};
@@ -11739,7 +11740,7 @@ where
 																			 &self.funding.get_counterparty_pubkeys().funding_pubkey).is_ok());
 							Some(self.build_signed_closing_transaction(&closing_tx, &counterparty_sig, signature))
 						} else { None };
-						let shutdown_result = signed_tx.as_ref().map(|_| self.shutdown_result_coop_close());
+						let shutdown_result = signed_tx.as_ref().map(|tx| self.shutdown_result_coop_close(tx));
 						(closing_signed, signed_tx, shutdown_result)
 					}
 					Err(err) => {
@@ -12916,15 +12917,64 @@ where
 		})
 	}
 
-	fn shutdown_result_coop_close(&self) -> ShutdownResult {
+	/// Blocknil patch (Fix, #525): the cooperative close locks the `ChannelMonitor` with a
+	/// `ChannelForceClosed { should_broadcast: false }` update. Without it the monitor stays open
+	/// until the closing transaction confirms, and a restart before then finds it without a
+	/// channel and force closes it with a broadcast, whose commitment can replace the closing
+	/// transaction (upstream #2238). Locking it doesn't broadcast: the monitor still claims any
+	/// commitment that confirms, and the closing transaction resolves it as before.
+	///
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): the same update carries `closing_tx`, the
+	/// signed closing transaction each of the three closing sites builds beside this call, for the
+	/// monitor to keep (an odd TLV) and rebroadcast. One update, so no monitor is ever locked by a
+	/// cooperative close without its closing transaction, which would look like a `fallen_behind`
+	/// close (and not a second step: a later `ChannelForceClosed` must come alone, as
+	/// `update_monitor` asserts once the monitor is locked).
+	fn shutdown_result_coop_close(&mut self, closing_tx: &Transaction) -> ShutdownResult {
 		let closure_reason = if self.initiated_shutdown() {
 			ClosureReason::LocallyInitiatedCooperativeClosure
 		} else {
 			ClosureReason::CounterpartyInitiatedCooperativeClosure
 		};
+		// A cooperative close starts only once no update is in flight and no HTLC is left
+		// (`closing_signed` waits for both), so the lock follows the last update the monitor
+		// has. None should be blocked either; if one were, it is dropped with the channel, and
+		// the lock takes the id after the last unblocked update, as `force_shutdown`'s does.
+		debug_assert!(self.context.blocked_monitor_updates.is_empty());
+		debug_assert!(!self.context.channel_state.is_monitor_update_in_progress());
+		debug_assert!(self.context.pending_inbound_htlcs.is_empty());
+		debug_assert!(self.context.pending_outbound_htlcs.is_empty());
+		let monitor_update = self.funding.get_funding_txo().map(|funding_txo| {
+			self.context.latest_monitor_update_id =
+				self.context.get_latest_unblocked_monitor_update_id() + 1;
+			// Failures waiting on a `revoke_and_ack`'s update would go with it; none can be
+			// left once both sides have no HTLC, but hand them to the monitor as a force close
+			// does rather than drop them.
+			let counterparty_failed_htlcs = self
+				.context
+				.monitor_pending_failures
+				.drain(..)
+				.map(|(source, payment_hash, _)| (source, payment_hash))
+				.collect();
+			let update = ChannelMonitorUpdate {
+				update_id: self.context.latest_monitor_update_id,
+				updates: vec![ChannelMonitorUpdateStep::ChannelForceClosed {
+					should_broadcast: false,
+					counterparty_failed_htlcs,
+					cooperative_closing_tx: Some(closing_tx.clone()),
+				}],
+				channel_id: Some(self.context.channel_id()),
+			};
+			(
+				self.context.get_counterparty_node_id(),
+				funding_txo,
+				self.context.channel_id(),
+				update,
+			)
+		});
 		ShutdownResult {
 			closure_reason,
-			monitor_update: None,
+			monitor_update,
 			dropped_outbound_htlcs: Vec::new(),
 			unbroadcasted_batch_funding_txid: self
 				.context
@@ -13046,9 +13096,9 @@ where
 			self.context.last_sent_closing_fee
 		{
 			if last_fee == msg.fee_satoshis && last_skip_remote_output == skip_remote_output {
-				let shutdown_result = self.shutdown_result_coop_close();
 				let tx =
 					self.build_signed_closing_transaction(&mut closing_tx, &msg.signature, &sig);
+				let shutdown_result = self.shutdown_result_coop_close(&tx);
 				self.context.channel_state = ChannelState::ShutdownComplete;
 				self.context.update_time_counter += 1;
 				return Ok((None, Some((tx, shutdown_result))));
@@ -13078,13 +13128,13 @@ where
 					self.context.update_time_counter += 1;
 					self.context.last_received_closing_sig = Some(msg.signature.clone());
 					if let Some(ClosingSigned { signature, .. }) = &closing_signed {
-						let shutdown_result = self.shutdown_result_coop_close();
-						self.context.channel_state = ChannelState::ShutdownComplete;
 						let tx = self.build_signed_closing_transaction(
 							&closing_tx,
 							&msg.signature,
 							signature,
 						);
+						let shutdown_result = self.shutdown_result_coop_close(&tx);
+						self.context.channel_state = ChannelState::ShutdownComplete;
 						Some((tx, shutdown_result))
 					} else {
 						None

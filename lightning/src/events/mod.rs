@@ -2824,6 +2824,8 @@ impl Writeable for Event {
 					// upon restarting anyway if they remain unresolved.
 					BumpTransactionEvent::ChannelClose { .. } => {},
 					BumpTransactionEvent::HTLCResolution { .. } => {},
+					// Blocknil patch (#526): never emitted by LDK, only built on request.
+					BumpTransactionEvent::CooperativeClose { .. } => {},
 				}
 				write_tlv_fields!(writer, {}); // Write a length field for forwards compat
 			},

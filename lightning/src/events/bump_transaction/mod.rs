@@ -31,7 +31,7 @@ use crate::prelude::*;
 use crate::sign::ecdsa::EcdsaChannelSigner;
 use crate::sign::{ChannelDerivationParameters, HTLCDescriptor, SignerProvider};
 use crate::util::logger::Logger;
-use crate::util::wallet_utils::{CoinSelection, CoinSelectionSource, ConfirmedUtxo, Input};
+use crate::util::wallet_utils::{CoinSelection, CoinSelectionSource, ConfirmedUtxo, Input, Utxo};
 
 use bitcoin::amount::Amount;
 use bitcoin::locktime::absolute::LockTime;
@@ -242,6 +242,34 @@ pub enum BumpTransactionEvent {
 		htlc_descriptors: Vec<HTLCDescriptor>,
 		/// The locktime required for the resulting HTLC transaction.
 		tx_lock_time: LockTime,
+	},
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): a cooperative closing transaction that
+	/// hasn't confirmed, to be bumped with a child spending our own output of it
+	/// (Child-Pays-For-Parent), as BOLT 2's closing rationale suggests ("can always use CPFP
+	/// later"). LDK never emits it on its own: the caller asks the monitor for one
+	/// ([`ChannelMonitor::cooperative_close_bump_event`]) and hands it to
+	/// [`BumpTransactionEventHandler::handle_event`], which builds the child from
+	/// `holder_output` plus confirmed UTXOs if needed, has the wallet sign it
+	/// ([`CoinSelectionSource::sign_psbt`]; the output pays our shutdown script, which the
+	/// wallet owns), and broadcasts the closing transaction and the child together as a package.
+	///
+	/// [`ChannelMonitor::cooperative_close_bump_event`]: crate::chain::channelmonitor::ChannelMonitor::cooperative_close_bump_event
+	CooperativeClose {
+		/// The `channel_id` of the channel which has been closed.
+		channel_id: ChannelId,
+		/// Counterparty in the closed channel.
+		counterparty_node_id: PublicKey,
+		/// The unique identifier for the bump: the closing transaction's txid, so a later bump
+		/// of the same transaction reuses the UTXOs of an earlier one (an RBF of the child).
+		claim_id: ClaimId,
+		/// The feerate that the closing transaction and its child must meet together.
+		package_target_feerate_sat_per_1000_weight: u32,
+		/// The signed cooperative closing transaction.
+		closing_tx: Transaction,
+		/// The closing transaction's absolute fee: the funding value less its outputs.
+		closing_tx_fee_satoshis: u64,
+		/// Our output of the closing transaction, which the child must spend.
+		holder_output: Utxo,
 	},
 }
 
@@ -799,9 +827,151 @@ impl<B: BroadcasterInterface, C: CoinSelectionSource, SP: SignerProvider, L: Log
 		Ok(())
 	}
 
+	/// Blocknil patch (LDK API, bitcoin-wallet #526): builds, signs and broadcasts the child of a
+	/// cooperative closing transaction ([`BumpTransactionEvent::CooperativeClose`]). The child
+	/// spends `holder_output` back to its own script (our shutdown script, the wallet's); when
+	/// that output alone can't pay the package's fee and leave the child above dust, the coin
+	/// selection adds confirmed UTXOs (and a change output). The closing transaction's own fee
+	/// and weight count toward the package, as the anchor bump counts the commitment's.
+	/// Broadcasts `[closing_tx, child]` as one batch, typed `CooperativeClose` and
+	/// `CooperativeCloseBump`; a closing transaction already at the target goes alone.
+	async fn handle_cooperative_close(
+		&self, channel_id: ChannelId, counterparty_node_id: PublicKey, claim_id: ClaimId,
+		package_target_feerate_sat_per_1000_weight: u32, closing_tx: &Transaction,
+		closing_tx_fee_satoshis: u64, holder_output: &Utxo,
+	) -> Result<(), ()> {
+		let closing_txid = closing_tx.compute_txid();
+		// Each weight rounded up to whole vbytes: mempools rate a package by its transactions'
+		// virtual sizes, each rounded up, so an exact-weight fee can fall just short of the target.
+		let closing_weight = closing_tx.weight().to_wu().next_multiple_of(4);
+		let closing_type = TransactionType::CooperativeClose { counterparty_node_id, channel_id };
+		let bump_type = TransactionType::CooperativeCloseBump { counterparty_node_id, channel_id };
+		if compute_feerate_sat_per_1000_weight(closing_tx_fee_satoshis, closing_weight)
+			>= package_target_feerate_sat_per_1000_weight
+		{
+			log_debug!(self.logger, "Cooperative closing transaction {} already meets {} sat/kW, broadcasting it alone",
+				closing_txid, package_target_feerate_sat_per_1000_weight);
+			self.broadcaster.broadcast_transactions(&[(closing_tx, closing_type)]);
+			return Ok(());
+		}
+		let holder_input = TxIn {
+			previous_output: holder_output.outpoint,
+			script_sig: ScriptBuf::new(),
+			sequence: holder_output.sequence,
+			witness: Witness::new(),
+		};
+		let script = holder_output.output.script_pubkey.clone();
+
+		// Our output alone: one input, one output back to the same script.
+		let mut child = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![holder_input.clone()],
+			output: vec![TxOut { value: Amount::ZERO, script_pubkey: script.clone() }],
+		};
+		let child_weight = (child.weight().to_wu() - EMPTY_SCRIPT_SIG_WEIGHT
+			+ 2 /* wit marker */ + holder_output.satisfaction_weight)
+			.next_multiple_of(4);
+		let package_fee =
+			fee_for_weight(package_target_feerate_sat_per_1000_weight, closing_weight + child_weight);
+		let child_fee = package_fee.saturating_sub(closing_tx_fee_satoshis);
+		let alone = holder_output.output.value.to_sat().checked_sub(child_fee);
+		let mut psbt = if let Some(value) =
+			alone.filter(|value| *value >= script.minimal_non_dust().to_sat())
+		{
+			child.output[0].value = Amount::from_sat(value);
+			let mut psbt = Psbt::from_unsigned_tx(child).map_err(|_| ())?;
+			psbt.inputs[0].witness_utxo = Some(holder_output.output.clone());
+			psbt
+		} else {
+			// Count the closing transaction's fee and weight in our input, as for an anchor.
+			let mut previous_utxo = holder_output.output.clone();
+			previous_utxo.value += Amount::from_sat(closing_tx_fee_satoshis);
+			let must_spend = vec![Input {
+				outpoint: holder_output.outpoint,
+				previous_utxo,
+				satisfaction_weight: closing_weight + holder_output.satisfaction_weight,
+			}];
+			log_debug!(self.logger, "Performing coin selection for cooperative close package (closing and child transaction) targeting {} sat/kW",
+				package_target_feerate_sat_per_1000_weight);
+			let coin_selection = self
+				.utxo_source
+				.select_confirmed_utxos(
+					Some(claim_id),
+					must_spend,
+					&[],
+					package_target_feerate_sat_per_1000_weight,
+					MAX_STANDARD_TX_WEIGHT as u64 + closing_weight,
+				)
+				.await?;
+			let mut child = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: vec![holder_input],
+				output: vec![],
+			};
+			self.process_coin_selection(&mut child, &coin_selection);
+			let mut psbt = Psbt::from_unsigned_tx(child).map_err(|_| ())?;
+			psbt.inputs[0].witness_utxo = Some(holder_output.output.clone());
+			for (idx, utxo) in coin_selection.confirmed_utxos.into_iter().enumerate() {
+				let index = idx + 1;
+				if utxo.output().script_pubkey.is_witness_program() {
+					psbt.inputs[index].witness_utxo = Some(utxo.into_output());
+				} else {
+					psbt.inputs[index].non_witness_utxo = Some(utxo.prevtx);
+				}
+			}
+			psbt
+		};
+		psbt.unsigned_tx.input[0].sequence = holder_output.sequence;
+		let child_txid = psbt.unsigned_tx.compute_txid();
+		log_debug!(self.logger, "Signing cooperative close child {}", child_txid);
+		let child = self.utxo_source.sign_psbt(psbt).await?;
+		log_info!(
+			self.logger,
+			"Broadcasting child {} to bump cooperative closing transaction {}",
+			child.compute_txid(),
+			closing_txid
+		);
+		self.broadcaster.broadcast_transactions(&[(closing_tx, closing_type), (&child, bump_type)]);
+		Ok(())
+	}
+
 	/// Handles all variants of [`BumpTransactionEvent`].
 	pub async fn handle_event(&self, event: &BumpTransactionEvent) {
 		match event {
+			BumpTransactionEvent::CooperativeClose {
+				channel_id,
+				counterparty_node_id,
+				claim_id,
+				package_target_feerate_sat_per_1000_weight,
+				closing_tx,
+				closing_tx_fee_satoshis,
+				holder_output,
+			} => {
+				log_info!(
+					self.logger,
+					"Handling cooperative close bump (closing_txid = {})",
+					closing_tx.compute_txid()
+				);
+				self.handle_cooperative_close(
+					*channel_id,
+					*counterparty_node_id,
+					*claim_id,
+					*package_target_feerate_sat_per_1000_weight,
+					closing_tx,
+					*closing_tx_fee_satoshis,
+					holder_output,
+				)
+				.await
+				.unwrap_or_else(|_| {
+					log_error!(
+						self.logger,
+						"Failed bumping cooperative closing transaction {}",
+						closing_tx.compute_txid()
+					);
+				});
+			},
 			BumpTransactionEvent::ChannelClose {
 				channel_id,
 				counterparty_node_id,
