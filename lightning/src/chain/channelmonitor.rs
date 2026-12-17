@@ -2667,8 +2667,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	///   is no pending funding and no confirmed alternative funding;
 	/// - the latest holder commitment's txid is `expected.commitment_txid`, and the latest update
 	///   id is at least `expected.latest_update_id` (a monitor store rolled back holds another);
-	/// - neither the current nor the previous holder commitment has an HTLC
-	///   (`holder_commitment_htlcs!`): a cooperative close has none;
+	/// - the current holder commitment, the one this would broadcast, has no HTLC
+	///   (`holder_commitment_htlcs!(.., CURRENT)`): a cooperative close leaves none. The previous
+	///   one isn't checked: this never broadcasts it;
 	/// - no spend of the funding output is in the best chain: `funding_spend_confirmed` is `None`
 	///   and no `FundingSpendConfirmation` awaits `ANTI_REORG_DELAY`. Not `funding_spend_seen`,
 	///   which a reorg never resets: a closing transaction confirmed and then reorganised out must
