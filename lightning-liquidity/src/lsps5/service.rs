@@ -79,10 +79,21 @@ impl_writeable_tlv_based!(Webhook, {
 pub struct LSPS5ServiceConfig {
 	/// Maximum number of webhooks allowed per client.
 	pub max_webhooks_per_client: u32,
+	/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no open channel whose
+	/// webhooks are kept ([`DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL`]).
+	pub max_clients_without_channel: usize,
 }
 
 /// Default maximum number of webhooks allowed per client.
 pub const DEFAULT_MAX_WEBHOOKS_PER_CLIENT: u32 = 10;
+/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no open channel the service keeps
+/// webhooks for. Since #563 any node id may register without a channel (bLIP-55 has no
+/// prior-activity rule), so this is what bounds the state a stranger can make us store and persist:
+/// at most this many clients times `max_webhooks_per_client` webhooks, each pruned after
+/// [`MIN_WEBHOOK_RETENTION_DAYS`] unused. A new client with no channel over the cap is refused with
+/// `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks"; a client with a channel, or
+/// one already stored, is never refused by it. Same shape as LSPS1/LSPS2's `MAX_TOTAL_PEERS`.
+pub const DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL: usize = 10_000;
 /// Shortest time between two webhook notifications to the same client.
 ///
 /// Blocknil patch: upstream holds every client to one notification a minute. Our payments for an
@@ -106,7 +117,10 @@ const NOTIFICATION_COOLDOWN_RESET_INTERVAL: Duration = Duration::from_millis(100
 // Default configuration for LSPS5 service.
 impl Default for LSPS5ServiceConfig {
 	fn default() -> Self {
-		Self { max_webhooks_per_client: DEFAULT_MAX_WEBHOOKS_PER_CLIENT }
+		Self {
+			max_webhooks_per_client: DEFAULT_MAX_WEBHOOKS_PER_CLIENT,
+			max_clients_without_channel: DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL,
+		}
 	}
 }
 
@@ -374,6 +388,38 @@ where
 		let mut message_queue_notifier = self.pending_messages.notifier();
 
 		let mut outer_state_lock = self.per_peer_state.write().unwrap();
+
+		// Blocknil patch (#563, B1): a new client with no channel is stored only under the cap.
+		if !outer_state_lock.contains_key(&counterparty_node_id)
+			&& !self.client_has_open_channel(&counterparty_node_id)
+		{
+			let with_channel: HashSet<PublicKey> = self
+				.channel_manager
+				.get_cm()
+				.list_channels()
+				.iter()
+				.filter(|c| c.is_usable)
+				.map(|c| c.counterparty.node_id)
+				.collect();
+			let without_channel =
+				outer_state_lock.keys().filter(|id| !with_channel.contains(*id)).count();
+			if without_channel >= self.config.max_clients_without_channel {
+				let error = LSPS5ProtocolError::TooManyWebhooks;
+				let msg = LSPS5Message::Response(
+					request_id,
+					LSPS5Response::SetWebhookError(error.clone().into()),
+				)
+				.into();
+				message_queue_notifier.enqueue(&counterparty_node_id, msg);
+				return Err(LightningError {
+					err: format!(
+						"Refused a webhook from {}: {} clients with no channel already stored",
+						counterparty_node_id, self.config.max_clients_without_channel
+					),
+					action: ErrorAction::IgnoreAndLog(Level::Info),
+				});
+			}
+		}
 
 		let peer_state =
 			outer_state_lock.entry(counterparty_node_id).or_insert_with(PeerState::default);

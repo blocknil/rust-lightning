@@ -4,7 +4,8 @@ mod common;
 
 use common::{
 	create_service_and_client_nodes, create_service_and_client_nodes_with_kv_stores,
-	get_lsps_message, LSPSNodes, LiquidityNode,
+	create_service_client_and_payer_nodes, get_lsps_message, LSPSNodes, LSPSNodesWithPayer,
+	LiquidityNode,
 };
 
 use lightning::events::ClosureReason;
@@ -1537,6 +1538,74 @@ fn the_webhook_cap_holds_for_a_client_with_no_channel() {
 		},
 		event => panic!("Expected WebhookRegistrationFailed event, got {:?}", event),
 	}
+}
+
+// Blocknil patch (bitcoin-wallet#563, B1): with no prior-activity rule, any node id could make the
+// service store webhooks. `max_clients_without_channel` bounds how many clients with no open
+// channel it keeps: a new one over the cap is refused with `TooManyWebhooks` (503); a client
+// already stored, or one with a channel, is not. A second "client" here is the payer node: it has
+// no liquidity manager, so its request is the client's own bytes handed to the service as if from
+// the payer, and its answer is read back through the client's handler.
+#[test]
+fn clients_with_no_channel_are_capped() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let mut lsps5_service_config = LSPS5ServiceConfig::default();
+	lsps5_service_config.max_clients_without_channel = 1;
+	let service_config = LiquidityServiceConfig {
+		lsps1_service_config: None,
+		lsps2_service_config: None,
+		lsps5_service_config: Some(lsps5_service_config),
+		advertise_service: true,
+	};
+	let client_config = LiquidityClientConfig {
+		lsps1_client_config: None,
+		lsps2_client_config: None,
+		lsps5_client_config: Some(LSPS5ClientConfig::default()),
+	};
+	let LSPSNodesWithPayer { service_node, client_node, payer_node } =
+		create_service_client_and_payer_nodes(
+			nodes,
+			service_config,
+			client_config,
+			Arc::new(DefaultTimeProvider),
+		);
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
+
+	// The first client with no channel fills the cap, and may still add webhooks of its own.
+	assert_lsps5_accept(&service_node, &client_node, "First");
+	assert_lsps5_accept(&service_node, &client_node, "Second");
+
+	// A second client with no channel is refused.
+	let from_payer = |app: &str| {
+		let _ = client_handler
+			.set_webhook(
+				service_node_id,
+				app.to_string(),
+				"https://example.org/webhook".to_string(),
+			)
+			.expect("Request should send");
+		let request = get_lsps_message!(client_node, service_node_id);
+		service_node.liquidity_manager.handle_custom_message(request, payer_node_id)
+	};
+	assert!(from_payer("Payer").is_err(), "a second client with no channel went over the cap");
+	let response = get_lsps_message!(service_node, payer_node_id);
+	client_node.liquidity_manager.handle_custom_message(response, service_node_id).unwrap();
+	match client_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS5Client(LSPS5ClientEvent::WebhookRegistrationFailed {
+			error, ..
+		}) => assert_eq!(error, LSPS5ProtocolError::TooManyWebhooks.into()),
+		event => panic!("Expected WebhookRegistrationFailed event, got {:?}", event),
+	}
+
+	// With a channel it is not counted against the cap.
+	create_chan_between_nodes(&service_node.inner, &payer_node);
+	assert!(from_payer("Payer").is_ok(), "a client with a channel was refused by the cap");
 }
 
 #[test]

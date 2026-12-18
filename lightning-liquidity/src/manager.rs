@@ -811,8 +811,9 @@ where
 						// 7 days when it has no channel with it (this service keeps them 30,
 						// `MIN_WEBHOOK_RETENTION_DAYS`). So a wallet with no channel yet
 						// could never register, and nothing could wake it for a payment to its
-						// offer. The service's own bounds stay: at most `max_webhooks_per_client`
-						// per client (`TooManyWebhooks`), a webhook not used for
+						// offer. Bounds: at most `max_clients_without_channel` clients with no open
+						// channel (our patch, B1: a new one over it gets `TooManyWebhooks`, 503),
+						// at most `max_webhooks_per_client` per client (`TooManyWebhooks`), a webhook not used for
 						// `MIN_WEBHOOK_RETENTION_DAYS` (30 days) is pruned, and the state of a client with
 						// no webhook and no open channel is removed.
 						lsps5_service_handler.handle_message(msg, sender_node_id)?;
