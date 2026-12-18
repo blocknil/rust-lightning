@@ -808,11 +808,12 @@ where
 						// refuses `lsps5.set_webhook` with `NoPriorActivityError` (1003) from a
 						// client with no usable channel and no live LSPS1/LSPS2 request. bLIP-55
 						// defines no such condition: an LSP keeps a client's webhooks for at least
-						// 7 days when it has no channel with it. So a wallet with no channel yet
+						// 7 days when it has no channel with it (this service keeps them 30,
+						// `MIN_WEBHOOK_RETENTION_DAYS`). So a wallet with no channel yet
 						// could never register, and nothing could wake it for a payment to its
 						// offer. The service's own bounds stay: at most `max_webhooks_per_client`
 						// per client (`TooManyWebhooks`), a webhook not used for
-						// `MIN_WEBHOOK_RETENTION_DAYS` is pruned, and the state of a client with
+						// `MIN_WEBHOOK_RETENTION_DAYS` (30 days) is pruned, and the state of a client with
 						// no webhook and no open channel is removed.
 						lsps5_service_handler.handle_message(msg, sender_node_id)?;
 					},

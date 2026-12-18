@@ -91,9 +91,10 @@ pub const DEFAULT_MAX_WEBHOOKS_PER_CLIENT: u32 = 10;
 ///
 /// Ten seconds is not a spam defence: holding a payment costs the payer nothing, so anyone with a
 /// channel can push a client once every ten seconds for as long as their payments keep arriving.
-/// What bounds it is this floor per client, the push relay's own per-device rate limit, the fact
-/// that only clients with a channel can register at all, and the client's ability to remove the
-/// webhook.
+/// What bounds it is this floor per client, the push relay's own per-device rate limit, and the
+/// client's ability to remove the webhook. Since bitcoin-wallet#563 a client with no channel can
+/// register too (bLIP-55 sets no prior-activity rule), so registering is no bound: only a client
+/// that registered a webhook can be pushed, and the payer still needs a route that ends at it.
 pub const NOTIFICATION_COOLDOWN_TIME: Duration = Duration::from_secs(10);
 /// Minimum time between peer lifecycle events that are allowed to reset notification cooldowns.
 ///

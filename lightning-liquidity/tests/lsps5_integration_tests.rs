@@ -1471,7 +1471,8 @@ fn webhook_update_affects_future_notifications() {
 // bLIP-55 has no such condition, so the service now accepts it. These tests replace
 // upstream's `dos_protection` and `lsps2_state_allows_lsps5_request`, which asserted the
 // refusal. The service's own bounds stay and are checked here without a channel: the
-// per-client webhook cap and the 7-day pruning.
+// per-client webhook cap and the pruning after `MIN_WEBHOOK_RETENTION_DAYS` (30 days; bLIP-55 asks
+// for at least 7).
 #[test]
 fn a_client_with_no_channel_can_register_a_webhook() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
@@ -1595,8 +1596,16 @@ fn a_webhook_with_no_channel_is_pruned_after_the_retention_period() {
 	};
 	let kept = LSPS5AppName::from_string("Kept".to_string()).unwrap();
 
-	// Kept for the whole retention period (bLIP-55: "at least 7 days")...
-	mock_time_provider.advance_time(MIN_WEBHOOK_RETENTION_DAYS.as_secs() - 60);
+	// bLIP-55: kept for at least 7 days with no channel. Our retention must not go below that.
+	let blip55_minimum = Duration::from_secs(7 * 24 * 60 * 60);
+	assert!(MIN_WEBHOOK_RETENTION_DAYS >= blip55_minimum, "retention under bLIP-55's 7 days");
+	mock_time_provider.advance_time(blip55_minimum.as_secs());
+	reconnect();
+	list(vec![kept.clone()]);
+
+	// Kept for the whole retention period (30 days)...
+	mock_time_provider
+		.advance_time(MIN_WEBHOOK_RETENTION_DAYS.as_secs() - blip55_minimum.as_secs() - 60);
 	reconnect();
 	list(vec![kept]);
 
