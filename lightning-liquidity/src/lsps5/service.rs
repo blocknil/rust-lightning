@@ -293,9 +293,10 @@ where
 		// Blocknil patch (#563, re-checks G2, G3): one channel set for the whole pass, built before
 		// the lock, instead of `list_channels()` once per stored client (10,000 clients and 40
 		// channels took 155 ms under the lock). The same rule as the cap (`clients_with_channel`),
-		// where upstream used `is_usable`: an empty state is kept for a client with a funded channel
-		// while it is offline too. The removal below re-checks `is_prunable` under the write lock; a
-		// channel funded after this set was built only means an empty state is removed a pass early.
+		// where upstream used `is_usable`: an empty state is kept for a client with a funded
+		// channel while it is offline too. The removal below re-checks `is_prunable` under the
+		// write lock; a channel funded after this set was built only means an empty state is
+		// removed a pass early.
 		let with_channel = self.clients_with_channel();
 		{
 			let outer_state_lock = self.per_peer_state.read().unwrap();
@@ -741,18 +742,19 @@ where
 			.map_err(|_| LSPS5ProtocolError::UnknownError)
 	}
 
-	/// Blocknil patch (#563, B1, re-checks F1 and G1): every peer with a funded channel with us that
-	/// is ready or confirmed (`is_channel_ready || short_channel_id.is_some()`), online or not.
-	/// - Not `is_usable`: it is false while the peer is offline, so a customer whose phone is asleep
-	///   would count as having no channel (F1).
+	/// Blocknil patch (#563, B1, re-checks F1 and G1): every peer with a funded channel with us
+	/// that is ready or confirmed (`is_channel_ready || short_channel_id.is_some()`), online or
+	/// not.
+	/// - Not `is_usable`: it is false while the peer is offline, so a customer whose phone is
+	///   asleep would count as having no channel (F1).
 	/// - Not every channel in `list_channels()`: that includes an inbound channel we accepted but
 	///   that was never funded, which anyone can open with a throwaway key (we accept one anchor
 	///   channel per peer), register, and disconnect, never to be counted or refused (G1).
-	/// `is_channel_ready` covers a 0-conf JIT channel, offline or not; `short_channel_id` a confirmed
-	/// channel that is closing.
+	/// `is_channel_ready` covers a 0-conf JIT channel, offline or not; `short_channel_id` a
+	/// confirmed channel that is closing.
 	///
-	/// Built once per call: `list_channels()` walks every channel, so callers check membership in this
-	/// set rather than calling it per client (G2).
+	/// Built once per call: `list_channels()` walks every channel, so callers check membership in
+	/// this set rather than calling it per client (G2).
 	fn clients_with_channel(&self) -> HashSet<PublicKey> {
 		self.channel_manager
 			.get_cm()
@@ -908,11 +910,11 @@ impl PeerState {
 
 	// Returns whether the entire state is empty and can be pruned.
 	//
-	// Blocknil (#563 review N1, a divergence, documented only: Esra 2026-12-18 "N1-just document for
-	// now"; bitcoin-wallet#585): bLIP-55 says to "indefinitely remember" the webhooks of a client with
-	// an open channel. This prunes any webhook unused for `MIN_WEBHOOK_RETENTION_DAYS`, channel or
-	// not, as upstream does. A Blocknil wallet re-registers on every start (a use), so only a customer
-	// whose app hasn't started for 30 days loses its webhook, until its next start.
+	// Blocknil (#563 review N1, a divergence, documented only: Esra 2026-12-18 "N1-just document
+	// for now"; bitcoin-wallet#585): bLIP-55 says to "indefinitely remember" the webhooks of a
+	// client with an open channel. This prunes any webhook unused for `MIN_WEBHOOK_RETENTION_DAYS`,
+	// channel or not, as upstream does. A Blocknil wallet re-registers on every start (a use), so
+	// only a customer whose app hasn't started for 30 days loses its webhook, until its next start.
 	fn prune_stale_webhooks(&mut self, now: LSPSDateTime) {
 		self.webhooks.retain(|(_, webhook)| {
 			let should_prune = now.duration_since(&webhook.last_used) >= MIN_WEBHOOK_RETENTION_DAYS;

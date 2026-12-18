@@ -809,13 +809,14 @@ where
 						// client with no usable channel and no live LSPS1/LSPS2 request. bLIP-55
 						// defines no such condition: an LSP keeps a client's webhooks for at least
 						// 7 days when it has no channel with it (this service keeps them 30,
-						// `MIN_WEBHOOK_RETENTION_DAYS`). So a wallet with no channel yet
-						// could never register, and nothing could wake it for a payment to its
-						// offer. Bounds: at most `max_clients_without_channel` clients with no open
-						// channel (our patch, B1: a new one over it gets `TooManyWebhooks`, 503),
-						// at most `max_webhooks_per_client` per client (`TooManyWebhooks`), a webhook not used for
-						// `MIN_WEBHOOK_RETENTION_DAYS` (30 days) is pruned, and the state of a client with
-						// no webhook and no open channel is removed.
+						// `MIN_WEBHOOK_RETENTION_DAYS`). So a wallet with no channel yet could
+						// never register, and nothing could wake it for a payment to its offer.
+						// Bounds: at most `max_clients_without_channel` clients with no funded
+						// channel that is ready or confirmed (our patch, B1: a new one over it gets
+						// `TooManyWebhooks`, 503, approved by Esra 2026-12-18), at most
+						// `max_webhooks_per_client` per client (`TooManyWebhooks`), a webhook not
+						// used for `MIN_WEBHOOK_RETENTION_DAYS` (30 days) is pruned, and the state
+						// of a client with no webhook and no such channel is removed.
 						lsps5_service_handler.handle_message(msg, sender_node_id)?;
 					},
 					None => {
