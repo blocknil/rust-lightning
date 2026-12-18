@@ -14,7 +14,7 @@ use lightning::ln::functional_test_utils::{
 	check_closed_event, close_channel, create_chan_between_nodes, create_chanmon_cfgs,
 	create_network, create_node_cfgs, create_node_chanmgrs, Node,
 };
-use lightning::ln::msgs::Init;
+use lightning::ln::msgs::{BaseMessageHandler, Init};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::util::hash_tables::HashSet;
 use lightning::util::test_utils::TestStore;
@@ -1573,7 +1573,6 @@ fn clients_with_no_channel_are_capped() {
 			Arc::new(DefaultTimeProvider),
 		);
 	let service_node_id = service_node.inner.node.get_our_node_id();
-	let client_node_id = client_node.inner.node.get_our_node_id();
 	let payer_node_id = payer_node.node.get_our_node_id();
 	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
 
@@ -1606,6 +1605,60 @@ fn clients_with_no_channel_are_capped() {
 	// With a channel it is not counted against the cap.
 	create_chan_between_nodes(&service_node.inner, &payer_node);
 	assert!(from_payer("Payer").is_ok(), "a client with a channel was refused by the cap");
+}
+
+/// #563 re-check F1: a stored client with a channel counts as having one while it is offline (its
+/// channel is then not `is_usable`), so it doesn't fill the cap meant for clients with no channel.
+#[test]
+fn an_offline_client_with_a_channel_does_not_count_against_the_cap() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let mut lsps5_service_config = LSPS5ServiceConfig::default();
+	lsps5_service_config.max_clients_without_channel = 1;
+	let service_config = LiquidityServiceConfig {
+		lsps1_service_config: None,
+		lsps2_service_config: None,
+		lsps5_service_config: Some(lsps5_service_config),
+		advertise_service: true,
+	};
+	let client_config = LiquidityClientConfig {
+		lsps1_client_config: None,
+		lsps2_client_config: None,
+		lsps5_client_config: Some(LSPS5ClientConfig::default()),
+	};
+	let LSPSNodesWithPayer { service_node, client_node, payer_node } =
+		create_service_client_and_payer_nodes(
+			nodes,
+			service_config,
+			client_config,
+			Arc::new(DefaultTimeProvider),
+		);
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
+
+	// A customer: registered, then a channel, then its phone goes offline.
+	assert_lsps5_accept(&service_node, &client_node, "Customer");
+	create_chan_between_nodes(&service_node.inner, &client_node.inner);
+	service_node.inner.node.peer_disconnected(client_node_id);
+	client_node.inner.node.peer_disconnected(service_node_id);
+	assert!(
+		service_node.inner.node.list_channels().iter().all(|c| !c.is_usable),
+		"the test needs the customer's channel not usable"
+	);
+
+	// A new client with no channel is accepted: the cap of 1 holds no client with no channel.
+	let _ = client_handler
+		.set_webhook(service_node_id, "New".to_string(), "https://example.org/webhook".to_string())
+		.expect("Request should send");
+	let request = get_lsps_message!(client_node, service_node_id);
+	assert!(
+		service_node.liquidity_manager.handle_custom_message(request, payer_node_id).is_ok(),
+		"an offline customer with a channel was counted against the cap"
+	);
 }
 
 #[test]

@@ -47,7 +47,9 @@ use super::msgs::{
 	LSPS5AppName, LSPS5Message, LSPS5ProtocolError, LSPS5Request, LSPS5Response, LSPS5WebhookUrl,
 };
 
-/// Minimum number of days to retain webhooks after a client's last channel is closed.
+/// How long a webhook is kept after it was last used (registered again or notified), whether the
+/// client has a channel or not (`PeerState::prune_stale_webhooks`). bLIP-55 asks for at least 7 days
+/// for a client with no channel.
 pub const MIN_WEBHOOK_RETENTION_DAYS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Interval for pruning stale webhooks.
 pub const PRUNE_STALE_WEBHOOKS_INTERVAL_DAYS: Duration = Duration::from_secs(24 * 60 * 60);
@@ -79,7 +81,7 @@ impl_writeable_tlv_based!(Webhook, {
 pub struct LSPS5ServiceConfig {
 	/// Maximum number of webhooks allowed per client.
 	pub max_webhooks_per_client: u32,
-	/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no open channel whose
+	/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no channel at all whose
 	/// webhooks are kept ([`DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL`]).
 	pub max_clients_without_channel: usize,
 }
@@ -91,8 +93,11 @@ pub const DEFAULT_MAX_WEBHOOKS_PER_CLIENT: u32 = 10;
 /// prior-activity rule), so this is what bounds the state a stranger can make us store and persist:
 /// at most this many clients times `max_webhooks_per_client` webhooks, each pruned after
 /// [`MIN_WEBHOOK_RETENTION_DAYS`] unused. A new client with no channel over the cap is refused with
-/// `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks"; a client with a channel, or
-/// one already stored, is never refused by it. Same shape as LSPS1/LSPS2's `MAX_TOTAL_PEERS`.
+/// `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks", stretched from the client's
+/// own count to a service-wide limit (a divergence, bitcoin-wallet `docs/specs.md`). A client with
+/// any channel with us (in any state, connected or not), or one already stored, is never refused by
+/// it, and a stored client with any channel isn't counted. Same shape as LSPS1/LSPS2's
+/// `MAX_TOTAL_PEERS`.
 pub const DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL: usize = 10_000;
 /// Shortest time between two webhook notifications to the same client.
 ///
@@ -389,21 +394,18 @@ where
 
 		let mut outer_state_lock = self.per_peer_state.write().unwrap();
 
-		// Blocknil patch (#563, B1): a new client with no channel is stored only under the cap.
-		if !outer_state_lock.contains_key(&counterparty_node_id)
-			&& !self.client_has_open_channel(&counterparty_node_id)
-		{
-			let with_channel: HashSet<PublicKey> = self
-				.channel_manager
-				.get_cm()
-				.list_channels()
-				.iter()
-				.filter(|c| c.is_usable)
-				.map(|c| c.counterparty.node_id)
-				.collect();
+		// Blocknil patch (#563, B1): a new client with no channel is stored only under the cap. A
+		// client counts as having a channel if it has any channel with us, ready or not, connected or
+		// not (`clients_with_any_channel`): `is_usable` is false while the peer is offline, so a
+		// customer whose phone is asleep would otherwise count against the cap.
+		if !outer_state_lock.contains_key(&counterparty_node_id) {
+			let with_channel = self.clients_with_any_channel();
 			let without_channel =
 				outer_state_lock.keys().filter(|id| !with_channel.contains(*id)).count();
-			if without_channel >= self.config.max_clients_without_channel {
+			// A client with a channel is never refused, whatever the count.
+			if !with_channel.contains(&counterparty_node_id)
+				&& without_channel >= self.config.max_clients_without_channel
+			{
 				let error = LSPS5ProtocolError::TooManyWebhooks;
 				let msg = LSPS5Message::Response(
 					request_id,
@@ -729,6 +731,17 @@ where
 			.map_err(|_| LSPS5ProtocolError::UnknownError)
 	}
 
+	/// Blocknil patch (#563, B1, re-check F1): every peer with a channel with us, whatever its state
+	/// (not only `is_usable`, which needs the peer connected).
+	fn clients_with_any_channel(&self) -> HashSet<PublicKey> {
+		self.channel_manager
+			.get_cm()
+			.list_channels()
+			.iter()
+			.map(|c| c.counterparty.node_id)
+			.collect()
+	}
+
 	fn client_has_open_channel(&self, client_id: &PublicKey) -> bool {
 		self.channel_manager
 			.get_cm()
@@ -881,6 +894,12 @@ impl PeerState {
 	}
 
 	// Returns whether the entire state is empty and can be pruned.
+	//
+	// Blocknil (#563 review N1, a divergence, documented only: Esra 2026-12-18 "N1-just document for
+	// now"; bitcoin-wallet#585): bLIP-55 says to "indefinitely remember" the webhooks of a client with
+	// an open channel. This prunes any webhook unused for `MIN_WEBHOOK_RETENTION_DAYS`, channel or
+	// not, as upstream does. A Blocknil wallet re-registers on every start (a use), so only a customer
+	// whose app hasn't started for 30 days loses its webhook, until its next start.
 	fn prune_stale_webhooks(&mut self, now: LSPSDateTime) {
 		self.webhooks.retain(|(_, webhook)| {
 			let should_prune = now.duration_since(&webhook.last_used) >= MIN_WEBHOOK_RETENTION_DAYS;
