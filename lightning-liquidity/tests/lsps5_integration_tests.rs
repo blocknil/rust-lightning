@@ -1661,6 +1661,91 @@ fn an_offline_client_with_a_channel_does_not_count_against_the_cap() {
 	);
 }
 
+/// #563 re-check G1: an inbound channel the service accepted but that was never funded is not "a
+/// channel" for the cap. Anyone can open one with a throwaway key (the provider accepts one anchor
+/// channel per peer) and register while it is listed: taken as a client with a channel, it was
+/// accepted over a full cap, and once it disconnected (the unfunded channel is dropped) its webhook
+/// stayed stored.
+#[test]
+fn an_unfunded_inbound_channel_does_not_exempt_a_client_from_the_cap() {
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+	use lightning::ln::functional_test_utils::handle_and_accept_open_channel;
+	use lightning::ln::msgs::MessageSendEvent;
+
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let mut lsps5_service_config = LSPS5ServiceConfig::default();
+	lsps5_service_config.max_clients_without_channel = 1;
+	let service_config = LiquidityServiceConfig {
+		lsps1_service_config: None,
+		lsps2_service_config: None,
+		lsps5_service_config: Some(lsps5_service_config),
+		advertise_service: true,
+	};
+	let client_config = LiquidityClientConfig {
+		lsps1_client_config: None,
+		lsps2_client_config: None,
+		lsps5_client_config: Some(LSPS5ClientConfig::default()),
+	};
+	let LSPSNodesWithPayer { service_node, client_node, payer_node } =
+		create_service_client_and_payer_nodes(
+			nodes,
+			service_config,
+			client_config,
+			Arc::new(DefaultTimeProvider),
+		);
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
+	let register_as = |who: PublicKey, app: &str| {
+		let _ = client_handler
+			.set_webhook(
+				service_node_id,
+				app.to_string(),
+				"https://example.org/webhook".to_string(),
+			)
+			.expect("Request should send");
+		let request = get_lsps_message!(client_node, service_node_id);
+		let accepted = service_node.liquidity_manager.handle_custom_message(request, who).is_ok();
+		while service_node.liquidity_manager.next_event().is_some() {}
+		accepted
+	};
+
+	// The cap is full: one client with no channel.
+	assert!(register_as(payer_node_id, "Payer"));
+
+	// A stranger opens a channel, the service accepts it, and no funding ever comes.
+	client_node.inner.node.create_channel(service_node_id, 100_000, 0, 42, None, None).unwrap();
+	let open = lightning::get_event_msg!(
+		client_node.inner,
+		MessageSendEvent::SendOpenChannel,
+		service_node_id
+	);
+	handle_and_accept_open_channel(&service_node.inner, client_node_id, &open);
+	assert_eq!(service_node.inner.node.list_channels().len(), 1, "the unfunded channel is listed");
+	// It counts as a client with no channel, so the full cap refuses it.
+	assert!(
+		!register_as(client_node_id, "Stranger"),
+		"a stranger with an unfunded channel was accepted over the cap"
+	);
+	service_node.inner.node.peer_disconnected(client_node_id);
+	client_node.inner.node.peer_disconnected(service_node_id);
+
+	// Nothing of it was stored: another client with no channel is still refused, and so is the
+	// stranger, back with no channel at all.
+	let other =
+		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[7; 32]).unwrap());
+	assert!(!register_as(other, "Other"));
+	assert!(!register_as(client_node_id, "Stranger"), "the stranger's webhook was stored");
+	let _ = service_node.inner.node.get_and_clear_pending_msg_events();
+	let _ = client_node.inner.node.get_and_clear_pending_msg_events();
+	let _ = service_node.inner.node.get_and_clear_pending_events();
+	let _ = client_node.inner.node.get_and_clear_pending_events();
+}
+
 #[test]
 fn lsps2_state_does_not_change_lsps5_acceptance() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);

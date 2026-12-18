@@ -81,8 +81,8 @@ impl_writeable_tlv_based!(Webhook, {
 pub struct LSPS5ServiceConfig {
 	/// Maximum number of webhooks allowed per client.
 	pub max_webhooks_per_client: u32,
-	/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no channel at all whose
-	/// webhooks are kept ([`DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL`]).
+	/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no funded, ready or confirmed
+	/// channel whose webhooks are kept ([`DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL`]).
 	pub max_clients_without_channel: usize,
 }
 
@@ -94,9 +94,11 @@ pub const DEFAULT_MAX_WEBHOOKS_PER_CLIENT: u32 = 10;
 /// at most this many clients times `max_webhooks_per_client` webhooks, each pruned after
 /// [`MIN_WEBHOOK_RETENTION_DAYS`] unused. A new client with no channel over the cap is refused with
 /// `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks", stretched from the client's
-/// own count to a service-wide limit (a divergence, bitcoin-wallet `docs/specs.md`). A client with
-/// any channel with us (in any state, connected or not), or one already stored, is never refused by
-/// it, and a stored client with any channel isn't counted. Same shape as LSPS1/LSPS2's
+/// own count to a service-wide limit (a divergence, bitcoin-wallet `docs/specs.md`). "A channel"
+/// means a funded channel with us that is ready or confirmed, online or not (see
+/// `clients_with_channel`): a client with one is neither counted nor refused. A client already
+/// stored is not refused while its webhooks are stored (it may re-register or update them); once
+/// they are pruned and its state removed, it is a new client again. Same shape as LSPS1/LSPS2's
 /// `MAX_TOTAL_PEERS`.
 pub const DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL: usize = 10_000;
 /// Shortest time between two webhook notifications to the same client.
@@ -288,12 +290,19 @@ where
 		let mut need_persist = Vec::new();
 
 		self.check_prune_stale_webhooks(&mut self.per_peer_state.write().unwrap());
+		// Blocknil patch (#563, re-checks G2, G3): one channel set for the whole pass, built before
+		// the lock, instead of `list_channels()` once per stored client (10,000 clients and 40
+		// channels took 155 ms under the lock). The same rule as the cap (`clients_with_channel`),
+		// where upstream used `is_usable`: an empty state is kept for a client with a funded channel
+		// while it is offline too. The removal below re-checks `is_prunable` under the write lock; a
+		// channel funded after this set was built only means an empty state is removed a pass early.
+		let with_channel = self.clients_with_channel();
 		{
 			let outer_state_lock = self.per_peer_state.read().unwrap();
 
 			for (client_id, peer_state) in outer_state_lock.iter() {
 				let is_prunable = peer_state.is_prunable();
-				let has_open_channel = self.client_has_open_channel(client_id);
+				let has_open_channel = with_channel.contains(client_id);
 				if is_prunable && !has_open_channel {
 					need_remove.push(*client_id);
 				} else if peer_state.needs_persist {
@@ -326,7 +335,7 @@ where
 				let mut per_peer_state = self.per_peer_state.write().unwrap();
 				if let Entry::Occupied(mut entry) = per_peer_state.entry(client_id) {
 					let state = entry.get_mut();
-					if state.is_prunable() && !self.client_has_open_channel(&client_id) {
+					if state.is_prunable() && !with_channel.contains(&client_id) {
 						removed_state = Some(entry.remove());
 						let key = client_id.to_string();
 						future_opt = Some(self.kv_store.remove(
@@ -395,14 +404,13 @@ where
 		let mut outer_state_lock = self.per_peer_state.write().unwrap();
 
 		// Blocknil patch (#563, B1): a new client with no channel is stored only under the cap. A
-		// client counts as having a channel if it has any channel with us, ready or not, connected or
-		// not (`clients_with_any_channel`): `is_usable` is false while the peer is offline, so a
-		// customer whose phone is asleep would otherwise count against the cap.
+		// client counts as having a channel if it has a funded channel with us that is ready or
+		// confirmed, online or not (`clients_with_channel` says why that rule).
 		if !outer_state_lock.contains_key(&counterparty_node_id) {
-			let with_channel = self.clients_with_any_channel();
+			let with_channel = self.clients_with_channel();
 			let without_channel =
 				outer_state_lock.keys().filter(|id| !with_channel.contains(*id)).count();
-			// A client with a channel is never refused, whatever the count.
+			// A client with a channel is not refused, whatever the count.
 			if !with_channel.contains(&counterparty_node_id)
 				&& without_channel >= self.config.max_clients_without_channel
 			{
@@ -731,23 +739,26 @@ where
 			.map_err(|_| LSPS5ProtocolError::UnknownError)
 	}
 
-	/// Blocknil patch (#563, B1, re-check F1): every peer with a channel with us, whatever its state
-	/// (not only `is_usable`, which needs the peer connected).
-	fn clients_with_any_channel(&self) -> HashSet<PublicKey> {
+	/// Blocknil patch (#563, B1, re-checks F1 and G1): every peer with a funded channel with us that
+	/// is ready or confirmed (`is_channel_ready || short_channel_id.is_some()`), online or not.
+	/// - Not `is_usable`: it is false while the peer is offline, so a customer whose phone is asleep
+	///   would count as having no channel (F1).
+	/// - Not every channel in `list_channels()`: that includes an inbound channel we accepted but
+	///   that was never funded, which anyone can open with a throwaway key (we accept one anchor
+	///   channel per peer), register, and disconnect, never to be counted or refused (G1).
+	/// `is_channel_ready` covers a 0-conf JIT channel, offline or not; `short_channel_id` a confirmed
+	/// channel that is closing.
+	///
+	/// Built once per call: `list_channels()` walks every channel, so callers check membership in this
+	/// set rather than calling it per client (G2).
+	fn clients_with_channel(&self) -> HashSet<PublicKey> {
 		self.channel_manager
 			.get_cm()
 			.list_channels()
 			.iter()
+			.filter(|c| c.is_channel_ready || c.short_channel_id.is_some())
 			.map(|c| c.counterparty.node_id)
 			.collect()
-	}
-
-	fn client_has_open_channel(&self, client_id: &PublicKey) -> bool {
-		self.channel_manager
-			.get_cm()
-			.list_channels()
-			.iter()
-			.any(|c| c.is_usable && c.counterparty.node_id == *client_id)
 	}
 
 	pub(crate) fn peer_connected(&self, counterparty_node_id: &PublicKey) {
