@@ -48,8 +48,8 @@ use super::msgs::{
 };
 
 /// How long a webhook is kept after it was last used (registered again or notified), whether the
-/// client has a channel or not (`PeerState::prune_stale_webhooks`). bLIP-55 asks for at least 7 days
-/// for a client with no channel.
+/// client has a channel or not (`PeerState::prune_stale_webhooks`). bLIP-55 asks for at least 7
+/// days for a client with no channel.
 pub const MIN_WEBHOOK_RETENTION_DAYS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Interval for pruning stale webhooks.
 pub const PRUNE_STALE_WEBHOOKS_INTERVAL_DAYS: Duration = Duration::from_secs(24 * 60 * 60);
@@ -88,19 +88,18 @@ pub struct LSPS5ServiceConfig {
 
 /// Default maximum number of webhooks allowed per client.
 pub const DEFAULT_MAX_WEBHOOKS_PER_CLIENT: u32 = 10;
-/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no open channel the service keeps
-/// webhooks for. Since #563 any node id may register without a channel (bLIP-55 has no
-/// prior-activity rule), so this is what bounds the state a stranger can make us store and persist:
-/// at most this many clients times `max_webhooks_per_client` webhooks, each pruned after
-/// [`MIN_WEBHOOK_RETENTION_DAYS`] unused. A new client with no channel over the cap is refused with
-/// `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks", stretched from the client's
-/// own count to a service-wide limit (a divergence, approved by Esra 2026-12-18, "2 approve 503";
-/// bitcoin-wallet `docs/specs.md`). "A channel"
-/// means a funded channel with us that is ready or confirmed, online or not (see
-/// `clients_with_channel`): a client with one is neither counted nor refused. A client already
-/// stored is not refused while its webhooks are stored (it may re-register or update them); once
-/// they are pruned and its state removed, it is a new client again. Same shape as LSPS1/LSPS2's
-/// `MAX_TOTAL_PEERS`.
+/// Blocknil patch (bitcoin-wallet#563, B1): the most clients with no funded, ready or confirmed
+/// channel the service keeps webhooks for. Since #563 any node id may register without a channel
+/// (bLIP-55 has no prior-activity rule), so this is what bounds the state a stranger can make us
+/// store and persist: at most this many clients times `max_webhooks_per_client` webhooks, each
+/// pruned after [`MIN_WEBHOOK_RETENTION_DAYS`] unused. A new client with no channel over the cap
+/// is refused with `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks", stretched
+/// from the client's own count to a service-wide limit (a divergence, approved by Esra 2026-12-18,
+/// "2 approve 503"; bitcoin-wallet `docs/specs.md`). "A channel" means a funded channel with us
+/// that is ready or confirmed, online or not (see `clients_with_channel`): a client with one is
+/// neither counted nor refused. A client already stored is not refused while its webhooks are
+/// stored (it may re-register or update them); once they are pruned and its state removed, it is a
+/// new client again. Same shape as LSPS1/LSPS2's `MAX_TOTAL_PEERS`.
 pub const DEFAULT_MAX_CLIENTS_WITHOUT_CHANNEL: usize = 10_000;
 /// Shortest time between two webhook notifications to the same client.
 ///
