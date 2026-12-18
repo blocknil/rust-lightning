@@ -316,6 +316,35 @@ mod tests {
 		}
 	}
 
+	/// The length of a JSON array, as `getrawmempool` (non-verbose) returns its txids.
+	struct ArrayLength(usize);
+
+	impl TryInto<ArrayLength> for JsonResponse {
+		type Error = &'static str;
+
+		fn try_into(self) -> Result<ArrayLength, &'static str> {
+			self.0.as_array().map(|txids| ArrayLength(txids.len())).ok_or("not an array")
+		}
+	}
+
+	/// Blocknil patch (Fix #567): a `getrawmempool` answer over the old 8 MB body cap is read.
+	/// 130,000 txids are about 8.7 MB of JSON (67 bytes each); ln-mainnet's mempool held 121,689
+	/// when the cap first failed every poll with `BodyOverflow`.
+	#[tokio::test]
+	async fn call_method_returning_mempool_over_old_body_cap() {
+		const TXIDS: usize = 130_000;
+		let txids: Vec<String> = (0..TXIDS).map(|i| format!("{:064x}", i)).collect();
+		let response = serde_json::json!({ "result": txids, "error": null, "id": "0" });
+		assert!(response.to_string().len() > 2 * 4_000_000 + 32_000);
+		let server = HttpServer::responding_with_ok(MessageBody::Content(response));
+		let client = RpcClient::new(CREDENTIALS, server.endpoint());
+
+		match client.call_method::<ArrayLength>("getrawmempool", &[]).await {
+			Err(e) => panic!("Unexpected error: {:?}", e),
+			Ok(ArrayLength(len)) => assert_eq!(len, TXIDS),
+		}
+	}
+
 	#[tokio::test]
 	async fn fails_to_fetch_spent_utxo() {
 		let response = serde_json::json!({ "result": null });
