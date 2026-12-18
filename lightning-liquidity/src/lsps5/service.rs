@@ -94,7 +94,8 @@ pub const DEFAULT_MAX_WEBHOOKS_PER_CLIENT: u32 = 10;
 /// at most this many clients times `max_webhooks_per_client` webhooks, each pruned after
 /// [`MIN_WEBHOOK_RETENTION_DAYS`] unused. A new client with no channel over the cap is refused with
 /// `TooManyWebhooks` (503), bLIP-55's own code for "no more webhooks", stretched from the client's
-/// own count to a service-wide limit (a divergence, bitcoin-wallet `docs/specs.md`). "A channel"
+/// own count to a service-wide limit (a divergence, approved by Esra 2026-12-18, "2 approve 503";
+/// bitcoin-wallet `docs/specs.md`). "A channel"
 /// means a funded channel with us that is ready or confirmed, online or not (see
 /// `clients_with_channel`): a client with one is neither counted nor refused. A client already
 /// stored is not refused while its webhooks are stored (it may re-register or update them); once
@@ -414,6 +415,8 @@ where
 			if !with_channel.contains(&counterparty_node_id)
 				&& without_channel >= self.config.max_clients_without_channel
 			{
+				// 503 for a service-wide limit: a divergence from bLIP-55 (which ties it to the
+				// client's own count), approved by Esra 2026-12-18 ("2 approve 503").
 				let error = LSPS5ProtocolError::TooManyWebhooks;
 				let msg = LSPS5Message::Response(
 					request_id,
