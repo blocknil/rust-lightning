@@ -116,20 +116,6 @@ where
 		&self.config
 	}
 
-	/// Returns whether the peer currently has any active LSPS1 order flows.
-	///
-	/// An order is considered active only after we have validated the client's
-	/// `CreateOrder` request and replied with a `CreateOrder` response containing
-	/// an `order_id`.
-	/// Pending requests that are still awaiting our response are deliberately NOT counted.
-	pub(crate) fn has_active_orders(&self, counterparty_node_id: &PublicKey) -> bool {
-		let outer_state_lock = self.per_peer_state.read().unwrap();
-		outer_state_lock.get(counterparty_node_id).is_some_and(|inner| {
-			let peer_state = inner.lock().unwrap();
-			peer_state.has_active_orders()
-		})
-	}
-
 	pub(crate) fn peer_disconnected(&self, counterparty_node_id: PublicKey) {
 		let outer_state_lock = self.per_peer_state.read().unwrap();
 		if let Some(inner_state_lock) = outer_state_lock.get(&counterparty_node_id) {

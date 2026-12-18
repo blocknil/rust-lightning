@@ -88,50 +88,20 @@ pub(crate) fn lsps5_test_setup<'a, 'b, 'c>(
 	lsps5_test_setup_with_kv_stores(nodes, time_provider, service_kv_store, client_kv_store)
 }
 
-fn assert_lsps5_reject(
-	service_node: &LiquidityNode<'_, '_, '_>, client_node: &LiquidityNode<'_, '_, '_>,
-) {
-	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
-	let service_node_id = service_node.inner.node.get_our_node_id();
-	let client_node_id = client_node.inner.node.get_our_node_id();
-
-	let _ = client_handler
-		.set_webhook(service_node_id, "App".to_string(), "https://example.org/webhook".to_string())
-		.expect("Request should send");
-	let request = get_lsps_message!(client_node, service_node_id);
-
-	let service_result =
-		service_node.liquidity_manager.handle_custom_message(request, client_node_id);
-	assert!(service_result.is_err(), "Service should reject request without prior interaction");
-
-	let req = get_lsps_message!(service_node, client_node_id);
-	client_node.liquidity_manager.handle_custom_message(req, service_node_id).unwrap();
-	let event = client_node.liquidity_manager.next_event().unwrap();
-	match event {
-		LiquidityEvent::LSPS5Client(LSPS5ClientEvent::WebhookRegistrationFailed {
-			error, ..
-		}) => {
-			let error_to_check = LSPS5ProtocolError::NoPriorActivityError;
-			assert_eq!(error, error_to_check.into());
-		},
-		_ => panic!("Expected WebhookRegistrationFailed event, got {:?}", event),
-	}
-}
-
 fn assert_lsps5_accept(
-	service_node: &LiquidityNode<'_, '_, '_>, client_node: &LiquidityNode<'_, '_, '_>,
+	service_node: &LiquidityNode<'_, '_, '_>, client_node: &LiquidityNode<'_, '_, '_>, app: &str,
 ) {
 	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
 	let service_node_id = service_node.inner.node.get_our_node_id();
 	let client_node_id = client_node.inner.node.get_our_node_id();
 
 	let _ = client_handler
-		.set_webhook(service_node_id, "App".to_string(), "https://example.org/webhook".to_string())
+		.set_webhook(service_node_id, app.to_string(), "https://example.org/webhook".to_string())
 		.expect("Request should send");
 	let request = get_lsps_message!(client_node, service_node_id);
 
 	let result = service_node.liquidity_manager.handle_custom_message(request, client_node_id);
-	assert!(result.is_ok(), "Service should accept request after prior interaction");
+	assert!(result.is_ok(), "Service should accept the request: {:?}", result);
 	let _ = service_node.liquidity_manager.next_event().unwrap();
 	let response = get_lsps_message!(service_node, client_node_id);
 	client_node
@@ -1496,8 +1466,14 @@ fn webhook_update_affects_future_notifications() {
 	}
 }
 
+// Blocknil patch (bitcoin-wallet#563): upstream refused `set_webhook` with
+// `NoPriorActivityError` (1003) from a client with no channel and no LSPS1/LSPS2 state.
+// bLIP-55 has no such condition, so the service now accepts it. These tests replace
+// upstream's `dos_protection` and `lsps2_state_allows_lsps5_request`, which asserted the
+// refusal. The service's own bounds stay and are checked here without a channel: the
+// per-client webhook cap and the 7-day pruning.
 #[test]
-fn dos_protection() {
+fn a_client_with_no_channel_can_register_a_webhook() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -1507,27 +1483,63 @@ fn dos_protection() {
 	let client_node_id = client_node.inner.node.get_our_node_id();
 	let service_node_id = service_node.inner.node.get_our_node_id();
 
-	// no channel is open so far -> should reject
-	assert_lsps5_reject(&service_node, &client_node);
+	// No channel and no LSPS1/LSPS2 state: accepted.
+	assert!(service_node.inner.node.list_channels().is_empty());
+	assert_lsps5_accept(&service_node, &client_node, "App 0");
 
+	// Accepted while a channel is open, and again once it is closed.
 	let (_, _, _, channel_id, funding_tx) =
 		create_chan_between_nodes(&service_node.inner, &client_node.inner);
-
-	// now that a channel is open, should accept
-	assert_lsps5_accept(&service_node, &client_node);
+	assert_lsps5_accept(&service_node, &client_node, "App 1");
 
 	close_channel(&service_node.inner, &client_node.inner, &channel_id, funding_tx, true);
 	let node_a_reason = ClosureReason::CounterpartyInitiatedCooperativeClosure;
 	check_closed_event(&service_node.inner, 1, node_a_reason, &[client_node_id], 100000);
 	let node_b_reason = ClosureReason::LocallyInitiatedCooperativeClosure;
 	check_closed_event(&client_node.inner, 1, node_b_reason, &[service_node_id], 100000);
-
-	// channel is now closed again -> should reject
-	assert_lsps5_reject(&service_node, &client_node);
+	assert_lsps5_accept(&service_node, &client_node, "App 2");
 }
 
 #[test]
-fn lsps2_state_allows_lsps5_request() {
+fn the_webhook_cap_holds_for_a_client_with_no_channel() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, _) = lsps5_test_setup(nodes, Arc::new(DefaultTimeProvider));
+	let LSPSNodes { service_node, client_node } = lsps_nodes;
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let service_node_id = service_node.inner.node.get_our_node_id();
+
+	for i in 0..DEFAULT_MAX_WEBHOOKS_PER_CLIENT {
+		assert_lsps5_accept(&service_node, &client_node, &format!("App {}", i));
+	}
+
+	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
+	let _ = client_handler
+		.set_webhook(
+			service_node_id,
+			"One too many".to_string(),
+			"https://example.org/webhook".to_string(),
+		)
+		.expect("Request should send");
+	let request = get_lsps_message!(client_node, service_node_id);
+	let result = service_node.liquidity_manager.handle_custom_message(request, client_node_id);
+	assert!(result.is_err(), "Service should refuse a webhook over the cap");
+	let response = get_lsps_message!(service_node, client_node_id);
+	client_node.liquidity_manager.handle_custom_message(response, service_node_id).unwrap();
+	match client_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS5Client(LSPS5ClientEvent::WebhookRegistrationFailed {
+			error, ..
+		}) => {
+			assert_eq!(error, LSPS5ProtocolError::TooManyWebhooks.into());
+		},
+		event => panic!("Expected WebhookRegistrationFailed event, got {:?}", event),
+	}
+}
+
+#[test]
+fn lsps2_state_does_not_change_lsps5_acceptance() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -1535,11 +1547,63 @@ fn lsps2_state_allows_lsps5_request() {
 
 	let (lsps_nodes, _) = lsps5_lsps2_test_setup(nodes, Arc::new(DefaultTimeProvider));
 
-	assert_lsps5_reject(&lsps_nodes.service_node, &lsps_nodes.client_node);
+	assert_lsps5_accept(&lsps_nodes.service_node, &lsps_nodes.client_node, "Before");
 
 	establish_lsps2_prior_interaction(&lsps_nodes);
 
-	assert_lsps5_accept(&lsps_nodes.service_node, &lsps_nodes.client_node);
+	assert_lsps5_accept(&lsps_nodes.service_node, &lsps_nodes.client_node, "After");
+}
+
+#[test]
+fn a_webhook_with_no_channel_is_pruned_after_the_retention_period() {
+	let mock_time_provider = Arc::new(MockTimeProvider::new(1000));
+	let time_provider = Arc::<MockTimeProvider>::clone(&mock_time_provider);
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, _) = lsps5_test_setup(nodes, time_provider);
+	let LSPSNodes { service_node, client_node } = lsps_nodes;
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
+
+	assert_lsps5_accept(&service_node, &client_node, "Kept");
+
+	let list = |expected: Vec<LSPS5AppName>| {
+		let _ = client_handler.list_webhooks(service_node_id);
+		let req = get_lsps_message!(client_node, service_node_id);
+		service_node.liquidity_manager.handle_custom_message(req, client_node_id).unwrap();
+		let resp = get_lsps_message!(service_node, client_node_id);
+		client_node.liquidity_manager.handle_custom_message(resp, service_node_id).unwrap();
+		match client_node.liquidity_manager.next_event().unwrap() {
+			LiquidityEvent::LSPS5Client(LSPS5ClientEvent::WebhooksListed { app_names, .. }) => {
+				assert_eq!(app_names, expected)
+			},
+			event => panic!("Expected WebhooksListed, got {:?}", event),
+		}
+	};
+	let reconnect = || {
+		service_node.liquidity_manager.peer_disconnected(client_node_id);
+		let init_msg = Init {
+			features: lightning_types::features::InitFeatures::empty(),
+			remote_network_address: None,
+			option_will_fund: Default::default(),
+			networks: None,
+		};
+		service_node.liquidity_manager.peer_connected(client_node_id, &init_msg, false).unwrap();
+	};
+	let kept = LSPS5AppName::from_string("Kept".to_string()).unwrap();
+
+	// Kept for the whole retention period (bLIP-55: "at least 7 days")...
+	mock_time_provider.advance_time(MIN_WEBHOOK_RETENTION_DAYS.as_secs() - 60);
+	reconnect();
+	list(vec![kept]);
+
+	// ...and pruned once it has passed.
+	mock_time_provider.advance_time(PRUNE_STALE_WEBHOOKS_INTERVAL_DAYS.as_secs() + 60);
+	reconnect();
+	list(vec![]);
 }
 
 #[test]

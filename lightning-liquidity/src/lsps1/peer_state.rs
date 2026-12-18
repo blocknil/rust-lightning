@@ -364,10 +364,6 @@ impl PeerState {
 		self.pending_requests.remove(request_id).ok_or(PeerStateError::UnknownRequestId)
 	}
 
-	pub(super) fn has_active_orders(&self) -> bool {
-		!self.outbound_channels_by_order_id.is_empty()
-	}
-
 	pub(super) fn needs_persist(&self) -> bool {
 		self.needs_persist
 	}

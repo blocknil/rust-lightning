@@ -804,25 +804,16 @@ where
 			LSPSMessage::LSPS5(msg @ LSPS5Message::Request(..)) => {
 				match &self.lsps5_service_handler {
 					Some(lsps5_service_handler) => {
-						if let LSPS5Message::Request(ref req_id, ref req) = msg {
-							if req.is_state_allocating() {
-								let lsps2_has_active_requests = self
-									.lsps2_service_handler
-									.as_ref()
-									.is_some_and(|h| h.has_active_requests(sender_node_id));
-								let lsps1_has_active_orders = self
-									.lsps1_service_handler
-									.as_ref()
-									.is_some_and(|h| h.has_active_orders(sender_node_id));
-								lsps5_service_handler.enforce_prior_activity_or_reject(
-									sender_node_id,
-									lsps2_has_active_requests,
-									lsps1_has_active_orders,
-									req_id.clone(),
-								)?
-							}
-						}
-
+						// Blocknil patch (bitcoin-wallet#563): no prior-activity check. Upstream
+						// refuses `lsps5.set_webhook` with `NoPriorActivityError` (1003) from a
+						// client with no usable channel and no live LSPS1/LSPS2 request. bLIP-55
+						// defines no such condition: an LSP keeps a client's webhooks for at least
+						// 7 days when it has no channel with it. So a wallet with no channel yet
+						// could never register, and nothing could wake it for a payment to its
+						// offer. The service's own bounds stay: at most `max_webhooks_per_client`
+						// per client (`TooManyWebhooks`), a webhook not used for
+						// `MIN_WEBHOOK_RETENTION_DAYS` is pruned, and the state of a client with
+						// no webhook and no open channel is removed.
 						lsps5_service_handler.handle_message(msg, sender_node_id)?;
 					},
 					None => {
