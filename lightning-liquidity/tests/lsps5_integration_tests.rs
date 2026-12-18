@@ -12,7 +12,7 @@ use lightning::events::ClosureReason;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::functional_test_utils::{
 	check_closed_event, close_channel, create_chan_between_nodes, create_chanmon_cfgs,
-	create_network, create_node_cfgs, create_node_chanmgrs, Node,
+	create_network, create_node_cfgs, create_node_chanmgrs, open_zero_conf_channel, Node,
 };
 use lightning::ln::msgs::{BaseMessageHandler, Init};
 use lightning::ln::peer_handler::CustomMessageHandler;
@@ -1744,6 +1744,165 @@ fn an_unfunded_inbound_channel_does_not_exempt_a_client_from_the_cap() {
 	let _ = client_node.inner.node.get_and_clear_pending_msg_events();
 	let _ = service_node.inner.node.get_and_clear_pending_events();
 	let _ = client_node.inner.node.get_and_clear_pending_events();
+}
+
+/// Cap tests below: a service with room for one client with no channel, the client handler, and a
+/// way to send the client's request as any node id.
+fn capped_at_one<'a, 'b, 'c>(nodes: Vec<Node<'a, 'b, 'c>>) -> LSPSNodesWithPayer<'a, 'b, 'c> {
+	let mut lsps5_service_config = LSPS5ServiceConfig::default();
+	lsps5_service_config.max_clients_without_channel = 1;
+	let service_config = LiquidityServiceConfig {
+		lsps1_service_config: None,
+		lsps2_service_config: None,
+		lsps5_service_config: Some(lsps5_service_config),
+		advertise_service: true,
+	};
+	let client_config = LiquidityClientConfig {
+		lsps1_client_config: None,
+		lsps2_client_config: None,
+		lsps5_client_config: Some(LSPS5ClientConfig::default()),
+	};
+	create_service_client_and_payer_nodes(
+		nodes,
+		service_config,
+		client_config,
+		Arc::new(DefaultTimeProvider),
+	)
+}
+
+fn register_as(nodes: &LSPSNodesWithPayer, who: bitcoin::secp256k1::PublicKey, app: &str) -> bool {
+	let service_node_id = nodes.service_node.inner.node.get_our_node_id();
+	let client_handler = nodes.client_node.liquidity_manager.lsps5_client_handler().unwrap();
+	let _ = client_handler
+		.set_webhook(service_node_id, app.to_string(), "https://example.org/webhook".to_string())
+		.expect("Request should send");
+	let request = get_lsps_message!(nodes.client_node, service_node_id);
+	let accepted = nodes.service_node.liquidity_manager.handle_custom_message(request, who).is_ok();
+	while nodes.service_node.liquidity_manager.next_event().is_some() {}
+	accepted
+}
+
+/// #563 third re-check, M10: the provider's JIT channel is 0-conf. Until it confirms it has no
+/// short channel id, but it is ready, so its client has a channel and isn't refused by a full cap.
+#[test]
+fn a_client_with_a_zero_conf_channel_is_exempt_from_the_cap() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let lsps = capped_at_one(nodes);
+	let client_node_id = lsps.client_node.inner.node.get_our_node_id();
+	let payer_node_id = lsps.payer_node.node.get_our_node_id();
+
+	// The cap is full.
+	assert!(register_as(&lsps, payer_node_id, "Payer"));
+
+	// The service opens a 0-conf channel to the client, as the provider's JIT channel is.
+	open_zero_conf_channel(&lsps.service_node.inner, &lsps.client_node.inner, None);
+	let channels = lsps.service_node.inner.node.list_channels();
+	assert_eq!(channels.len(), 1);
+	assert!(channels[0].is_channel_ready, "the test needs a ready channel");
+	assert!(channels[0].short_channel_id.is_none(), "the test needs an unconfirmed channel");
+
+	assert!(
+		register_as(&lsps, client_node_id, "Customer"),
+		"a client with a 0-conf channel was refused by the cap"
+	);
+}
+
+/// #563 third re-check, M9: a confirmed channel that is closing is no longer ready, but has its
+/// short channel id; its client still has a channel and isn't refused by a full cap.
+#[test]
+fn a_client_with_a_closing_channel_is_exempt_from_the_cap() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let lsps = capped_at_one(nodes);
+	let client_node_id = lsps.client_node.inner.node.get_our_node_id();
+	let payer_node_id = lsps.payer_node.node.get_our_node_id();
+
+	assert!(register_as(&lsps, payer_node_id, "Payer"));
+
+	// A confirmed channel; the service starts a close and the client never answers.
+	let (_, _, _, channel_id, _) =
+		create_chan_between_nodes(&lsps.service_node.inner, &lsps.client_node.inner);
+	lsps.service_node.inner.node.close_channel(&channel_id, &client_node_id).unwrap();
+	let channels = lsps.service_node.inner.node.list_channels();
+	assert_eq!(channels.len(), 1);
+	assert!(!channels[0].is_channel_ready, "the test needs a closing channel");
+	assert!(channels[0].short_channel_id.is_some(), "the test needs a confirmed channel");
+
+	assert!(
+		register_as(&lsps, client_node_id, "Customer"),
+		"a client with a closing channel was refused by the cap"
+	);
+	let _ = lsps.service_node.inner.node.get_and_clear_pending_msg_events();
+}
+
+/// #563 third re-check, M11: at persist, a client with a channel keeps its state with no webhooks
+/// left, offline too (the persist pass uses the cap's rule, not `is_usable`).
+#[test]
+fn an_offline_client_with_a_channel_keeps_its_empty_state_at_persist() {
+	use lightning::util::persist::KVStoreSync;
+	use lightning_liquidity::persist::{
+		LIQUIDITY_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+		LSPS5_SERVICE_PERSISTENCE_SECONDARY_NAMESPACE,
+	};
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let service_kv_store = Arc::new(TestStore::new(false));
+	let service_config = LiquidityServiceConfig {
+		lsps1_service_config: None,
+		lsps2_service_config: None,
+		lsps5_service_config: Some(LSPS5ServiceConfig::default()),
+		advertise_service: true,
+	};
+	let client_config = LiquidityClientConfig {
+		lsps1_client_config: None,
+		lsps2_client_config: None,
+		lsps5_client_config: Some(LSPS5ClientConfig::default()),
+	};
+	let LSPSNodes { service_node, client_node } = create_service_and_client_nodes_with_kv_stores(
+		nodes,
+		service_config,
+		client_config,
+		Arc::new(DefaultTimeProvider),
+		Arc::clone(&service_kv_store),
+		Arc::new(TestStore::new(false)),
+	);
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let client_handler = client_node.liquidity_manager.lsps5_client_handler().unwrap();
+	let stored = || {
+		KVStoreSync::list(
+			&*service_kv_store,
+			LIQUIDITY_MANAGER_PERSISTENCE_PRIMARY_NAMESPACE,
+			LSPS5_SERVICE_PERSISTENCE_SECONDARY_NAMESPACE,
+		)
+		.unwrap()
+	};
+
+	create_chan_between_nodes(&service_node.inner, &client_node.inner);
+	assert_lsps5_accept(&service_node, &client_node, "App");
+	service_node.liquidity_manager.persist().unwrap();
+	assert_eq!(stored(), vec![client_node_id.to_string()]);
+
+	// The client removes its only webhook and goes offline.
+	client_handler.remove_webhook(service_node_id, "App".to_string()).unwrap();
+	let request = get_lsps_message!(client_node, service_node_id);
+	service_node.liquidity_manager.handle_custom_message(request, client_node_id).unwrap();
+	service_node.inner.node.peer_disconnected(client_node_id);
+	client_node.inner.node.peer_disconnected(service_node_id);
+
+	service_node.liquidity_manager.persist().unwrap();
+	assert_eq!(
+		stored(),
+		vec![client_node_id.to_string()],
+		"the empty state of a client with a channel was removed"
+	);
 }
 
 #[test]
