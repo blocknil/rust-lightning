@@ -45,9 +45,16 @@ impl ToParseErrorMessage for String {
 /// (e.g. RPis with SSDs over USB).
 const TCP_STREAM_RESPONSE_TIMEOUT: u64 = 300;
 
-/// Maximum HTTP message body size in bytes. Enough for a hex-encoded block in JSON format and any
-/// overhead for HTTP chunked transfer encoding.
-const MAX_HTTP_MESSAGE_BODY_SIZE: usize = 2 * 4_000_000 + 32_000;
+/// Maximum HTTP message body size in bytes. Enough for a hex-encoded block in JSON format and for
+/// the txid list of a full default-size mempool.
+///
+/// Blocknil patch (Fix #567): was `2 * 4_000_000 + 32_000` (about 8 MB, a hex-encoded block),
+/// which a non-verbose `getrawmempool` answer passes at about 120,000 transactions (67 bytes of
+/// JSON per txid), so every mempool poll failed with `BodyOverflow` once a mainnet mempool grew
+/// that large. A default mempool (`-maxmempool=300`, in MB of memory) seen at about 337 bytes per
+/// transaction holds about 890,000 of them, about 60 MB of txids; 128 MiB leaves room for smaller
+/// transactions. The body is read as it arrives, so the cap costs no memory until it is used.
+const MAX_HTTP_MESSAGE_BODY_SIZE: usize = 128 * 1024 * 1024;
 
 /// Error type for HTTP client operations.
 #[derive(Debug)]
