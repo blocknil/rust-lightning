@@ -267,6 +267,9 @@ mod test {
 	}
 
 	#[tokio::test]
+	// Ignored until bitcoin-wallet#610: it asks the live resolver at 8.8.8.8 (create_resolver) and once
+	// got no proof back (None at the unwrap below), in the fork gate run of 2026-12-11.
+	#[ignore = "bitcoin-wallet#610: live-DNS test, flaky in the fork gate; re-enable when fixed"]
 	async fn resolution_test() {
 		let secp_ctx = Secp256k1::new();
 
