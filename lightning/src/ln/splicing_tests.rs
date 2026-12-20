@@ -20744,11 +20744,13 @@ fn blip36_fee_only_contribution_built_by_name_only() {
 	assert!(inputs.is_empty());
 	assert!(outputs.is_empty());
 
-	// The fee follows the feerate: the initiator's share is estimated at 597 weight units.
+	// The fee follows the feerate: the initiator's share is estimated at 597 weight units (598
+	// without `grind_signatures`).
 	let feerate_1000 = FeeRate::from_sat_per_kwu(1_000);
 	let contribution_1000 = funding_template().fee_only(feerate_1000, FeeRate::MAX).unwrap();
-	assert_eq!(contribution_1000.estimated_fee(), Amount::from_sat(597));
-	assert_eq!(contribution_1000.net_value(), SignedAmount::from_sat(-597));
+	let fee_1000: u64 = if cfg!(feature = "grind_signatures") { 597 } else { 598 };
+	assert_eq!(contribution_1000.estimated_fee(), Amount::from_sat(fee_1000));
+	assert_eq!(contribution_1000.net_value(), SignedAmount::from_sat(-(fee_1000 as i64)));
 
 	// The whole contribution is its fee, so a feerate under the relay floor is refused: at 0 it
 	// would be the zero contribution a peer answers with a disconnect, and under 253 a
@@ -21865,9 +21867,16 @@ fn blip36_floor_feerate() -> FeeRate {
 const BLIP36_FEE_ONLY_SATS: u64 = 152;
 
 /// What the provider pays, as the acceptor of a splice at the floor feerate, for one of its
-/// coins and its change output: 395 weight units.
+/// coins and its change output: 395 weight units with `grind_signatures` (a signature's size is
+/// then known), a little more without, as upstream's no-default-features build estimates it.
 #[cfg(test)]
-const BLIP36_ACCEPTOR_FEE_SATS: u64 = 100;
+const BLIP36_ACCEPTOR_FEE_SATS: u64 = if cfg!(feature = "grind_signatures") { 100 } else { 101 };
+
+/// The initiator's share of a splice's fee at the floor feerate (the common fields, the shared
+/// input and the shared output), which an acceptor doesn't pay: with and without
+/// `grind_signatures`.
+#[cfg(test)]
+const BLIP36_INITIATOR_SHARE_SATS: i64 = if cfg!(feature = "grind_signatures") { 151 } else { 152 };
 
 /// The reserve each side keeps on the channel a fee-only test runs on.
 #[cfg(test)]
@@ -25811,8 +25820,8 @@ fn blip36_accept_refused_for_a_value_outside_the_range_at_the_buyers_feerate() {
 	let contribution = build();
 	assert_eq!(contribution.net_value().to_sat(), value_as_built);
 	// More by the initiator's share of the fee (the common fields, the shared input and the
-	// shared output), which an acceptor doesn't pay: 151 sats here.
-	let value_at_buyers_feerate = value_as_built + 151;
+	// shared output), which an acceptor doesn't pay.
+	let value_at_buyers_feerate = value_as_built + BLIP36_INITIATOR_SHARE_SATS;
 	let reason = format!(
 		"Channel {channel_id} contribution of {value_at_buyers_feerate} sats is outside the rate's range of 10000 to {value_as_built} sats"
 	);
@@ -26184,8 +26193,14 @@ fn blip36_accept_refused_for_a_feerate_above_the_contributions_maximum() {
 	let value = Amount::from_sat(50_000);
 	let contribution =
 		blip36_provider_contribution_up_to(provider, wallet, channel_id, value, floor, floor);
+	// The fees as estimated with `grind_signatures`, and without.
+	let (target_fee, original_fee) = if cfg!(feature = "grind_signatures") {
+		("0.00001000", "0.00000251")
+	} else {
+		("0.00001002", "0.00000252")
+	};
 	let reason = format!(
-		"Channel {channel_id} funding request's feerate (2530) does not suit the contribution: Target feerate 2530 exceeds our maximum 253 and target fee 0.00001000 BTC exceeds original fee estimate 0.00000251 BTC"
+		"Channel {channel_id} funding request's feerate (2530) does not suit the contribution: Target feerate 2530 exceeds our maximum 253 and target fee {target_fee} BTC exceeds original fee estimate {original_fee} BTC"
 	);
 	blip36_assert_accept_refused(
 		provider,
@@ -26217,8 +26232,14 @@ fn blip36_accept_refused_for_a_feerate_the_contributions_change_cannot_pay() {
 	let value = Amount::from_sat(50_000);
 	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, floor);
 	assert_eq!(contribution.max_feerate(), FeeRate::MAX);
+	// The fees as estimated with `grind_signatures`, and without.
+	let (cost, held) = if cfg!(feature = "grind_signatures") {
+		("0.00013713", "0.00009998")
+	} else {
+		("0.00013764", "0.00009999")
+	};
 	let reason = format!(
-		"Channel {channel_id} funding request's feerate (50600) would cost us 0.00013713 BTC in fees, more than the 0.00009998 BTC the contribution holds for them"
+		"Channel {channel_id} funding request's feerate (50600) would cost us {cost} BTC in fees, more than the {held} BTC the contribution holds for them"
 	);
 	blip36_assert_accept_refused(
 		provider,
@@ -26267,8 +26288,14 @@ fn blip36_accept_refused_for_a_zero_buyer_above_the_contributions_maximum() {
 		blip36_zero_buyer_funding_requested_at_feerate(provider, wallet, channel_id, 2);
 	let contribution =
 		blip36_provider_contribution_up_to(provider, wallet, channel_id, value, floor, floor);
+	// The fees as estimated with `grind_signatures`, and without.
+	let (target_fee, original_fee) = if cfg!(feature = "grind_signatures") {
+		("0.00000502", "0.00000251")
+	} else {
+		("0.00000503", "0.00000252")
+	};
 	let reason = format!(
-		"Channel {channel_id} funding request's feerate (506) does not suit the contribution: Target feerate 506 exceeds our maximum 253 and target fee 0.00000502 BTC exceeds original fee estimate 0.00000251 BTC"
+		"Channel {channel_id} funding request's feerate (506) does not suit the contribution: Target feerate 506 exceeds our maximum 253 and target fee {target_fee} BTC exceeds original fee estimate {original_fee} BTC"
 	);
 	blip36_assert_accept_refused(
 		provider,
@@ -26303,8 +26330,14 @@ fn blip36_accept_refused_for_a_zero_buyer_whose_whole_fee_the_change_cannot_pay(
 		blip36_zero_buyer_funding_requested_at_feerate(provider, wallet, channel_id, 100);
 	let contribution = blip36_provider_contribution(provider, wallet, channel_id, value, floor);
 	assert_eq!(contribution.max_feerate(), FeeRate::MAX);
+	// The fees as estimated with `grind_signatures`, and without.
+	let (cost, held) = if cfg!(feature = "grind_signatures") {
+		("0.00021961", "0.00009998")
+	} else {
+		("0.00022011", "0.00009999")
+	};
 	let reason = format!(
-		"Channel {channel_id} funding request's feerate (25300) would cost us 0.00021961 BTC in fees, more than the 0.00009998 BTC the contribution holds for them"
+		"Channel {channel_id} funding request's feerate (25300) would cost us {cost} BTC in fees, more than the {held} BTC the contribution holds for them"
 	);
 	blip36_assert_accept_refused(
 		provider,
@@ -32274,7 +32307,9 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 			let on_new_funding =
 				[provider_claimable + provider_added, wallet_claimable - wallet_fee];
 			assert_eq!(on_old_funding, [59_056, 40_000]);
-			assert_eq!(on_new_funding, [109_058, 39_848]);
+			let provider_new: u64 =
+				if cfg!(feature = "grind_signatures") { 109_058 } else { 109_057 };
+			assert_eq!(on_new_funding, [provider_new, 39_848]);
 			assert_eq!(blip36_claimable_sats(closed), on_new_funding[closer]);
 			assert_eq!(blip36_claimable_sats(aborted), on_old_funding[1 - closer]);
 			// With that block, the monitor of the side that closed asks for the fee of
@@ -32300,7 +32335,10 @@ fn do_blip36_purchase_with_an_invalid_commitment_signed(
 					.filter(|sats| *sats != 330)
 					.collect::<Vec<_>>();
 				pays.sort();
-				assert_eq!(pays, vec![39_848, 109_058]);
+				// The provider's acceptor fee is a sat more without `grind_signatures`.
+				let provider_pays: u64 =
+					if cfg!(feature = "grind_signatures") { 109_058 } else { 109_057 };
+				assert_eq!(pays, vec![39_848, provider_pays]);
 			};
 			let bumped = blip36_monitor_asks_for_a_bump(closed, &channel_id);
 			assert_eq!(spent_by(&bumped), [repeated.clone(), vec![funding_txid]].concat());
@@ -32783,7 +32821,10 @@ fn blip36_g1_seller_record_at_splice_acks_amount() {
 	let as_handed_in = contribution.net_value().to_sat();
 	let splice_ack =
 		blip36_accept_funding_request(provider, wallet, channel_id, request_id, contribution);
-	assert_eq!(splice_ack.funding_contribution_satoshis, as_handed_in + 151);
+	assert_eq!(
+		splice_ack.funding_contribution_satoshis,
+		as_handed_in + BLIP36_INITIATOR_SHARE_SATS
+	);
 	let added = u64::try_from(splice_ack.funding_contribution_satoshis).unwrap();
 	let feerate = splice_init.funding_feerate_per_kw;
 	let seller = blip36_purchase_record(provider, wallet, channel_id).unwrap();
@@ -32956,26 +32997,56 @@ struct Blip36G2Before {
 
 #[cfg(test)]
 const BLIP36_G2_BEFORE_PURCHASE: Blip36G2Before = Blip36G2Before {
-	awaiting_signatures: [
-		"0d439d3de1e9f8c9dbb32e676f9b5ec68f8f12a7dc651a0097b0bd5f62dc2798",
-		"e938c113a8011beb21c11b7c232a00ca2ae0adf49ff134e2d8b77198f5541242",
-	],
-	signed: [
-		"3ab9e7c6f6b823aafc6ebfb1b6130b691283d79b7b57324c099b626cec0adda0",
-		"c55d8d38f5688725978548cc57819add890806870ec217e6ea22f984cc3aaab0",
-	],
+	// The hashes cover the splice's transaction, whose fee differs without `grind_signatures`.
+	awaiting_signatures: if cfg!(feature = "grind_signatures") {
+		[
+			"0d439d3de1e9f8c9dbb32e676f9b5ec68f8f12a7dc651a0097b0bd5f62dc2798",
+			"e938c113a8011beb21c11b7c232a00ca2ae0adf49ff134e2d8b77198f5541242",
+		]
+	} else {
+		[
+			"337593b36a2b76736ad7ee9567b35659c84a2e3833233524107842fa8cff8e7a",
+			"95c0c1709bd6472fcd0d22b5c7959ca8051d5415f61bc9f9cbe93fd61beff6ee",
+		]
+	},
+	signed: if cfg!(feature = "grind_signatures") {
+		[
+			"3ab9e7c6f6b823aafc6ebfb1b6130b691283d79b7b57324c099b626cec0adda0",
+			"c55d8d38f5688725978548cc57819add890806870ec217e6ea22f984cc3aaab0",
+		]
+	} else {
+		[
+			"d866ff8856d6f8d106e95b0af2f12131a60980935fee26865d2f11e47fd06cb0",
+			"26f4845e935e303dcbded11b3323bce31498608a0a7de3a58f58fae18b4ab3b9",
+		]
+	},
 };
 
 #[cfg(test)]
 const BLIP36_G2_BEFORE_SPLICE_IN: Blip36G2Before = Blip36G2Before {
-	awaiting_signatures: [
-		"cd92a8ca136aa42a025ea74326f689404e1f0cacb04a77b6ecadff081fae066a",
-		"1eae2aa6cd54275432fdf8cbd71dafde9f9f43f528608cfb11d6c3e806377315",
-	],
-	signed: [
-		"f268fcbace922835176df1aea37533ffa4a448aff92a01c33aebb27226a07105",
-		"3424201630eae167cea79a7e29958fafa808082d3227f94e4c483ffd387e9c45",
-	],
+	// The hashes cover the splice's transaction, whose fee differs without `grind_signatures`.
+	awaiting_signatures: if cfg!(feature = "grind_signatures") {
+		[
+			"cd92a8ca136aa42a025ea74326f689404e1f0cacb04a77b6ecadff081fae066a",
+			"1eae2aa6cd54275432fdf8cbd71dafde9f9f43f528608cfb11d6c3e806377315",
+		]
+	} else {
+		[
+			"3475a19a6606f7c7be8381b46c8c2bc4b2d92709d579d42a830bc8e222d3bdc1",
+			"c5943d57235dd5ca4befd75f7d16a652ca728133216655bf571fed97baa859e7",
+		]
+	},
+	signed: if cfg!(feature = "grind_signatures") {
+		[
+			"f268fcbace922835176df1aea37533ffa4a448aff92a01c33aebb27226a07105",
+			"3424201630eae167cea79a7e29958fafa808082d3227f94e4c483ffd387e9c45",
+		]
+	} else {
+		[
+			"a3792b063368e02e11796dca63ea96cd4428d8901e9ee826d35b232f1b9fa5f1",
+			"0e1883cfef0f3caa8faee736acad86766ca218e66a37b05b07b3d3d037134116",
+		]
+	},
 };
 
 /// The provider's and the wallet's channel, by [`blip36_g2_channel_hash`].
