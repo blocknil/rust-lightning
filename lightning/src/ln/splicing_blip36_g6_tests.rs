@@ -829,7 +829,9 @@ fn do_blip36_g6_force_close_with_an_htlc_in_flight(
 	let before = before(&nodes, channel_id);
 	let handshake = blip36_g5_purchase_awaiting_signatures(&nodes, channel_id, payment_type);
 	let moves = moves(&handshake, payment_type);
-	assert_eq!((moves.added, moves.share, moves.fee), (50_002, 152, 669));
+	// The provider's acceptor fee is a sat more without `grind_signatures`.
+	let added: u64 = if cfg!(feature = "grind_signatures") { 50_002 } else { 50_001 };
+	assert_eq!((moves.added, moves.share, moves.fee), (added, 152, 669));
 	let signed = blip36_sign_splice_transaction(&nodes[0], &nodes[1], &handshake);
 	let funding_txid = signed.splice_tx.compute_txid();
 	// An HTLC from the wallet, committed on both fundings.
@@ -877,7 +879,9 @@ fn do_blip36_g6_force_close_with_an_htlc_in_flight(
 	let spent = commitment_tx.input[0].previous_output.txid;
 	if splice_confirms {
 		assert_eq!(spent, funding_txid);
-		assert_eq!(pays(&commitment_tx), vec![2_000, 37_179, 109_684]);
+		// The provider's acceptor fee is a sat more without `grind_signatures`.
+		let provider_pays: u64 = if cfg!(feature = "grind_signatures") { 109_684 } else { 109_683 };
+		assert_eq!(pays(&commitment_tx), vec![2_000, 37_179, provider_pays]);
 	} else {
 		assert_eq!(spent, before.funding_txid);
 		assert_eq!(before.provider_claimable, 59_056);
@@ -951,7 +955,9 @@ fn do_blip36_g6_force_close_races_the_splice(closer: Closer, reorg: bool, reload
 		Closer::Provider => (provider, wallet_id),
 	};
 	let (provider_new, wallet_new) = new_claimable(&before, &moves);
-	assert_eq!((wallet_new, provider_new), (39_179, 109_727));
+	// The provider's acceptor fee is a sat more without `grind_signatures`.
+	let provider_expected: u64 = if cfg!(feature = "grind_signatures") { 109_727 } else { 109_726 };
+	assert_eq!((wallet_new, provider_new), (39_179, provider_expected));
 	let on_old = (before.funding_txid, vec![before.wallet_claimable, before.provider_claimable]);
 	assert_eq!(on_old.1, vec![40_000, 59_056]);
 	let on_new = (funding_txid, vec![wallet_new, provider_new]);
