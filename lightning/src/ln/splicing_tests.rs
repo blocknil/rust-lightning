@@ -36230,8 +36230,13 @@ fn do_r2_channel_written_by_r9_while_a_splice_awaits_signatures(r9_layout: bool)
 	nodes[0].node.peer_disconnected(node_id_1);
 	nodes[1].node.peer_disconnected(node_id_0);
 	let mut managers = [nodes[0].node.encode(), nodes[1].node.encode()];
-	let monitors =
-		[get_monitor!(nodes[0], channel_id).encode(), get_monitor!(nodes[1], channel_id).encode()];
+	// Fix (tests, blocknil/infra#345): one statement per monitor. In one array expression
+	// the first monitor's read guard was still held while the second node's ChainMonitor was
+	// locked, which lightning's lock checker (`--features backtrace`) fails: it can't tell two
+	// instances built at the same line apart.
+	let monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+	let monitor_1 = get_monitor!(nodes[1], channel_id).encode();
+	let monitors = [monitor_0, monitor_1];
 	if r9_layout {
 		for manager in managers.iter_mut() {
 			r2_rewrite_as_r9_layout(manager, channel_id);
@@ -36521,10 +36526,11 @@ fn do_r2_a_retry_never_builds_a_transaction_an_aborted_round_built(
 		nodes[0].node.peer_disconnected(node_id_1);
 		nodes[1].node.peer_disconnected(node_id_0);
 		let managers = [nodes[0].node.encode(), nodes[1].node.encode()];
-		let monitors = [
-			get_monitor!(nodes[0], channel_id).encode(),
-			get_monitor!(nodes[1], channel_id).encode(),
-		];
+		// Fix (tests, blocknil/infra#345): one statement per monitor, as in
+		// `do_r2_channel_written_by_r9_while_a_splice_awaits_signatures`.
+		let monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+		let monitor_1 = get_monitor!(nodes[1], channel_id).encode();
+		let monitors = [monitor_0, monitor_1];
 		reload_node!(
 			nodes[0],
 			&managers[0],
@@ -36564,10 +36570,11 @@ fn do_r2_a_retry_never_builds_a_transaction_an_aborted_round_built(
 		nodes[0].node.peer_disconnected(node_id_1);
 		nodes[1].node.peer_disconnected(node_id_0);
 		let managers = [nodes[0].node.encode(), nodes[1].node.encode()];
-		let monitors = [
-			get_monitor!(nodes[0], channel_id).encode(),
-			get_monitor!(nodes[1], channel_id).encode(),
-		];
+		// Fix (tests, blocknil/infra#345): one statement per monitor, as in
+		// `do_r2_channel_written_by_r9_while_a_splice_awaits_signatures`.
+		let monitor_0 = get_monitor!(nodes[0], channel_id).encode();
+		let monitor_1 = get_monitor!(nodes[1], channel_id).encode();
+		let monitors = [monitor_0, monitor_1];
 		reload_node!(
 			nodes[0],
 			&managers[0],
