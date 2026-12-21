@@ -3790,10 +3790,23 @@ fn release_htlc_races_htlc_onion_decode() {
 
 #[test]
 fn release_htlc_lands_during_htlc_onion_decode() {
+	do_release_htlc_lands_during_htlc_onion_decode(false);
+}
+
+#[test]
+fn release_htlc_lands_during_overlapping_htlc_onion_decodes() {
+	do_release_htlc_lands_during_htlc_onion_decode(true);
+}
+
+fn do_release_htlc_lands_during_htlc_onion_decode(overlapping_pass: bool) {
 	// Blocknil patch (bitcoin-wallet#470): as `release_htlc_races_htlc_onion_decode`, but the
 	// release_held_htlc message arrives while the LSP's decode pass has taken the HTLC out of the
 	// decode queue and not yet held it. Before the fix the release found the HTLC nowhere and was
 	// dropped, and the HTLC stayed held until it expired, since nothing sends the release again.
+	//
+	// With `overlapping_pass`, a second decode pass starts and ends inside the first before the
+	// release lands, as two callers of `process_pending_htlc_forwards` can make happen: the end of
+	// the second pass must not drop what the first one still needs.
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
 
@@ -3837,6 +3850,9 @@ fn release_htlc_lands_during_htlc_onion_decode() {
 	// The release lands mid-pass: after the pass took the decode queue, before it decoded the
 	// onion and would have held the HTLC.
 	sender_lsp.node.test_process_pending_update_add_htlcs_with(|| {
+		if overlapping_pass {
+			sender_lsp.node.test_process_pending_update_add_htlcs();
+		}
 		sender_lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
 	});
 
