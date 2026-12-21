@@ -999,10 +999,12 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 					.cloned()
 					.collect::<HashSet<_>>()
 			};
-			// Fix (tests, blocknil/infra#345): one set at a time. Holding `watched_txn` and
-			// `watched_outputs` together took them in the opposite order to
-			// `TestChainSource::remove_watched_txn_and_outputs`, which lightning's lock-order
-			// checker (`--features backtrace`) fails, in every later test of the process.
+			// Fix (tests, blocknil/infra#345): one set at a time. The check held the reloaded
+			// source's `watched_txn` and `watched_outputs` together, then locked
+			// `self.chain_source.watched_txn` while `watched_outputs` was held. Under lightning's
+			// lock-order checker (`--features backtrace`) both chain sources' mutexes count as one
+			// lock per construction line, so that inverted the order the check had just recorded,
+			// and every test reaching this drop failed.
 			{
 				let reloaded_txn = chain_source.watched_txn.unsafe_well_ordered_double_lock_self();
 				for txid in kept_fundings.iter() {
