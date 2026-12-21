@@ -987,13 +987,6 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 					.flat_map(|monitor| monitor.locked_ancestor_funding_txids())
 					.collect()
 			};
-			let reloaded_txn = chain_source.watched_txn.unsafe_well_ordered_double_lock_self();
-			let reloaded_outputs =
-				chain_source.watched_outputs.unsafe_well_ordered_double_lock_self();
-			for txid in kept_fundings.iter() {
-				assert!(reloaded_txn.iter().any(|(t, _)| t == txid));
-				assert!(reloaded_outputs.iter().any(|(outpoint, _)| outpoint.txid == *txid));
-			}
 			let not_kept_txn = |set: &HashSet<(bitcoin::Txid, bitcoin::ScriptBuf)>| {
 				set.iter()
 					.filter(|(t, _)| !kept_fundings.contains(t))
@@ -1006,18 +999,35 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 					.cloned()
 					.collect::<HashSet<_>>()
 			};
-			assert_eq!(
-				not_kept_txn(&*reloaded_txn),
-				not_kept_txn(
-					&*self.chain_source.watched_txn.unsafe_well_ordered_double_lock_self()
-				)
-			);
-			assert_eq!(
-				not_kept_outputs(&*reloaded_outputs),
-				not_kept_outputs(
-					&*self.chain_source.watched_outputs.unsafe_well_ordered_double_lock_self()
-				)
-			);
+			// Fix (tests, blocknil/infra#345): one set at a time. Holding `watched_txn` and
+			// `watched_outputs` together took them in the opposite order to
+			// `TestChainSource::remove_watched_txn_and_outputs`, which lightning's lock-order
+			// checker (`--features backtrace`) fails, in every later test of the process.
+			{
+				let reloaded_txn = chain_source.watched_txn.unsafe_well_ordered_double_lock_self();
+				for txid in kept_fundings.iter() {
+					assert!(reloaded_txn.iter().any(|(t, _)| t == txid));
+				}
+				assert_eq!(
+					not_kept_txn(&*reloaded_txn),
+					not_kept_txn(
+						&*self.chain_source.watched_txn.unsafe_well_ordered_double_lock_self()
+					)
+				);
+			}
+			{
+				let reloaded_outputs =
+					chain_source.watched_outputs.unsafe_well_ordered_double_lock_self();
+				for txid in kept_fundings.iter() {
+					assert!(reloaded_outputs.iter().any(|(outpoint, _)| outpoint.txid == *txid));
+				}
+				assert_eq!(
+					not_kept_outputs(&*reloaded_outputs),
+					not_kept_outputs(
+						&*self.chain_source.watched_outputs.unsafe_well_ordered_double_lock_self()
+					)
+				);
+			}
 		}
 	}
 }
