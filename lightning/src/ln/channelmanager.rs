@@ -3014,6 +3014,24 @@ pub struct ChannelManager<
 	/// `short_channel_id` here, nor the `channel_id` in `UpdateAddHTLC`!
 	decode_update_add_htlcs: Mutex<HashMap<u64, Vec<msgs::UpdateAddHTLC>>>,
 
+	/// Blocknil patch (bitcoin-wallet#470): the [`ReleaseHeldHtlc`]s that found their HTLC
+	/// nowhere while [`Self::process_pending_update_add_htlcs`] was decoding, by intercept id.
+	/// `Some` only for the length of one decode pass.
+	///
+	/// The pass swaps [`Self::decode_update_add_htlcs`] out and only puts a held HTLC into
+	/// [`Self::pending_intercepted_htlcs`] once its onion is decoded. In between, the HTLC is in
+	/// neither, so a release arriving then was dropped, and nothing sends it again: the HTLC
+	/// stayed held until it expired. A release that finds nothing during a pass is recorded here
+	/// (under the [`Self::pending_intercepted_htlcs`] lock), and the pass checks the record before
+	/// holding an HTLC (under the same lock), releasing it at once instead, as a release found in
+	/// the decode queue does.
+	///
+	/// Bounded by one pass's releases, and never persisted: a release recorded for an HTLC that
+	/// isn't in this pass (already forwarded or failed, or never ours) is dropped when the pass
+	/// ends, as it was before; and a restart mid-pass loses the pass itself, whose HTLCs are
+	/// decoded again from their channels and held, as they would be after any restart.
+	held_htlc_releases_mid_decode: Mutex<Option<HashSet<InterceptId>>>,
+
 	/// The sets of payments which are claimable or currently being claimed. See
 	/// [`ClaimablePayments`]' individual field docs for more info.
 	claimable_payments: Mutex<ClaimablePayments>,
@@ -4294,6 +4312,7 @@ impl<
 			pending_outbound_payments: OutboundPayments::new(chain_hash, new_hash_map()),
 			forward_htlcs: Mutex::new(new_hash_map()),
 			decode_update_add_htlcs: Mutex::new(new_hash_map()),
+			held_htlc_releases_mid_decode: Mutex::new(None),
 			claimable_payments: Mutex::new(ClaimablePayments { claimable_payments: new_hash_map(), pending_claiming_payments: new_hash_map() }),
 			pending_intercepted_htlcs: Mutex::new(new_hash_map()),
 			short_to_chan_info: FairRwLock::new(new_hash_map()),
@@ -8666,6 +8685,15 @@ impl<
 		let mut should_persist = false;
 		let mut decode_update_add_htlcs = new_hash_map();
 		let mut dummy_update_add_htlcs = new_hash_map();
+		// Blocknil patch (bitcoin-wallet#470): from here to the end of the pass, a release that
+		// finds its HTLC nowhere is recorded (see `held_htlc_releases_mid_decode`). Set before the
+		// swap, so a release that misses the swapped-out queue always sees the pass. Passes don't
+		// overlap: `process_pending_htlc_forwards` runs one at a time.
+		{
+			let mut releases = self.held_htlc_releases_mid_decode.lock().unwrap();
+			debug_assert!(releases.is_none(), "decode passes overlap");
+			*releases = Some(new_hash_set());
+		}
 		mem::swap(&mut decode_update_add_htlcs, &mut self.decode_update_add_htlcs.lock().unwrap());
 		#[cfg(test)]
 		_mid_decode();
@@ -8861,7 +8889,7 @@ impl<
 					next_packet_details_opt.map(|d| d.next_packet_pubkey),
 				) {
 					Ok(info) => {
-						let pending_add = PendingAddHTLCInfo {
+						let mut pending_add = PendingAddHTLCInfo {
 							prev_outbound_scid_alias: incoming_scid_alias,
 							prev_counterparty_node_id: incoming_counterparty_node_id,
 							prev_funding_outpoint: incoming_funding_txo,
@@ -8883,8 +8911,37 @@ impl<
 							Some(incoming_channel_id),
 							Some(update_add_htlc.payment_hash),
 						);
+						// Blocknil patch (bitcoin-wallet#470): if this HTLC's release arrived
+						// during this pass, before it could be held, don't hold it: clear the hold
+						// and forward or intercept it now, as `handle_release_held_htlc` would
+						// have. The check and the hold share the `pending_intercepted_htlcs` lock
+						// that a release takes, so a release lands either before the check
+						// (recorded) or after the hold (found in the map).
+						let mut held_htlcs_lock = None;
 						if pending_add.forward_info.routing.should_hold_htlc() {
-							let mut held_htlcs = self.pending_intercepted_htlcs.lock().unwrap();
+							let held_htlcs = self.pending_intercepted_htlcs.lock().unwrap();
+							let released_mid_decode = self
+								.held_htlc_releases_mid_decode
+								.lock()
+								.unwrap()
+								.as_mut()
+								.map_or(false, |releases| releases.remove(&intercept_id()));
+							if released_mid_decode {
+								log_trace!(
+									logger,
+									"Releasing held htlc with intercept_id {}: its release arrived while its onion was being decoded",
+									intercept_id()
+								);
+								if let PendingHTLCRouting::Forward { ref mut hold_htlc, .. } =
+									pending_add.forward_info.routing
+								{
+									*hold_htlc = None;
+								}
+							} else {
+								held_htlcs_lock = Some(held_htlcs);
+							}
+						}
+						if let Some(mut held_htlcs) = held_htlcs_lock {
 							let intercept_id = intercept_id();
 							match held_htlcs.entry(intercept_id) {
 								hash_map::Entry::Vacant(entry) => {
@@ -9016,6 +9073,11 @@ impl<
 				decode_update_add_htlc_source.entry(incoming_scid_alias).or_default().extend(htlcs);
 			}
 		}
+
+		// Blocknil patch (bitcoin-wallet#470): the pass is over. A release still recorded named
+		// no HTLC of this pass; drop it, as one that finds nothing outside a pass is dropped.
+		// After the dummy merge, so a release finds a re-queued HTLC in the queue.
+		*self.held_htlc_releases_mid_decode.lock().unwrap() = None;
 
 		should_persist
 	}
@@ -20113,11 +20175,25 @@ impl<
 							entry.remove()
 						},
 						hash_map::Entry::Vacant(_) => {
-							log_trace!(
-								self.logger,
-								"Failed to release HTLC with intercept_id {}: HTLC not found",
-								intercept_id
-							);
+							// Blocknil patch (bitcoin-wallet#470): a decode pass may have the HTLC
+							// out of the decode queue and not yet held. Record the release, still
+							// under the `pending_intercepted_htlcs` lock, for the pass to find
+							// before it holds the HTLC (see `held_htlc_releases_mid_decode`).
+							let mut releases = self.held_htlc_releases_mid_decode.lock().unwrap();
+							if let Some(releases) = releases.as_mut() {
+								log_trace!(
+									self.logger,
+									"HTLC with intercept_id {} not found while decoding HTLCs: recording its release for the decode pass",
+									intercept_id
+								);
+								releases.insert(intercept_id);
+							} else {
+								log_trace!(
+									self.logger,
+									"Failed to release HTLC with intercept_id {}: HTLC not found",
+									intercept_id
+								);
+							}
 							return;
 						},
 					}
@@ -23021,6 +23097,7 @@ impl<
 
 			forward_htlcs: Mutex::new(forward_htlcs),
 			decode_update_add_htlcs: Mutex::new(decode_update_add_htlcs),
+			held_htlc_releases_mid_decode: Mutex::new(None),
 			claimable_payments: Mutex::new(ClaimablePayments {
 				claimable_payments,
 				pending_claiming_payments,
