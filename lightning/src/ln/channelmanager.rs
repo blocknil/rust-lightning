@@ -8645,11 +8645,30 @@ impl<
 		self.process_pending_update_add_htlcs()
 	}
 
+	#[cfg(test)]
+	/// Blocknil patch (bitcoin-wallet#470): as [`Self::test_process_pending_update_add_htlcs`],
+	/// calling `mid_decode` once the pass has taken the decode queue, before it decodes any HTLC:
+	/// the window a [`ReleaseHeldHtlc`] can land in while the HTLC is in neither the queue nor
+	/// [`Self::pending_intercepted_htlcs`].
+	pub(crate) fn test_process_pending_update_add_htlcs_with<MidDecode: FnOnce()>(
+		&self, mid_decode: MidDecode,
+	) -> bool {
+		self.do_process_pending_update_add_htlcs(mid_decode)
+	}
+
 	fn process_pending_update_add_htlcs(&self) -> bool {
+		self.do_process_pending_update_add_htlcs(|| {})
+	}
+
+	fn do_process_pending_update_add_htlcs<MidDecode: FnOnce()>(
+		&self, _mid_decode: MidDecode,
+	) -> bool {
 		let mut should_persist = false;
 		let mut decode_update_add_htlcs = new_hash_map();
 		let mut dummy_update_add_htlcs = new_hash_map();
 		mem::swap(&mut decode_update_add_htlcs, &mut self.decode_update_add_htlcs.lock().unwrap());
+		#[cfg(test)]
+		_mid_decode();
 
 		let get_htlc_failure_type = |outgoing_scid_opt: Option<u64>, payment_hash: PaymentHash| {
 			if let Some(outgoing_scid) = outgoing_scid_opt {
