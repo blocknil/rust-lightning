@@ -3369,15 +3369,28 @@ fn held_htlc_timeout() {
 
 #[test]
 fn intercepted_hold_htlc() {
-	do_intercepted_hold_htlc(false);
+	do_intercepted_hold_htlc(false, false);
 }
 
 #[test]
 fn replayed_held_htlc_release_is_ignored() {
-	do_intercepted_hold_htlc(true);
+	do_intercepted_hold_htlc(true, false);
 }
 
-fn do_intercepted_hold_htlc(replay_release: bool) {
+// Blocknil patch (Fix, bitcoin-wallet#470): the release lands while the LSP decodes the HTLC's onion, so
+// the HTLC is released at the hold and must go to the intercept path with its hold cleared: else a
+// repeat release would find it still "held" and handle it a second time.
+#[test]
+fn intercepted_hold_htlc_released_mid_decode() {
+	do_intercepted_hold_htlc(false, true);
+}
+
+#[test]
+fn replayed_release_of_intercepted_hold_htlc_released_mid_decode_is_ignored() {
+	do_intercepted_hold_htlc(true, true);
+}
+
+fn do_intercepted_hold_htlc(replay_release: bool, release_mid_decode: bool) {
 	// Test a payment `sender --> LSP --> recipient` such that the HTLC is both a hold htlc and an
 	// intercept htlc, i.e. the HTLC needs be held until the recipient comes online *and* the LSP
 	// needs to open a JIT channel to the recipient for the payment to complete.
@@ -3469,7 +3482,10 @@ fn do_intercepted_hold_htlc(replay_release: bool) {
 		lock_in_htlc_for_static_invoice(&static_invoice_om, peer_node_id, sender, lsp);
 
 	// Ensure that after the held HTLC is locked in, the sender's lsp does not forward it immediately.
-	lsp.node.process_pending_htlc_forwards();
+	// (With `release_mid_decode`, the HTLC stays in the decode queue until the release lands.)
+	if !release_mid_decode {
+		lsp.node.process_pending_htlc_forwards();
+	}
 	assert!(lsp.node.get_and_clear_pending_msg_events().is_empty());
 
 	// Ensure we don't generate an `HTLCIntercepted` for the HTLC until the recipient sends
@@ -3481,7 +3497,13 @@ fn do_intercepted_hold_htlc(replay_release: bool) {
 	recipient.onion_messenger.handle_onion_message(peer_id, &held_htlc_om);
 	let (peer_id, release_htlc_om) =
 		extract_release_htlc_oms(recipient, &[sender, lsp]).pop().unwrap();
-	lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	if release_mid_decode {
+		lsp.node.test_process_pending_update_add_htlcs_with(|| {
+			lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+		});
+	} else {
+		lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	}
 	if replay_release {
 		// Repeat the authentic recipient release while the first release's `HTLCIntercepted`
 		// event still awaits the application's handler. The repeat should be ignored, leaving a
@@ -3790,23 +3812,37 @@ fn release_htlc_races_htlc_onion_decode() {
 
 #[test]
 fn release_htlc_lands_during_htlc_onion_decode() {
-	do_release_htlc_lands_during_htlc_onion_decode(false);
+	do_release_htlc_lands_during_htlc_onion_decode(None);
 }
 
 #[test]
 fn release_htlc_lands_during_overlapping_htlc_onion_decodes() {
-	do_release_htlc_lands_during_htlc_onion_decode(true);
+	do_release_htlc_lands_during_htlc_onion_decode(Some(OverlappingPass::BeforeRelease));
 }
 
-fn do_release_htlc_lands_during_htlc_onion_decode(overlapping_pass: bool) {
-	// Blocknil patch (bitcoin-wallet#470): as `release_htlc_races_htlc_onion_decode`, but the
+#[test]
+fn release_htlc_lands_before_an_overlapping_htlc_onion_decode_ends() {
+	do_release_htlc_lands_during_htlc_onion_decode(Some(OverlappingPass::AfterRelease));
+}
+
+/// Blocknil patch (Fix, bitcoin-wallet#470): when a second decode pass runs inside the first.
+enum OverlappingPass {
+	/// It starts and ends before the release lands: the release is recorded while the first pass
+	/// alone runs.
+	BeforeRelease,
+	/// It starts and ends after the release is recorded: its end must not drop the record the
+	/// first pass still needs.
+	AfterRelease,
+}
+
+fn do_release_htlc_lands_during_htlc_onion_decode(overlapping_pass: Option<OverlappingPass>) {
+	// Blocknil patch (Fix, bitcoin-wallet#470): as `release_htlc_races_htlc_onion_decode`, but the
 	// release_held_htlc message arrives while the LSP's decode pass has taken the HTLC out of the
 	// decode queue and not yet held it. Before the fix the release found the HTLC nowhere and was
 	// dropped, and the HTLC stayed held until it expired, since nothing sends the release again.
 	//
-	// With `overlapping_pass`, a second decode pass starts and ends inside the first before the
-	// release lands, as two callers of `process_pending_htlc_forwards` can make happen: the end of
-	// the second pass must not drop what the first one still needs.
+	// With `overlapping_pass`, a second decode pass starts and ends inside the first, as two
+	// callers of `process_pending_htlc_forwards` can make happen.
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
 
@@ -3850,10 +3886,13 @@ fn do_release_htlc_lands_during_htlc_onion_decode(overlapping_pass: bool) {
 	// The release lands mid-pass: after the pass took the decode queue, before it decoded the
 	// onion and would have held the HTLC.
 	sender_lsp.node.test_process_pending_update_add_htlcs_with(|| {
-		if overlapping_pass {
+		if let Some(OverlappingPass::BeforeRelease) = overlapping_pass {
 			sender_lsp.node.test_process_pending_update_add_htlcs();
 		}
 		sender_lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+		if let Some(OverlappingPass::AfterRelease) = overlapping_pass {
+			sender_lsp.node.test_process_pending_update_add_htlcs();
+		}
 	});
 
 	// The HTLC was not held: it is forwarded on the next call to process_pending_htlc_forwards.
