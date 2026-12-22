@@ -3901,6 +3901,15 @@ fn do_release_htlc_lands_during_htlc_onion_decode(overlapping_pass: Option<Overl
 	assert_eq!(events.len(), 1);
 	let ev = remove_first_msg_event_to_node(&invoice_server.node.get_our_node_id(), &mut events);
 	check_added_monitors(&sender_lsp, 1);
+	assert!(sender_lsp.node.test_held_htlc_releases_mid_decode_is_clear());
+
+	// A replay of the release during a later pass finds the HTLC nowhere (it was forwarded) and
+	// is recorded; once the pass ends the record must be empty again, so it can't grow.
+	sender_lsp.node.test_process_pending_update_add_htlcs_with(|| {
+		sender_lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	});
+	assert!(sender_lsp.node.test_held_htlc_releases_mid_decode_is_clear());
+	assert!(sender_lsp.node.get_and_clear_pending_msg_events().is_empty());
 
 	let path: &[&Node] = &[invoice_server, recipient];
 	let args = PassAlongPathArgs::new(sender_lsp, path, amt_msat, payment_hash, ev)

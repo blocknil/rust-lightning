@@ -8716,6 +8716,14 @@ impl<
 		self.do_process_pending_update_add_htlcs(mid_decode)
 	}
 
+	#[cfg(test)]
+	/// Blocknil patch (Fix, bitcoin-wallet#470): whether no decode pass is counted as running and
+	/// no release is recorded, as it must be once every pass has ended.
+	pub(crate) fn test_held_htlc_releases_mid_decode_is_clear(&self) -> bool {
+		let mid_decode = self.held_htlc_releases_mid_decode.lock().unwrap();
+		mid_decode.passes == 0 && mid_decode.releases.is_empty()
+	}
+
 	fn process_pending_update_add_htlcs(&self) -> bool {
 		self.do_process_pending_update_add_htlcs(|| {})
 	}
