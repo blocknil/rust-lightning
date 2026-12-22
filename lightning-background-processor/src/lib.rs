@@ -2788,7 +2788,13 @@ mod tests {
 	/// Waits until the background processor has flushed all pending deferred monitor
 	/// operations for the given node. Panics if the pending count does not reach zero
 	/// within `EVENT_DEADLINE`.
-	fn wait_for_flushed(chain_monitor: &ChainMonitor) {
+	///
+	/// Blocknil patch (Fix, tests, bitcoin-wallet#661): an empty queue alone doesn't mean flushed.
+	/// `ChainMonitor::flush` takes an update off the queue before it applies it, so the count is
+	/// already zero while the update, and the broadcast it leads to, are still under way on the
+	/// background processor's thread. `flush` holds its lock from before it takes an operation off
+	/// until all are applied, so a `flush` of nothing returns only once that one has finished.
+	fn wait_for_flushed(chain_monitor: &ChainMonitor, logger: &Arc<test_utils::TestLogger>) {
 		let start = std::time::Instant::now();
 		while chain_monitor.pending_operation_count() > 0 {
 			assert!(
@@ -2797,6 +2803,7 @@ mod tests {
 			);
 			std::thread::sleep(Duration::from_millis(10));
 		}
+		chain_monitor.flush(0, logger);
 	}
 
 	#[test]
@@ -3153,7 +3160,7 @@ mod tests {
 		nodes[0].node.handle_funding_signed(node_1_id, &msg_1);
 		// Wait for the bg processor to flush the new monitor (watch_channel) queued by
 		// handle_funding_signed.
-		wait_for_flushed(&nodes[0].chain_monitor);
+		wait_for_flushed(&nodes[0].chain_monitor, &nodes[0].logger);
 		channel_pending_recv
 			.recv_timeout(EVENT_DEADLINE)
 			.expect("ChannelPending not handled within deadline");
@@ -3216,7 +3223,7 @@ mod tests {
 			.unwrap();
 		// Wait for the bg processor to flush the monitor update triggered by force close
 		// so the commitment tx is broadcast.
-		wait_for_flushed(&nodes[0].chain_monitor);
+		wait_for_flushed(&nodes[0].chain_monitor, &nodes[0].logger);
 		let commitment_tx = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().pop().unwrap();
 		confirm_transaction_depth(&mut nodes[0], &commitment_tx, BREAKDOWN_TIMEOUT as u32);
 
