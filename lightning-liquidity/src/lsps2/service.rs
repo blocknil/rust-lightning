@@ -642,8 +642,8 @@ impl OutboundJITChannel {
 	}
 
 	fn is_prunable(&self) -> bool {
-		// We deem an OutboundJITChannel prunable if our offer expired and we haven't intercepted
-		// any HTLCs initiating the flow yet.
+		// We deem an OutboundJITChannel prunable if our offer expired and no payment initiated the
+		// flow yet. It may still hold parts of a payment that never completed.
 		let is_expired = is_expired_opening_fee_params(&self.opening_fee_params);
 		self.is_pending_initial_payment() && is_expired
 	}
@@ -722,9 +722,16 @@ impl PeerState {
 		num_requests_before_prune - self.pending_requests.len()
 	}
 
-	fn prune_expired_request_state(&mut self) {
+	/// Prunes expired state, and returns the HTLCs that were held for it: the parts of a payment
+	/// that never completed. The caller must fail them back.
+	fn prune_expired_request_state(&mut self) -> Vec<InterceptedHTLC> {
+		let mut dropped_htlcs = Vec::new();
 		self.outbound_channels_by_intercept_scid.retain(|intercept_scid, entry| {
 			if entry.is_prunable() {
+				entry.retain_htlcs(|htlc| {
+					dropped_htlcs.push(*htlc);
+					false
+				});
 				// We abort the flow, and prune any data kept.
 				self.intercept_scid_by_channel_id.retain(|_, iscid| intercept_scid != iscid);
 				self.intercept_scid_by_user_channel_id.retain(|_, iscid| intercept_scid != iscid);
@@ -733,6 +740,7 @@ impl PeerState {
 			}
 			true
 		});
+		dropped_htlcs
 	}
 
 	fn remove_terminal_channel_state(&mut self, channel_id: ChannelId) -> Option<u64> {
@@ -1076,12 +1084,14 @@ where
 	/// Forward [`Event::HTLCIntercepted`] event parameters into this function.
 	///
 	/// Will fail the intercepted HTLC if the intercept scid matches a payment we are expecting
-	/// but the payment amount is incorrect or the expiry has passed.
+	/// but the payment amount is incorrect. The intercept scid stays valid for another payment.
 	///
 	/// Will generate a [`LSPS2ServiceEvent::OpenChannel`] event if the intercept scid matches a payment we are expected
 	/// and the payment amount is correct and the offer has not expired.
 	///
-	/// Will return an error if the intercept scid does not match any of the ones we gave out.
+	/// Will fail the intercepted HTLC and return an error if the intercept scid does not match any of
+	/// the ones we gave out, or its offer expired or its channel closed since. So only hand it HTLCs
+	/// no other handler is responsible for.
 	///
 	/// Will fail the intercepted HTLC if its `expected_outbound_amount_msat` exceeds
 	/// `inbound_amount_msat`, i.e., if the payer asked us to forward more than it delivered, if it
@@ -1114,8 +1124,7 @@ where
 						// have us spend our own funds, and a zero-value HTLC would break the
 						// proportional fee split further down. Reject the HTLC here, before the
 						// state machine sees it, so neither the client's JIT channel nor anything
-						// already queued on it is disturbed -- the `Err` arm below would retire
-						// the intercept scid.
+						// already queued on it is disturbed.
 						if expected_outbound_amount_msat == 0
 							|| expected_outbound_amount_msat > inbound_amount_msat
 						{
@@ -1178,30 +1187,26 @@ where
 							},
 							Ok(None) => {},
 							Err(e) => {
+								// This payment can't open the channel, but another one still can:
+								// the client's SCID is valid until the offer expires (bLIP-52
+								// §6). So we only drop the HTLC.
+								jit_channel.retain_htlcs(|htlc| htlc.intercept_id != intercept_id);
 								self.channel_manager
 									.get_cm()
 									.fail_intercepted_htlc(intercept_id)?;
-								peer_state
-									.outbound_channels_by_intercept_scid
-									.remove(&intercept_scid);
-								// TODO: cleanup peer_by_intercept_scid
 								return Err(APIError::APIMisuseError { err: e.err });
 							},
 						}
+					} else {
+						return Err(self.fail_unmatched_htlc(intercept_scid, intercept_id));
 					}
 
 					peer_state.needs_persist |= should_persist.is_some();
 				},
-				None => {
-					return Err(APIError::APIMisuseError {
-						err: format!("No counterparty found for scid: {}", intercept_scid),
-					});
-				},
+				None => return Err(self.fail_unmatched_htlc(intercept_scid, intercept_id)),
 			}
 		} else {
-			return Err(APIError::APIMisuseError {
-				err: format!("Unknown scid provided: {}", intercept_scid),
-			});
+			return Err(self.fail_unmatched_htlc(intercept_scid, intercept_id));
 		}
 
 		if let Some(counterparty_node_id) = should_persist {
@@ -2177,7 +2182,7 @@ where
 				let outer_state_lock = self.per_peer_state.read().unwrap();
 				for (counterparty_node_id, inner_state_lock) in outer_state_lock.iter() {
 					let mut peer_state_lock = inner_state_lock.lock().unwrap();
-					peer_state_lock.prune_expired_request_state();
+					self.fail_unclaimed_htlcs(peer_state_lock.prune_expired_request_state());
 					let is_prunable = peer_state_lock.is_prunable();
 					if is_prunable {
 						need_remove.push(*counterparty_node_id);
@@ -2262,7 +2267,31 @@ where
 				res.is_ok_and(|previous_value| previous_value >= num_pruned),
 				"total_pending_requests counter out-of-sync! This should never happen!"
 			);
-			peer_state_lock.prune_expired_request_state();
+			self.fail_unclaimed_htlcs(peer_state_lock.prune_expired_request_state());
+		}
+	}
+
+	/// Fails back `htlcs`, held for a flow that ended without a payment. bLIP-52 §4: when parts are
+	/// incomplete and `valid_until` has passed, "the LSP MUST fail with `unknown_next_peer`".
+	fn fail_unclaimed_htlcs(&self, htlcs: Vec<InterceptedHTLC>) {
+		for htlc in htlcs {
+			// An error means it is no longer held, e.g., because it timed out.
+			let _ = self.channel_manager.get_cm().fail_intercepted_htlc(htlc.intercept_id);
+		}
+	}
+
+	/// Fails back an HTLC to an intercept SCID that has no flow (anymore), and returns the error to
+	/// hand to the caller. Left alone, it would stay intercepted until its timelock nears.
+	fn fail_unmatched_htlc(&self, intercept_scid: u64, intercept_id: InterceptId) -> APIError {
+		// `unknown_next_peer`: the SCID won't become valid again, so the payer needn't retry.
+		let failed = self.channel_manager.get_cm().fail_intercepted_htlc(intercept_id).is_ok();
+		APIError::APIMisuseError {
+			err: format!(
+				"No JIT channel for intercept scid {}, HTLC {} {}",
+				intercept_scid,
+				intercept_id,
+				if failed { "failed back" } else { "is no longer held" }
+			),
 		}
 	}
 

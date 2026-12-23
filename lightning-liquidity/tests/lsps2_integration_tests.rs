@@ -753,6 +753,274 @@ fn failed_part_preserves_other_queued_payments() {
 	);
 }
 
+/// Asserts that the HTLC was failed back at once, and that the payer sees `unknown_next_peer`.
+fn assert_failed_back(
+	lsps_nodes: &LSPSNodesWithPayer, intercept_scid: u64, intercept_id: InterceptId,
+	payment_hash: PaymentHash,
+) {
+	let (service_node, payer_node) = (&lsps_nodes.service_node.inner, &lsps_nodes.payer_node);
+	assert!(!service_node.node.is_intercepted_htlc_pending(intercept_id));
+	let fail = HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid };
+	expect_htlc_failure_conditions(service_node.node.get_and_clear_pending_events(), &[fail]);
+	service_node.node.process_pending_htlc_forwards();
+	let update_fail = get_htlc_update_msgs(service_node, &payer_node.node.get_our_node_id());
+	check_added_monitors(service_node, 1);
+	assert_eq!(update_fail.update_fail_htlcs.len(), 1);
+	let service_node_id = service_node.node.get_our_node_id();
+	payer_node.node.handle_update_fail_htlc(service_node_id, &update_fail.update_fail_htlcs[0]);
+	let commitment = &update_fail.commitment_signed;
+	do_commitment_signed_dance(payer_node, service_node, commitment, false, false);
+	let conditions = PaymentFailedConditions::new()
+		.expected_htlc_error_data(LocalHTLCFailureReason::UnknownNextPeer, &[]);
+	expect_payment_failed_conditions(payer_node, payment_hash, false, conditions);
+}
+
+/// A payment that can't open the channel is failed back, and only that: the client's intercept SCID
+/// stays usable, however often it happens, until a payment within the limits comes.
+#[test]
+fn payment_of_a_wrong_amount_does_not_end_the_flow() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(intercepting_service_config()), None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_intercepting_lsps2_nodes_with_payer(nodes);
+	let service_node = &lsps_nodes.service_node;
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	let intercept_scid = service_node.node.get_intercept_scid();
+	execute_lsps2_dance(
+		service_node,
+		&lsps_nodes.client_node,
+		intercept_scid,
+		42,
+		144,
+		promise_secret,
+		None,
+		1_000,
+		128,
+	);
+
+	// Not more than the fee, and over the largest payment; each twice, and all to one invoice, so with
+	// one payment hash.
+	let hash = PaymentHash([42; 32]);
+	for (id, amount_msat) in [(1, 1_000), (2, 100_000_001), (3, 1_000), (4, 100_000_001)] {
+		let payment_id = PaymentId([id; 32]);
+		let intercept_id =
+			intercept_payer_htlc(&lsps_nodes, intercept_scid, amount_msat, hash, payment_id);
+		service_handler
+			.htlc_intercepted(intercept_scid, intercept_id, amount_msat, hash, amount_msat)
+			.unwrap_err();
+		assert_failed_back(&lsps_nodes, intercept_scid, intercept_id, hash);
+		assert!(service_node.liquidity_manager.next_event().is_none());
+	}
+
+	let intercept_id =
+		intercept_payer_htlc(&lsps_nodes, intercept_scid, 1_000_000, hash, PaymentId([5; 32]));
+	service_handler
+		.htlc_intercepted(intercept_scid, intercept_id, 1_000_000, hash, 1_000_000)
+		.unwrap();
+	match service_node.liquidity_manager.next_event() {
+		Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel {
+			amt_to_forward_msat,
+			..
+		})) => assert_eq!(amt_to_forward_msat, 999_000, "nothing of the failed ones is counted"),
+		other => panic!("Expected OpenChannel, got {:?}", other),
+	}
+}
+
+/// Without a payment size, a payment in several parts isn't allowed: its first part opens the channel
+/// if it is enough on its own. A later part that takes the payment over the largest one allowed
+/// neither ends the flow nor is forgotten: with the open failing, all parts go back.
+#[test]
+fn later_part_over_the_limit_is_not_left_behind() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(intercepting_service_config()), None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_intercepting_lsps2_nodes_with_payer(nodes);
+	let service_node = &lsps_nodes.service_node;
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	let client_node_id = lsps_nodes.client_node.inner.node.get_our_node_id();
+	let intercept_scid = service_node.node.get_intercept_scid();
+	execute_lsps2_dance(
+		service_node,
+		&lsps_nodes.client_node,
+		intercept_scid,
+		42,
+		144,
+		promise_secret,
+		None,
+		1_000,
+		128,
+	);
+
+	let hash = PaymentHash([42; 32]);
+	let is_open_channel = |event| {
+		matches!(event, Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. })))
+	};
+	let mut parts = Vec::new();
+	for id in [1, 2] {
+		let payment_id = PaymentId([id; 32]);
+		let part = intercept_payer_htlc(&lsps_nodes, intercept_scid, 60_000_000, hash, payment_id);
+		service_handler
+			.htlc_intercepted(intercept_scid, part, 60_000_000, hash, 60_000_000)
+			.unwrap();
+		assert_eq!(is_open_channel(service_node.liquidity_manager.next_event()), id == 1);
+		parts.push(part);
+	}
+	service_handler.channel_open_failed(&client_node_id, 42).unwrap();
+	for part in parts {
+		assert!(!service_node.inner.node.is_intercepted_htlc_pending(part), "left behind");
+	}
+	let fail = HTLCHandlingFailureType::InvalidForward { requested_forward_scid: intercept_scid };
+	let events = service_node.inner.node.get_and_clear_pending_events();
+	expect_htlc_failure_conditions(events, &[fail.clone(), fail]);
+
+	// And the SCID still works.
+	service_handler
+		.htlc_intercepted(intercept_scid, InterceptId([9; 32]), 1_000_000, hash, 1_000_000)
+		.unwrap();
+	assert!(is_open_channel(service_node.liquidity_manager.next_event()));
+}
+
+/// An HTLC to an intercept SCID that has no flow is failed back at once, rather than staying
+/// intercepted until its timelock nears: one we never gave out, and one whose offer expired. The
+/// parts held for the expired one go back when it is pruned.
+#[test]
+fn htlc_without_a_flow_is_failed_back() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(intercepting_service_config()), None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_intercepting_lsps2_nodes_with_payer(nodes);
+	let service_node = &lsps_nodes.service_node;
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	let pay = |intercept_scid: u64, id: u8, amount_msat: u64| {
+		let (hash, payment_id) = (PaymentHash([id; 32]), PaymentId([id; 32]));
+		let intercept_id =
+			intercept_payer_htlc(&lsps_nodes, intercept_scid, amount_msat, hash, payment_id);
+		let result = service_handler.htlc_intercepted(
+			intercept_scid,
+			intercept_id,
+			amount_msat,
+			hash,
+			amount_msat,
+		);
+		(intercept_id, hash, result)
+	};
+
+	let unknown_scid = service_node.node.get_intercept_scid();
+	let (intercept_id, hash, result) = pay(unknown_scid, 1, 1_000_000);
+	result.unwrap_err();
+	assert_failed_back(&lsps_nodes, unknown_scid, intercept_id, hash);
+
+	// Another flow of the client's, so that its state stays when the one below is pruned.
+	let other_scid = service_node.node.get_intercept_scid();
+	execute_lsps2_dance(
+		service_node,
+		&lsps_nodes.client_node,
+		other_scid,
+		43,
+		144,
+		promise_secret,
+		None,
+		1_000,
+		128,
+	);
+	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+	let intercept_scid = service_node.node.get_intercept_scid();
+	execute_lsps2_dance_valid_until(
+		service_node,
+		&lsps_nodes.client_node,
+		intercept_scid,
+		42,
+		144,
+		promise_secret,
+		Some(1_000_000),
+		1_000,
+		128,
+		LSPSDateTime::new_from_duration_since_epoch(now + Duration::from_secs(5)),
+	);
+	let (part, part_hash, result) = pay(intercept_scid, 2, 400_000);
+	result.unwrap();
+	service_node.liquidity_manager.persist().unwrap();
+	assert!(service_node.inner.node.is_intercepted_htlc_pending(part), "it can still complete");
+
+	std::thread::sleep(Duration::from_secs(6));
+	service_node.liquidity_manager.persist().unwrap();
+	assert_failed_back(&lsps_nodes, intercept_scid, part, part_hash);
+
+	let (intercept_id, hash, result) = pay(intercept_scid, 3, 1_000_000);
+	result.unwrap_err();
+	assert_failed_back(&lsps_nodes, intercept_scid, intercept_id, hash);
+	assert!(service_node.liquidity_manager.next_event().is_none());
+}
+
+/// The same after a restart: the flows are read before any HTLC is handled, so one that is known is
+/// never taken for unknown, and a wrong amount still doesn't end it.
+#[test]
+fn wrong_amount_does_not_end_the_flow_after_a_restart() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let service_kv_store = Arc::new(TestStore::new(false));
+	let intercept_scid;
+	let unknown_scid;
+	{
+		let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_kv_stores(
+			nodes,
+			Arc::clone(&service_kv_store),
+			Arc::new(TestStore::new(false)),
+		);
+		let service_node = &lsps_nodes.service_node;
+		intercept_scid = service_node.node.get_intercept_scid();
+		unknown_scid = service_node.node.get_intercept_scid();
+		execute_lsps2_dance(
+			service_node,
+			&lsps_nodes.client_node,
+			intercept_scid,
+			42,
+			144,
+			promise_secret,
+			None,
+			1_000,
+			128,
+		);
+		service_node.liquidity_manager.persist().unwrap();
+	}
+
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, service_config, _) = build_lsps2_configs();
+	let time_provider: Arc<dyn TimeProvider + Send + Sync> = Arc::new(DefaultTimeProvider);
+	let restarted = LiquidityManagerSync::new_with_custom_time_provider(
+		nodes[0].keys_manager,
+		nodes[0].keys_manager,
+		nodes[0].node,
+		service_kv_store,
+		Arc::new(TestBroadcaster::new(Network::Testnet)),
+		Some(service_config),
+		None,
+		time_provider,
+	)
+	.unwrap();
+	let handler = restarted.lsps2_service_handler().unwrap();
+	let intercepted = |scid: u64, id: u8, amount_msat: u64| {
+		let (id, hash) = (InterceptId([id; 32]), PaymentHash([id; 32]));
+		handler.htlc_intercepted(scid, id, amount_msat, hash, amount_msat)
+	};
+	intercepted(unknown_scid, 1, 1_000_000).unwrap_err();
+	intercepted(intercept_scid, 2, 100_000_001).unwrap_err();
+	intercepted(intercept_scid, 3, 1_000_000).unwrap();
+	assert!(matches!(
+		restarted.next_event(),
+		Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }))
+	));
+}
+
 /// A JIT channel holds a bounded number of HTLCs. Once the bound is reached, further HTLCs are
 /// failed back without disturbing the ones already held, so a flood of incomplete payments can
 /// neither grow our state without limit nor knock out the payments that are actually in progress.
@@ -4319,6 +4587,26 @@ fn execute_lsps2_dance(
 	user_channel_id: u128, cltv_expiry_delta: u32, promise_secret: [u8; 32],
 	payment_size_msat: Option<u64>, fee_base_msat: u64, max_client_to_self_delay: u32,
 ) {
+	execute_lsps2_dance_valid_until(
+		service_node,
+		client_node,
+		intercept_scid,
+		user_channel_id,
+		cltv_expiry_delta,
+		promise_secret,
+		payment_size_msat,
+		fee_base_msat,
+		max_client_to_self_delay,
+		LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+	)
+}
+
+fn execute_lsps2_dance_valid_until(
+	service_node: &LiquidityNode, client_node: &LiquidityNode, intercept_scid: u64,
+	user_channel_id: u128, cltv_expiry_delta: u32, promise_secret: [u8; 32],
+	payment_size_msat: Option<u64>, fee_base_msat: u64, max_client_to_self_delay: u32,
+	valid_until: LSPSDateTime,
+) {
 	let service_node_id = service_node.inner.node.get_our_node_id();
 	let client_node_id = client_node.inner.node.get_our_node_id();
 
@@ -4347,7 +4635,7 @@ fn execute_lsps2_dance(
 	let raw_opening_params = LSPS2RawOpeningFeeParams {
 		min_fee_msat: fee_base_msat,
 		proportional: 0,
-		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+		valid_until,
 		min_lifetime: 144,
 		max_client_to_self_delay,
 		min_payment_size_msat: 1,
