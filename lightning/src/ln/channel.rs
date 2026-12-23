@@ -1615,6 +1615,13 @@ pub(crate) const MIN_AFFORDABLE_HTLC_COUNT: usize = 4;
 ///   * `EXPIRE_PREV_CONFIG_TICKS` = convergence_delay / tick_interval
 pub(crate) const EXPIRE_PREV_CONFIG_TICKS: usize = 5;
 
+/// Blocknil patch (bitcoin-wallet#729): how many ticks we go on accepting the forwarding fee from
+/// before a change, with the current `cltv_expiry_delta`: a day of 1-minute ticks. BOLT 7: "SHOULD
+/// accept HTLCs that pay an older fee, for some reasonable time after sending `channel_update`".
+/// [`EXPIRE_PREV_CONFIG_TICKS`] fits nodes that hear gossip. A wallet on rapid gossip sync hears of
+/// a raise only with a later snapshot, hours after it, and couldn't pay through us until then.
+pub(crate) const EXPIRE_PREV_FEE_TICKS: usize = 24 * 60;
+
 /// The number of ticks that may elapse while we're waiting for a response before we attempt to
 /// disconnect them.
 ///
@@ -4045,6 +4052,12 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	// have elapsed since the update occurred.
 	prev_config: Option<(ChannelConfig, usize)>,
 
+	/// Blocknil patch (bitcoin-wallet#729): the forwarding fee before its last change (base in msat,
+	/// proportional in millionths) and the ticks since. Apart from `prev_config`, which also holds
+	/// the `cltv_expiry_delta`: an old delta stays accepted for [`EXPIRE_PREV_CONFIG_TICKS`] only,
+	/// and a change of the delta alone doesn't replace the old fee. Not persisted, as `prev_config`.
+	prev_fee: Option<((u32, u32), usize)>,
+
 	inbound_handshake_limits_override: Option<ChannelHandshakeLimits>,
 
 	user_id: u128,
@@ -4954,6 +4967,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			},
 
 			prev_config: None,
+			prev_fee: None,
 
 			inbound_handshake_limits_override: None,
 
@@ -5276,6 +5290,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			},
 
 			prev_config: None,
+			prev_fee: None,
 
 			inbound_handshake_limits_override: Some(config.channel_handshake_limits.clone()),
 
@@ -5960,8 +5975,15 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 	/// Tracks the number of ticks elapsed since the previous [`ChannelConfig`] was updated. Once
 	/// [`EXPIRE_PREV_CONFIG_TICKS`] is reached, the previous config is considered expired and will
-	/// no longer be considered when forwarding HTLCs.
+	/// no longer be considered when forwarding HTLCs. The previous fee expires on its own, at
+	/// [`EXPIRE_PREV_FEE_TICKS`] (Blocknil patch, bitcoin-wallet#729).
 	pub fn maybe_expire_prev_config(&mut self) {
+		if let Some((_, ticks)) = self.prev_fee.as_mut() {
+			*ticks += 1;
+			if *ticks == EXPIRE_PREV_FEE_TICKS {
+				self.prev_fee = None;
+			}
+		}
 		if self.prev_config.is_none() {
 			return;
 		}
@@ -5990,6 +6012,14 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			// Update the counter, which backs the ChannelUpdate timestamp, to allow the relay
 			// policy change to propagate throughout the network.
 			self.update_time_counter += 1;
+		}
+		// Blocknil patch (bitcoin-wallet#729): see `prev_fee`.
+		let old = &self.config.options;
+		let old_fee = (old.forwarding_fee_base_msat, old.forwarding_fee_proportional_millionths);
+		if old_fee
+			!= (config.forwarding_fee_base_msat, config.forwarding_fee_proportional_millionths)
+		{
+			self.prev_fee = Some((old_fee, 0));
 		}
 		self.config.options = *config;
 		did_channel_update
@@ -13236,7 +13266,8 @@ where
 
 	/// Determines whether the parameters of an incoming HTLC to be forwarded satisfy the channel's
 	/// [`ChannelConfig`]. This first looks at the channel's current [`ChannelConfig`], and if
-	/// unsuccessful, falls back to the previous one if one exists.
+	/// unsuccessful, falls back to the previous one if one exists, then to the previous fee with the
+	/// current config's `cltv_expiry_delta` (Blocknil patch, bitcoin-wallet#729).
 	pub fn htlc_satisfies_config(
 		&self, htlc: &msgs::UpdateAddHTLC, amt_to_forward: u64, outgoing_cltv_value: u32,
 	) -> Result<(), LocalHTLCFailureReason> {
@@ -13257,6 +13288,21 @@ where
 			} else {
 				Err(err)
 			}
+		})
+		.or_else(|err| {
+			let Some(((base_msat, proportional_millionths), _)) = self.context.prev_fee else {
+				return Err(err);
+			};
+			let mut old_fee_config = self.context.config();
+			old_fee_config.forwarding_fee_base_msat = base_msat;
+			old_fee_config.forwarding_fee_proportional_millionths = proportional_millionths;
+			self.internal_htlc_satisfies_config(
+				htlc,
+				amt_to_forward,
+				outgoing_cltv_value,
+				&old_fee_config,
+			)
+			.map_err(|_| err)
 		})
 	}
 
@@ -20478,6 +20524,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				config,
 
 				prev_config: None,
+				prev_fee: None,
 
 				// Note that we don't care about serializing handshake limits as we only ever serialize
 				// channel data after the handshake has completed.

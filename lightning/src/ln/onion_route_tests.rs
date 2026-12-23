@@ -13,7 +13,7 @@
 
 use crate::chain::channelmonitor::{CLTV_CLAIM_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS};
 use crate::events::{Event, HTLCHandlingFailureType, PathFailure, PaymentFailureReason};
-use crate::ln::channel::EXPIRE_PREV_CONFIG_TICKS;
+use crate::ln::channel::{EXPIRE_PREV_CONFIG_TICKS, EXPIRE_PREV_FEE_TICKS};
 use crate::ln::channelmanager::{
 	FailureCode, HTLCForwardInfo, PaymentId, PendingAddHTLCInfo, PendingHTLCInfo,
 	PendingHTLCRouting, CLTV_FAR_FAR_AWAY, DISABLE_GOSSIP_TICKS, MIN_CLTV_EXPIRY_DELTA,
@@ -1642,9 +1642,10 @@ fn do_test_onion_failure_stale_channel_update(announce_for_forwarding: bool) {
 	);
 	claim_payment(&nodes[0], &[&nodes[1], &nodes[2]], payment_preimage);
 
-	// Closure to force expiry of a channel's previous config.
+	// Closure to force expiry of a channel's previous config, and of its previous fee, which lives
+	// longer (Blocknil patch, bitcoin-wallet#729).
 	let expire_prev_config = || {
-		for _ in 0..EXPIRE_PREV_CONFIG_TICKS {
+		for _ in 0..EXPIRE_PREV_FEE_TICKS {
 			nodes[1].node.timer_tick_occurred();
 		}
 	};
@@ -1802,6 +1803,110 @@ fn do_test_onion_failure_stale_channel_update(announce_for_forwarding: bool) {
 fn test_onion_failure_stale_channel_update() {
 	do_test_onion_failure_stale_channel_update(false);
 	do_test_onion_failure_stale_channel_update(true);
+}
+
+/// Blocknil patch (bitcoin-wallet#729): the old forwarding fee is accepted for a day, the old
+/// `cltv_expiry_delta` for `EXPIRE_PREV_CONFIG_TICKS` only, each whatever happens to the other.
+#[test]
+fn test_old_fee_outlives_old_cltv_delta() {
+	// What happens to node 1's channel with node 2 before the payments on the old terms.
+	enum Change {
+		Fee,
+		Delta,
+		FeeThenDelta,
+	}
+	// The provider counts on a day (`send_fee::GRACE_SECS` in the wallet's repository).
+	assert_eq!(EXPIRE_PREV_FEE_TICKS, 24 * 60);
+	for change in [Change::Fee, Change::Delta, Change::FeeThenDelta] {
+		let chanmon_cfgs = create_chanmon_cfgs(3);
+		let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+		let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+		create_announced_chan_between_nodes(&nodes, 0, 1);
+		let updated = create_announced_chan_between_nodes(&nodes, 1, 2);
+		let (scid, channel_id) = (updated.0.contents.short_channel_id, updated.2);
+		let node_2_id = nodes[2].node.get_our_node_id();
+
+		const AMOUNT: u64 = 1_000_000;
+		let (old_route, ..) = get_route_and_payment_hash!(nodes[0], nodes[2], AMOUNT);
+		let channels = nodes[1].node.list_channels();
+		let old =
+			channels.iter().find(|c| c.channel_id == channel_id).and_then(|c| c.config).unwrap();
+		const LONGER: u16 = 72;
+		let mut old_fee_new_delta = old_route.clone();
+		old_fee_new_delta.paths[0].hops[0].cltv_expiry_delta += LONGER as u32;
+
+		let set = |config: &ChannelConfig| {
+			nodes[1].node.update_channel_config(&node_2_id, &[channel_id], config).unwrap();
+			nodes[1].node.get_and_clear_pending_msg_events();
+		};
+		let tick = |ticks: usize| {
+			for _ in 0..ticks {
+				nodes[1].node.timer_tick_occurred();
+			}
+			nodes[1].node.get_and_clear_pending_msg_events();
+		};
+		let forwarded = |route: &Route| {
+			let (_, hash, secret) = get_payment_preimage_hash(&nodes[2], Some(AMOUNT), None);
+			let path: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+			send_along_route_with_secret(&nodes[0], route.clone(), path, AMOUNT, hash, secret);
+			// Failed back, not claimed: the claim helper checks the fee against the config of now.
+			fail_payment(&nodes[0], &[&nodes[1], &nodes[2]], hash);
+		};
+		let refused = |route: &Route, reason: LocalHTLCFailureReason| {
+			let (_, hash, secret) = get_payment_preimage_hash(&nodes[2], Some(AMOUNT), None);
+			run_onion_failure_test(
+				"old terms",
+				100,
+				&nodes,
+				route,
+				&hash,
+				&secret,
+				|_| {},
+				|| {},
+				true,
+				Some(reason),
+				Some(NetworkUpdate::ChannelFailure { short_channel_id: scid, is_permanent: false }),
+				Some(scid),
+				Some(HTLCHandlingFailureType::Forward { node_id: Some(node_2_id), channel_id }),
+			);
+		};
+
+		let mut new = old;
+		match change {
+			Change::Fee => {
+				new.forwarding_fee_proportional_millionths += 2_000;
+				set(&new);
+				tick(EXPIRE_PREV_CONFIG_TICKS + 1);
+				forwarded(&old_route);
+				tick(EXPIRE_PREV_FEE_TICKS - EXPIRE_PREV_CONFIG_TICKS - 2);
+				forwarded(&old_route);
+				tick(1);
+				refused(&old_route, LocalHTLCFailureReason::FeeInsufficient);
+			},
+			// What each new channel of a provider that sets its own delta goes through.
+			Change::Delta => {
+				new.cltv_expiry_delta += LONGER;
+				set(&new);
+				forwarded(&old_route);
+				tick(EXPIRE_PREV_CONFIG_TICKS);
+				refused(&old_route, LocalHTLCFailureReason::IncorrectCLTVExpiry);
+				forwarded(&old_fee_new_delta);
+			},
+			Change::FeeThenDelta => {
+				new.forwarding_fee_proportional_millionths += 2_000;
+				set(&new);
+				tick(1);
+				new.cltv_expiry_delta += LONGER;
+				set(&new);
+				tick(EXPIRE_PREV_CONFIG_TICKS);
+				forwarded(&old_fee_new_delta);
+				refused(&old_route, LocalHTLCFailureReason::FeeInsufficient);
+				tick(EXPIRE_PREV_FEE_TICKS - EXPIRE_PREV_CONFIG_TICKS - 1);
+				refused(&old_fee_new_delta, LocalHTLCFailureReason::FeeInsufficient);
+			},
+		}
+	}
 }
 
 #[test]

@@ -22,7 +22,7 @@ use crate::events::{
 use crate::ln::chan_utils;
 use crate::ln::channel::{
 	get_holder_selected_channel_reserve_satoshis, ANCHOR_OUTPUT_VALUE_SATOSHI,
-	EXPIRE_PREV_CONFIG_TICKS,
+	EXPIRE_PREV_FEE_TICKS,
 };
 use crate::ln::channelmanager::{
 	Bolt11InvoiceParameters, HTLCForwardInfo, OptionalBolt11PaymentParams, PaymentId,
@@ -1074,7 +1074,7 @@ fn do_retry_with_no_persist(confirm_before_reload: bool) {
 	}
 
 	// Force expiration of the channel's previous config.
-	for _ in 0..EXPIRE_PREV_CONFIG_TICKS {
+	for _ in 0..EXPIRE_PREV_FEE_TICKS {
 		nodes[1].node.timer_tick_occurred();
 	}
 
