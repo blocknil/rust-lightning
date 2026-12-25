@@ -120,11 +120,18 @@ pub enum DNSResolverMessage {
 const DNSSEC_QUERY_TYPE: u64 = 65536;
 const DNSSEC_PROOF_TYPE: u64 = 65538;
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 /// A message which is sent to a DNSSEC prover requesting a DNSSEC proof for the given name.
 pub struct DNSSECQuery(pub Name);
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+impl fmt::Debug for DNSSECQuery {
+	/// Leaves out the name, which tells who is paid, since messages are logged whole.
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("DNSSECQuery(..)")
+	}
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 /// A message which is sent in response to [`DNSSECQuery`] containing a DNSSEC proof.
 pub struct DNSSECProof {
 	/// The name which the query was for. The proof may not contain a DNS RR for exactly this name
@@ -134,6 +141,13 @@ pub struct DNSSECProof {
 	///
 	/// [RFC 9102 DNSSEC AuthenticationChain]: https://www.rfc-editor.org/rfc/rfc9102.html#name-dnssec-authentication-chain
 	pub proof: Vec<u8>,
+}
+
+impl fmt::Debug for DNSSECProof {
+	/// Leaves out the name, as [`DNSSECQuery`] does.
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("DNSSECProof(..)")
+	}
 }
 
 impl DNSResolverMessage {

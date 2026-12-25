@@ -140,6 +140,7 @@ use crate::offers::offer::{
 };
 use crate::offers::parse::{Bolt12ParseError, Bolt12SemanticError, ParsedMessage};
 use crate::offers::payer::{PayerTlvStream, PayerTlvStreamRef, PAYER_METADATA_TYPE};
+use crate::offers::payer_name;
 use crate::offers::refund::{
 	Refund, RefundContents, IV_BYTES_WITHOUT_METADATA as REFUND_IV_BYTES_WITHOUT_METADATA,
 	IV_BYTES_WITH_METADATA as REFUND_IV_BYTES_WITH_METADATA,
@@ -157,6 +158,7 @@ use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{self, Keypair, PublicKey, Secp256k1};
 use bitcoin::{Network, WitnessProgram, WitnessVersion};
+use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::time::Duration;
 
@@ -736,13 +738,21 @@ impl AsRef<TaggedHash> for UnsignedBolt12Invoice {
 /// [`Offer`]: crate::offers::offer::Offer
 /// [`Refund`]: crate::offers::refund::Refund
 /// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Bolt12Invoice {
 	bytes: Vec<u8>,
 	contents: InvoiceContents,
 	signature: Signature,
 	tagged_hash: TaggedHash,
 	offer_id: Option<OfferId>,
+}
+
+impl fmt::Debug for Bolt12Invoice {
+	/// Shows nothing of it, since it repeats the invoice request with both sides' names and the contact
+	/// secret, and events are logged whole.
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Bolt12Invoice(..)")
+	}
 }
 
 /// The contents of an [`Bolt12Invoice`] for responding to either an [`Offer`] or a [`Refund`].
@@ -1030,7 +1040,17 @@ impl Bolt12Invoice {
 				(&refund.payer.0, iv_bytes)
 			},
 		};
-		self.contents.verify(&self.bytes, metadata, key, iv_bytes, secp_ctx)
+		let payment_id = self.contents.verify(&self.bytes, metadata, key, iv_bytes, secp_ctx)?;
+
+		// "MUST reject the invoice if all fields in ranges 0 to 159 and 1000000000 to 2999999999
+		// (inclusive) do not exactly match the invoice request" (BOLT 12). A changed field gives other
+		// payer keys than ours, all but the 64 bytes of the signature for our name, see
+		// `payer_name::without_payer_name_signature`. They match if they are a valid signature: nobody
+		// else can make another one by our key, and we make only one for a request.
+		if !payer_name::is_signature_valid_if_given(&self.bytes) {
+			return Err(());
+		}
+		Ok(payment_id)
 	}
 
 	/// Re-derives the payer's signing keypair for payer proof creation.
@@ -1068,6 +1088,8 @@ impl Bolt12Invoice {
 		self.contents.derive_payer_signing_keys(&self.bytes, key, iv_bytes, secp_ctx)
 	}
 
+	// Only tests use it.
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn as_tlv_stream(&self) -> FullInvoiceTlvStreamRef<'_> {
 		let (
 			payer_tlv_stream,
@@ -1394,7 +1416,9 @@ impl InvoiceContents {
 					_ => true,
 				}
 			});
-		let experimental_records = TlvStream::new(bytes).range(EXPERIMENTAL_TYPES);
+		let experimental_records = TlvStream::new(bytes)
+			.range(EXPERIMENTAL_TYPES)
+			.map(payer_name::without_payer_name_signature);
 		offer_records.chain(invreq_records).chain(experimental_records)
 	}
 

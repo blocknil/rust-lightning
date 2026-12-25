@@ -21,6 +21,7 @@ use crate::onion_message::messenger::{MessageSendInstructions, Responder, Respon
 use crate::onion_message::packet::OnionMessageContents;
 use crate::util::logger::Logger;
 use crate::util::ser::{Readable, ReadableArgs, Writeable, Writer};
+use bitcoin::secp256k1;
 use core::fmt;
 use core::ops::Deref;
 
@@ -111,7 +112,13 @@ impl OffersMessage {
 
 	fn parse(tlv_type: u64, bytes: Vec<u8>) -> Result<Self, Bolt12ParseError> {
 		match tlv_type {
-			INVOICE_REQUEST_TLV_TYPE => Ok(Self::InvoiceRequest(InvoiceRequest::try_from(bytes)?)),
+			INVOICE_REQUEST_TLV_TYPE => {
+				let invoice_request = InvoiceRequest::try_from(bytes)?;
+				if !invoice_request.is_payer_name_signed_if_given() {
+					return Err(secp256k1::Error::IncorrectSignature.into());
+				}
+				Ok(Self::InvoiceRequest(invoice_request))
+			},
 			INVOICE_TLV_TYPE => Ok(Self::Invoice(Bolt12Invoice::try_from(bytes)?)),
 			STATIC_INVOICE_TLV_TYPE => Ok(Self::StaticInvoice(StaticInvoice::try_from(bytes)?)),
 			_ => Err(Bolt12ParseError::Decode(DecodeError::InvalidValue)),
@@ -132,10 +139,10 @@ impl fmt::Debug for OffersMessage {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			OffersMessage::InvoiceRequest(message) => {
-				write!(f, "{:?}", message.as_tlv_stream())
+				write!(f, "{:?}", message)
 			},
 			OffersMessage::Invoice(message) => {
-				write!(f, "{:?}", message.as_tlv_stream())
+				write!(f, "{:?}", message)
 			},
 			OffersMessage::StaticInvoice(message) => {
 				write!(f, "{:?}", message)

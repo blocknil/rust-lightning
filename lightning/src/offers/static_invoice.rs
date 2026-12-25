@@ -41,6 +41,7 @@ use bitcoin::address::Address;
 use bitcoin::constants::ChainHash;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{self, Keypair, PublicKey, Secp256k1};
+use core::fmt;
 use core::time::Duration;
 
 #[cfg(feature = "std")]
@@ -65,12 +66,19 @@ pub const SIGNATURE_TAG: &'static str = concat!("lightning", "static_invoice", "
 /// [`Offer`]: crate::offers::offer::Offer
 /// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
 /// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StaticInvoice {
 	bytes: Vec<u8>,
 	contents: InvoiceContents,
 	signature: Signature,
 	offer_id: OfferId,
+}
+
+impl fmt::Debug for StaticInvoice {
+	/// Shows nothing of it, since its offer tells who is paid, and messages are logged whole.
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("StaticInvoice(..)")
+	}
 }
 
 impl PartialEq for StaticInvoice {

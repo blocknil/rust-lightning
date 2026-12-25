@@ -82,6 +82,7 @@ use crate::offers::offer::{
 };
 use crate::offers::parse::{Bolt12ParseError, Bolt12SemanticError, ParsedMessage};
 use crate::offers::payer::{PayerContents, PayerTlvStream, PayerTlvStreamRef};
+use crate::offers::payer_name::{self, PayerContact};
 use crate::offers::signer::{Metadata, MetadataMaterial};
 use crate::onion_message::dns_resolution::HumanReadableName;
 use crate::types::features::InvoiceRequestFeatures;
@@ -95,6 +96,7 @@ use bitcoin::constants::ChainHash;
 use bitcoin::network::Network;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{self, Keypair, PublicKey, Secp256k1};
+use core::fmt;
 
 #[cfg(not(c_bindings))]
 use crate::offers::invoice::InvoiceBuilder;
@@ -123,6 +125,7 @@ pub struct InvoiceRequestBuilder<'a, 'b, T: secp256k1::Signing> {
 	invoice_request: InvoiceRequestContentsWithoutPayerSigningPubkey,
 	payer_signing_pubkey: Option<PublicKey>,
 	secp_ctx: Option<&'b Secp256k1<T>>,
+	payer_contact: Option<(PayerContact, Keypair)>,
 }
 
 /// Builds an [`InvoiceRequest`] from an [`Offer`] for the "offer to be paid" flow.
@@ -136,6 +139,7 @@ pub struct InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b> {
 	invoice_request: InvoiceRequestContentsWithoutPayerSigningPubkey,
 	payer_signing_pubkey: Option<PublicKey>,
 	secp_ctx: Option<&'b Secp256k1<secp256k1::All>>,
+	payer_contact: Option<(PayerContact, Keypair)>,
 }
 
 macro_rules! invoice_request_derived_payer_signing_pubkey_builder_methods {
@@ -155,6 +159,7 @@ macro_rules! invoice_request_derived_payer_signing_pubkey_builder_methods {
 				invoice_request: Self::create_contents(offer, metadata),
 				payer_signing_pubkey: None,
 				secp_ctx: Some(secp_ctx),
+				payer_contact: None,
 			}
 		}
 
@@ -255,6 +260,17 @@ macro_rules! invoice_request_builder_methods { (
 		$return_value
 	}
 
+	/// Tells the recipient who we are, as [bLIP 42] has it: our name, the contact secret, and a
+	/// signature with `offer_keys`, the keys of the offer our name resolves to.
+	///
+	/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+	pub(crate) fn payer_contact(
+		$($self_mut)* $self: $self_type, payer_contact: PayerContact, offer_keys: Keypair,
+	) -> $return_type {
+		$self.payer_contact = Some((payer_contact, offer_keys));
+		$return_value
+	}
+
 	fn build_with_checks($($self_mut)* $self: $self_type) -> Result<
 		(UnsignedInvoiceRequest, Option<Keypair>, Option<&'b Secp256k1<$secp_context>>),
 		Bolt12SemanticError
@@ -292,6 +308,10 @@ macro_rules! invoice_request_builder_methods { (
 		// Create the metadata for stateless verification of a Bolt12Invoice.
 		let mut keys = None;
 		let secp_ctx = $self.secp_ctx.clone();
+		let payer_records =
+			$self.payer_contact.as_ref().map_or(Vec::new(), |(contact, offer_keys)| {
+				payer_name::records_before_signature(contact, offer_keys.public_key())
+			});
 		if $self.invoice_request.payer.0.has_derivation_material() {
 			let mut metadata = core::mem::take(&mut $self.invoice_request.payer.0);
 
@@ -302,8 +322,10 @@ macro_rules! invoice_request_builder_methods { (
 				tlv_stream.2.payer_id = $self.payer_signing_pubkey.as_ref();
 			}
 
+			// The records of our name follow the others in the request. Their signature isn't made
+			// yet, see `payer_name::without_payer_name_signature`.
 			let (derived_metadata, derived_keys) =
-				metadata.derive_from(IV_BYTES, tlv_stream, $self.secp_ctx);
+				metadata.derive_from(IV_BYTES, (tlv_stream, WithoutLength(&payer_records)), $self.secp_ctx);
 			metadata = derived_metadata;
 			keys = derived_keys;
 			if let Some(keys) = keys {
@@ -325,7 +347,13 @@ macro_rules! invoice_request_builder_methods { (
 			inner: $self.invoice_request.clone(),
 			payer_signing_pubkey,
 		};
-		let unsigned_invoice_request = UnsignedInvoiceRequest::new($self.offer, invoice_request);
+		#[allow(unused_mut)]
+		let mut unsigned_invoice_request =
+			UnsignedInvoiceRequest::new($self.offer, invoice_request);
+		if let Some((_, offer_keys)) = &$self.payer_contact {
+			let secp_ctx = secp_ctx.expect("our name is only sent with derived payer keys");
+			unsigned_invoice_request.add_payer_records(&payer_records, offer_keys, secp_ctx);
+		}
 
 		(unsigned_invoice_request, keys, secp_ctx)
 	}
@@ -431,9 +459,10 @@ impl<'a, 'b> From<InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b>>
 			invoice_request,
 			payer_signing_pubkey,
 			secp_ctx,
+			payer_contact,
 		} = builder;
 
-		Self { offer, invoice_request, payer_signing_pubkey, secp_ctx }
+		Self { offer, invoice_request, payer_signing_pubkey, secp_ctx, payer_contact }
 	}
 }
 
@@ -517,6 +546,25 @@ impl UnsignedInvoiceRequest {
 		Self { bytes, experimental_bytes, contents, tagged_hash }
 	}
 
+	/// Appends the records of the payer's name and signs the request for it. The request's own
+	/// signature, made afterwards, covers all of them.
+	fn add_payer_records<T: secp256k1::Signing>(
+		&mut self, records_before_signature: &[u8], offer_keys: &Keypair, secp_ctx: &Secp256k1<T>,
+	) {
+		let start = self.experimental_bytes.len() + records_before_signature.len();
+		self.experimental_bytes.extend_from_slice(records_before_signature);
+		self.experimental_bytes.resize(start + payer_name::SIGNATURE_LEN, 0);
+
+		// What is signed doesn't include the record whose place for the signature is still empty.
+		let request = [&self.bytes[..], &self.experimental_bytes[..]].concat();
+		let signature = payer_name::sign(&request, offer_keys, secp_ctx);
+		self.experimental_bytes[start..].copy_from_slice(signature.as_ref());
+
+		let tlv_stream =
+			TlvStream::new(&self.bytes).chain(TlvStream::new(&self.experimental_bytes));
+		self.tagged_hash = TaggedHash::from_tlv_stream(SIGNATURE_TAG, tlv_stream);
+	}
+
 	/// Returns the [`TaggedHash`] of the invoice to sign.
 	pub fn tagged_hash(&self) -> &TaggedHash {
 		&self.tagged_hash
@@ -581,12 +629,20 @@ impl AsRef<TaggedHash> for UnsignedInvoiceRequest {
 ///
 /// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
 /// [`Offer`]: crate::offers::offer::Offer
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct InvoiceRequest {
 	pub(super) bytes: Vec<u8>,
 	pub(super) contents: InvoiceRequestContents,
 	signature: Signature,
+}
+
+impl fmt::Debug for InvoiceRequest {
+	/// Shows nothing of it, since it may hold both sides' names and the contact secret, and events are
+	/// logged whole.
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("InvoiceRequest(..)")
+	}
 }
 
 #[cfg(not(test))]
@@ -924,6 +980,17 @@ macro_rules! invoice_request_verify_method {
 	};
 }
 
+impl InvoiceRequest {
+	/// Whether this request may be answered or paid as far as the payer's name goes: "MUST" be ignored
+	/// if it gives a name without a valid signature for it ([bLIP 42]). To be asked of every request a
+	/// peer sends, and never of one read from our own state.
+	///
+	/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+	pub(crate) fn is_payer_name_signed_if_given(&self) -> bool {
+		payer_name::is_name_signed_if_given(&self.bytes)
+	}
+}
+
 #[cfg(not(c_bindings))]
 impl InvoiceRequest {
 	offer_accessors!(self, self.contents.inner.offer);
@@ -966,6 +1033,8 @@ impl InvoiceRequest {
 		self.signature
 	}
 
+	// Only tests use it.
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn as_tlv_stream(&self) -> FullInvoiceRequestTlvStreamRef<'_> {
 		let (
 			payer_tlv_stream,
