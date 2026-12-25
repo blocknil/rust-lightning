@@ -345,7 +345,7 @@ mod tests {
 	use crate::ln::channelmanager::PaymentId;
 	use crate::ln::inbound_payment::ExpandedKey;
 	use crate::offers::invoice::Bolt12Invoice;
-	use crate::offers::invoice_request::InvoiceRequest;
+	use crate::offers::invoice_request::{InvoiceRequest, InvoiceRequestFields};
 	use crate::offers::nonce::Nonce;
 	use crate::offers::offer::OfferBuilder;
 	use crate::offers::test_utils::*;
@@ -686,6 +686,37 @@ mod tests {
 		assert!(payer_name(&request.bytes).is_some());
 		assert!(payer_name_to_keep(&request.bytes).is_none());
 		assert!(request.is_payer_name_signed_if_given());
+	}
+
+	/// The fields as stored with a payment: read back, readable by a version without them, and one half of a
+	/// name reads as none.
+	#[test]
+	fn stores_the_fields_with_a_payment() {
+		let request = request(Some("alice"));
+		let fields = InvoiceRequestFields {
+			payer_signing_pubkey: payer_pubkey(),
+			quantity: None,
+			payer_note_truncated: None,
+			human_readable_name: None,
+			contact_secret: contact_secret(&request.bytes),
+			payer_bip_353_name: payer_name_to_keep(&request.bytes),
+		};
+		assert!(fields.contact_secret.is_some() && fields.payer_bip_353_name.is_some());
+		let bytes = fields.encode();
+		assert_eq!(InvoiceRequestFields::read(&mut &bytes[..]).unwrap(), fields);
+
+		// All new types are odd, so that they can be skipped.
+		let records = &bytes[1..];
+		let types: Vec<u64> = TlvStream::new(records).map(|record| record.r#type).collect();
+		assert_eq!(types, [0, 7, 11, 13]);
+
+		let without_key: Vec<u8> = TlvStream::new(records)
+			.filter(|record| record.r#type != 13)
+			.flat_map(|record| record.record_bytes.to_vec())
+			.collect();
+		let without_key = [&[without_key.len() as u8][..], &without_key[..]].concat();
+		let read = InvoiceRequestFields::read(&mut &without_key[..]).unwrap();
+		assert_eq!(read, InvoiceRequestFields { payer_bip_353_name: None, ..fields });
 	}
 
 	#[test]

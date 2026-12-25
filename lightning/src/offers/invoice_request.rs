@@ -82,7 +82,7 @@ use crate::offers::offer::{
 };
 use crate::offers::parse::{Bolt12ParseError, Bolt12SemanticError, ParsedMessage};
 use crate::offers::payer::{PayerContents, PayerTlvStream, PayerTlvStreamRef};
-use crate::offers::payer_name::{self, PayerContact};
+use crate::offers::payer_name::{self, ContactSecret, PayerBip353Name, PayerContact};
 use crate::offers::signer::{Metadata, MetadataMaterial};
 use crate::onion_message::dns_resolution::HumanReadableName;
 use crate::types::features::InvoiceRequestFeatures;
@@ -1105,7 +1105,7 @@ macro_rules! invoice_request_respond_with_derived_signing_pubkey_methods { (
 } }
 
 macro_rules! fields_accessor {
-	($self:ident, $inner:expr) => {
+	($self: ident, $inner: expr, $request: expr) => {
 		/// Fetch the [`InvoiceRequestFields`] for this verified invoice.
 		///
 		/// These are fields which we expect to be useful when receiving a payment for this invoice
@@ -1132,6 +1132,10 @@ macro_rules! fields_accessor {
 					// down to the nearest valid UTF-8 code point boundary.
 					.map(|s| UntrustedString(string_truncate_safe(s, PAYER_NOTE_LIMIT))),
 				human_readable_name: $self.offer_from_hrn().clone(),
+				// The signature is checked here again: a request stored by a version that didn't know
+				// these records was never checked.
+				contact_secret: payer_name::contact_secret(&$request.bytes),
+				payer_bip_353_name: payer_name::payer_name_to_keep(&$request.bytes),
 			}
 		}
 	};
@@ -1140,7 +1144,7 @@ macro_rules! fields_accessor {
 impl VerifiedInvoiceRequest<DerivedSigningPubkey> {
 	offer_accessors!(self, self.inner.contents.inner.offer);
 	invoice_request_accessors!(self, self.inner.contents);
-	fields_accessor!(self, self.inner.contents);
+	fields_accessor!(self, self.inner.contents, self.inner);
 
 	#[cfg(not(c_bindings))]
 	invoice_request_respond_with_derived_signing_pubkey_methods!(
@@ -1159,7 +1163,7 @@ impl VerifiedInvoiceRequest<DerivedSigningPubkey> {
 impl VerifiedInvoiceRequest<ExplicitSigningPubkey> {
 	offer_accessors!(self, self.inner.contents.inner.offer);
 	invoice_request_accessors!(self, self.inner.contents);
-	fields_accessor!(self, self.inner.contents);
+	fields_accessor!(self, self.inner.contents, self.inner);
 
 	#[cfg(not(c_bindings))]
 	invoice_request_respond_with_explicit_signing_pubkey_methods!(
@@ -1178,7 +1182,7 @@ impl VerifiedInvoiceRequest<ExplicitSigningPubkey> {
 impl InvoiceRequestVerifiedFromOffer {
 	offer_accessors!(self, self.inner().contents.inner.offer);
 	invoice_request_accessors!(self, self.inner().contents);
-	fields_accessor!(self, self.inner().contents);
+	fields_accessor!(self, self.inner().contents, self.inner());
 }
 
 /// `String::truncate(new_len)` panics if you split inside a UTF-8 code point,
@@ -1575,6 +1579,14 @@ pub struct InvoiceRequestFields {
 
 	/// The Human Readable Name which the sender indicated they were paying to.
 	pub human_readable_name: Option<HumanReadableName>,
+
+	/// What the payer and we recognize each other's payments by, if they sent it.
+	pub contact_secret: Option<ContactSecret>,
+
+	/// The payer's own name and the key that signed for it. Only with a valid signature, and left out if
+	/// it is longer than 128 bytes. Whether the name is the payer's still has to be checked, see
+	/// [`PayerBip353Name`].
+	pub payer_bip_353_name: Option<PayerBip353Name>,
 }
 
 /// The maximum number of characters included in [`InvoiceRequestFields::payer_note_truncated`].
@@ -1592,6 +1604,10 @@ impl Writeable for InvoiceRequestFields {
 			(1, self.human_readable_name, option),
 			(2, self.quantity.map(|v| HighZeroBytesDroppedBigSize(v)), option),
 			(4, self.payer_note_truncated.as_ref().map(|s| WithoutLength(&s.0)), option),
+			(7, self.contact_secret, option),
+			// 9 is left for the payer's offer.
+			(11, self.payer_bip_353_name.as_ref().map(|payer| &payer.name), option),
+			(13, self.payer_bip_353_name.as_ref().map(|payer| payer.offer_signing_key), option),
 		});
 		Ok(())
 	}
@@ -1604,13 +1620,26 @@ impl Readable for InvoiceRequestFields {
 			(1, human_readable_name, option),
 			(2, quantity, (option, encoding: (u64, HighZeroBytesDroppedBigSize))),
 			(4, payer_note_truncated, (option, encoding: (String, WithoutLength))),
+			(7, contact_secret, option),
+			(11, payer_name, option),
+			(13, payer_offer_signing_key, option),
 		});
+
+		// They are written together. One alone tells nothing, and isn't worth failing to read a payment.
+		let payer_bip_353_name = match (payer_name, payer_offer_signing_key) {
+			(Some(name), Some(offer_signing_key)) => {
+				Some(PayerBip353Name { name, offer_signing_key })
+			},
+			_ => None,
+		};
 
 		Ok(InvoiceRequestFields {
 			payer_signing_pubkey: payer_signing_pubkey.0.unwrap(),
 			quantity,
 			payer_note_truncated: payer_note_truncated.map(|s| UntrustedString(s)),
 			human_readable_name,
+			contact_secret,
+			payer_bip_353_name,
 		})
 	}
 }
@@ -3209,6 +3238,8 @@ mod tests {
 						quantity: Some(1),
 						payer_note_truncated: Some(UntrustedString(expected_payer_note)),
 						human_readable_name: None,
+						contact_secret: None,
+						payer_bip_353_name: None,
 					}
 				);
 
