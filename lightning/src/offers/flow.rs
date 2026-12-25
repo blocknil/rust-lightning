@@ -17,7 +17,7 @@ use core::time::Duration;
 
 use bitcoin::block::Header;
 use bitcoin::constants::ChainHash;
-use bitcoin::secp256k1::{self, PublicKey, Secp256k1};
+use bitcoin::secp256k1::{self, Keypair, PublicKey, Secp256k1};
 
 use crate::blinded_path::message::{
 	AsyncPaymentsContext, BlindedMessagePath, MessageContext, MessageForwardNode, OffersContext,
@@ -1322,6 +1322,21 @@ impl<MR: MessageRouter, L: Logger> OffersMessageFlow<MR, L> {
 	pub fn get_async_receive_offer(&self) -> Result<(Offer, bool), ()> {
 		let mut cache = self.async_receive_offer_cache.lock().unwrap();
 		cache.get_async_receive_offer(self.duration_since_epoch())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn test_change_pending_offers_messages(
+		&self, mut change: impl FnMut(&mut OffersMessage),
+	) {
+		let mut messages = self.pending_offers_messages.lock().unwrap();
+		messages.iter_mut().for_each(|(message, _)| change(message));
+	}
+
+	/// The signing keys of `offer`, if it is one of our offers for receiving async payments that hasn't
+	/// expired.
+	pub(crate) fn async_receive_offer_keys(&self, offer: &Offer) -> Option<Keypair> {
+		let nonce = self.async_receive_offer_cache.lock().unwrap().offer_nonce(offer)?;
+		offer.signing_keys(nonce, &self.inbound_payment_key, &self.secp_ctx)
 	}
 
 	#[cfg(test)]

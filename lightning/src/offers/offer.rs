@@ -850,6 +850,15 @@ impl OfferFromHrn {
 
 #[cfg(test)]
 impl Offer {
+	/// The offer's signing keys, if they were derived from `nonce` and `expanded_key`.
+	pub(super) fn signing_keys<T: secp256k1::Signing>(
+		&self, nonce: Nonce, expanded_key: &ExpandedKey, secp_ctx: &Secp256k1<T>,
+	) -> Option<Keypair> {
+		let verified =
+			self.contents.verify_using_recipient_data(&self.bytes, nonce, expanded_key, secp_ctx);
+		verified.ok().and_then(|(_, keys)| keys)
+	}
+
 	pub(super) fn as_tlv_stream(&self) -> FullOfferTlvStreamRef<'_> {
 		self.contents.as_tlv_stream()
 	}

@@ -258,6 +258,13 @@ impl AsyncReceiveOfferCache {
 			.ok_or(())
 	}
 
+	/// The nonce that `offer`'s signing key was derived with, if it is one of ours.
+	pub(super) fn offer_nonce(&self, offer: &Offer) -> Option<Nonce> {
+		self.offers_with_idx()
+			.find(|(_, cached)| cached.offer == *offer)
+			.map(|(_, cached)| cached.offer_nonce)
+	}
+
 	/// Remove expired offers from the cache, returning the first slot number in the cache that needs
 	/// a new offer, if any exist.
 	pub(super) fn prune_expired_offers(
