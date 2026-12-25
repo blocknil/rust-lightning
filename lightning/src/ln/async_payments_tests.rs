@@ -14,6 +14,7 @@ use crate::blinded_path::message::{
 };
 use crate::blinded_path::payment::{AsyncBolt12OfferContext, BlindedPaymentTlvs};
 use crate::blinded_path::payment::{DummyTlvs, PaymentContext};
+use crate::blinded_path::IntroductionNode;
 use crate::chain::channelmonitor::{HTLC_FAIL_BACK_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS};
 use crate::events::{
 	Event, EventsProvider, HTLCHandlingFailureReason, HTLCHandlingFailureType, PaidBolt12Invoice,
@@ -373,6 +374,49 @@ fn expect_offer_paths_requests(recipient: &Node, next_hop_nodes: &[&Node]) {
 		|_| false,
 	);
 	assert!(!offer_paths_reqs.is_empty());
+}
+
+/// Checks how many copies of the updated invoice the recipient sent. Different reply paths
+/// can carry copies of the same invoice, so check every copy and deliver just one to the server.
+///
+/// Drains the recipient's messages and the server's events. If an invoice was sent, the server
+/// must request persistence in the original slot.
+fn check_invoice_refresh(
+	server: &Node, recipient: &Node, expected_invoice_slot: u16,
+	expected_messages: core::ops::RangeInclusive<usize>,
+) -> Option<StaticInvoice> {
+	let pending_oms = recipient.onion_messenger.release_pending_msgs();
+	let messages: Vec<_> = pending_oms
+		.values()
+		.flatten()
+		.filter_map(|msg| match server.onion_messenger.peel_onion_message(msg).unwrap() {
+			PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(update), _, _) => {
+				Some((msg, update.invoice))
+			},
+			_ => None,
+		})
+		.collect();
+	assert!(
+		expected_messages.contains(&messages.len()),
+		"Expected {expected_messages:?} invoice messages, got {}",
+		messages.len()
+	);
+	if let Some(((msg, invoice), copies)) = messages.split_first() {
+		for (_, copy) in copies {
+			assert_eq!(copy, invoice);
+		}
+		server.onion_messenger.handle_onion_message(recipient.node.get_our_node_id(), msg);
+	}
+	let mut events = server.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), usize::from(!messages.is_empty()));
+	match events.pop() {
+		Some(Event::PersistStaticInvoice { invoice, invoice_slot, .. }) => {
+			assert_eq!(invoice_slot, expected_invoice_slot);
+			Some(invoice)
+		},
+		None => None,
+		_ => panic!("Expected a static invoice to persist"),
+	}
 }
 
 fn extract_invoice_request_om<'a>(
@@ -2417,6 +2461,163 @@ fn refresh_static_invoices_for_pending_offers() {
 			})
 			.unwrap();
 	}
+}
+
+#[test]
+fn refresh_static_invoices_on_channel_update() {
+	// The first changed update refreshes immediately. Further changes to the same channel must
+	// coalesce until the timer tick, which also restores the immediate refresh allowance.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	let server = &nodes[0];
+	let recipient = &nodes[1];
+
+	let channel = server.node.list_channels().remove(0);
+	let mut channel_config = channel.config.unwrap();
+
+	// Change the forwarding fee and deliver the resulting update to the recipient. Return the
+	// message so the test can also replay it without changing any forwarding parameters.
+	let mut send_changed_update = || {
+		channel_config.forwarding_fee_base_msat += 1;
+		server
+			.node
+			.update_channel_config(
+				&recipient.node.get_our_node_id(),
+				&[channel.channel_id],
+				&channel_config,
+			)
+			.unwrap();
+		let channel_update = get_event_msg!(
+			server,
+			MessageSendEvent::SendChannelUpdate,
+			recipient.node.get_our_node_id()
+		);
+		recipient.node.handle_channel_update(server.node.get_our_node_id(), &channel_update);
+		channel_update
+	};
+
+	// No invoice server is configured yet, so channel setup and later fee changes must not leave
+	// refresh requests behind. The timer skips invoice refreshes on these nodes, so it would never
+	// clear any requests recorded here.
+	assert!(!recipient.node.flow.test_has_static_invoice_refresh_requests());
+	for _ in 0..2 {
+		send_changed_update();
+		assert!(!recipient.node.flow.test_has_static_invoice_refresh_requests());
+	}
+	recipient.node.timer_tick_occurred();
+	assert!(!recipient.node.flow.test_has_static_invoice_refresh_requests());
+
+	let recipient_id = vec![42; 32];
+	let inv_server_paths =
+		server.node.blinded_paths_for_async_recipient(recipient_id.clone(), None).unwrap();
+	recipient.node.set_paths_to_static_invoice_server(inv_server_paths).unwrap();
+	expect_offer_paths_requests(&nodes[1], &[&nodes[0]]);
+
+	// Configure the server and build a ready offer. Earlier channel updates must not leave any
+	// requests that could cause an unnecessary refresh now that an invoice exists.
+	let flow_res = pass_static_invoice_server_messages(server, recipient, recipient_id);
+	assert!(!recipient.node.flow.test_has_static_invoice_refresh_requests());
+
+	// Start a new timer interval before changing the channel. No invoice should be sent yet:
+	// the offer is ready, and no channel details have changed since its invoice was created.
+	recipient.node.timer_tick_occurred();
+	check_invoice_refresh(server, recipient, flow_res.invoice_slot, 0..=0);
+
+	// The first changed update must refresh the invoice immediately.
+	send_changed_update();
+	check_invoice_refresh(server, recipient, flow_res.invoice_slot, 1..=1);
+
+	// Further fee changes on this channel must wait for the timer tick.
+	for _ in 0..3 {
+		send_changed_update();
+		check_invoice_refresh(server, recipient, flow_res.invoice_slot, 0..=0);
+	}
+
+	// The timer must send one updated invoice for all the changes that were waiting.
+	recipient.node.timer_tick_occurred();
+	check_invoice_refresh(server, recipient, flow_res.invoice_slot, 1..=1);
+
+	// The timer also resets the allowance: the next change must refresh immediately.
+	let channel_update = send_changed_update();
+	check_invoice_refresh(server, recipient, flow_res.invoice_slot, 1..=1);
+
+	// Replay the same update before and after the timer restores the immediate refresh
+	// allowance. Neither replay should send an invoice or schedule one for the next tick.
+	for _ in 0..2 {
+		recipient.node.handle_channel_update(server.node.get_our_node_id(), &channel_update);
+		check_invoice_refresh(server, recipient, flow_res.invoice_slot, 0..=0);
+		recipient.node.timer_tick_occurred();
+		check_invoice_refresh(server, recipient, flow_res.invoice_slot, 0..=0);
+	}
+}
+
+#[test]
+fn refresh_static_invoices_on_channel_close() {
+	// Closing one channel must refresh invoices using the remaining usable channel immediately.
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, None, None]);
+	let nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+	create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	create_unannounced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0);
+	create_unannounced_chan_between_nodes_with_value(&nodes, 2, 3, 1_000_000, 0);
+	let server = &nodes[1];
+	let recipient = &nodes[2];
+	let surviving_peer = &nodes[3];
+
+	let recipient_id = vec![42; 32];
+	let inv_server_paths =
+		server.node.blinded_paths_for_async_recipient(recipient_id.clone(), None).unwrap();
+	recipient.node.set_paths_to_static_invoice_server(inv_server_paths).unwrap();
+	expect_offer_paths_requests(recipient, &[server, surviving_peer]);
+	let flow_res = pass_static_invoice_server_messages(server, recipient, recipient_id);
+
+	// Each peer has one channel to the recipient. Check that the original invoice includes
+	// a path through the peer whose channel we are about to close.
+	let server_id = server.node.get_our_node_id();
+	assert!(flow_res
+		.invoice
+		.payment_paths()
+		.iter()
+		.any(|path| path.introduction_node() == &IntroductionNode::NodeId(server_id)));
+
+	let channel_id = recipient.node.list_channels_with_counterparty(&server_id)[0].channel_id;
+	recipient
+		.node
+		.force_close_broadcasting_latest_txn(&channel_id, &server_id, "test".to_owned())
+		.unwrap();
+	check_added_monitors(recipient, 1);
+	// Force-closing also sends the usual channel error to the peer.
+	assert!(recipient
+		.node
+		.get_and_clear_pending_msg_events()
+		.into_iter()
+		.any(|event| matches!(event, MessageSendEvent::HandleError { .. })));
+	assert!(recipient
+		.node
+		.get_and_clear_pending_events()
+		.into_iter()
+		.any(|event| matches!(event, Event::ChannelClosed { channel_id: closed_id, .. } if closed_id == channel_id)));
+
+	// The recipient still has two connected peers after closing the channel, so it can
+	// provide multiple reply paths for the same refreshed invoice.
+	let updated = check_invoice_refresh(
+		server,
+		recipient,
+		flow_res.invoice_slot,
+		1..=TEST_OFFERS_MESSAGE_REQUEST_LIMIT,
+	)
+	.unwrap();
+	assert_eq!(updated.offer_id(), flow_res.invoice.offer_id());
+	let paths = updated.payment_paths();
+	assert_eq!(paths.len(), 1);
+	assert_eq!(
+		paths[0].introduction_node(),
+		&IntroductionNode::NodeId(surviving_peer.node.get_our_node_id())
+	);
 }
 
 #[cfg_attr(feature = "std", ignore)]
