@@ -858,6 +858,11 @@ struct Peer {
 	msgs_sent_since_pong: usize,
 	awaiting_pong_timer_tick_intervals: i64,
 	received_message_since_timer_tick: bool,
+	/// Tells this connection from every other one, including earlier and later ones to the same
+	/// peer. See [`PeerPing`].
+	connection_number: u64,
+	/// How often anything at all has been read from this connection. See [`PeerPing`].
+	reads: u64,
 	sent_gossip_timestamp_filter: bool,
 
 	/// Indicates we've received a `channel_announcement` or `channel_update` since the last time
@@ -871,7 +876,41 @@ struct Peer {
 	message_batch: Option<MessageBatch>,
 }
 
+/// A moment in the life of one connection to a peer, as returned by [`PeerManager::ping_peer`].
+///
+/// It stays bound to that connection: once the connection has ended it says nothing about a later
+/// one to the same peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerPing {
+	connection_number: u64,
+	reads: u64,
+}
+
+/// What has happened on a connection since a [`PeerPing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerSincePing {
+	/// The peer has sent something, or its silence is our own backpressure.
+	Heard,
+	/// Nothing has been received from the peer.
+	Silent,
+	/// The connection has ended. The peer may be connected again by now.
+	ConnectionEnded,
+}
+
 impl Peer {
+	/// What has happened since `ping`, which may be of another connection.
+	fn since_ping(&self, ping: &PeerPing) -> PeerSincePing {
+		if self.connection_number != ping.connection_number {
+			PeerSincePing::ConnectionEnded
+		} else if self.reads != ping.reads || self.stashed_gossip_msg.is_some() {
+			// While a gossip message is stashed we handle nothing the peer sends, the reply to a ping
+			// included, as in `PeerManager::timer_tick_occurred`.
+			PeerSincePing::Heard
+		} else {
+			PeerSincePing::Silent
+		}
+	}
+
 	/// True after we've processed the [`msgs::Init`] message and called relevant `peer_connected`
 	/// handler methods. Thus, this implies we've finished our handshake and can talk to this peer
 	/// normally.
@@ -1144,6 +1183,7 @@ pub struct PeerManager<
 	ephemeral_key_midstate: Sha256Engine,
 
 	peer_counter: AtomicCounter,
+	connection_counter: AtomicCounter,
 
 	gossip_processing_backlogged: AtomicBool,
 	gossip_processing_backlog_lifted: AtomicBool,
@@ -1371,6 +1411,7 @@ impl<
 			event_processing_state: AtomicI32::new(0),
 			ephemeral_key_midstate,
 			peer_counter: AtomicCounter::new(),
+			connection_counter: AtomicCounter::new(),
 			gossip_processing_backlogged: AtomicBool::new(false),
 			gossip_processing_backlog_lifted: AtomicBool::new(false),
 			gossip_blocked_peers: Mutex::new(VecDeque::new()),
@@ -1509,6 +1550,8 @@ impl<
 					msgs_sent_since_pong: 0,
 					awaiting_pong_timer_tick_intervals: 0,
 					received_message_since_timer_tick: false,
+					connection_number: self.connection_counter.next(),
+					reads: 0,
 					sent_gossip_timestamp_filter: false,
 
 					received_channel_gossip_since_backlogged: false,
@@ -1574,6 +1617,8 @@ impl<
 					msgs_sent_since_pong: 0,
 					awaiting_pong_timer_tick_intervals: 0,
 					received_message_since_timer_tick: false,
+					connection_number: self.connection_counter.next(),
+					reads: 0,
 					sent_gossip_timestamp_filter: false,
 
 					received_channel_gossip_since_backlogged: false,
@@ -1773,6 +1818,7 @@ impl<
 			let peers = self.peers.read().unwrap();
 			if let Some(peer_mutex) = peers.get(peer_descriptor) {
 				let mut peer = peer_mutex.lock().unwrap();
+				peer.reads = peer.reads.wrapping_add(1);
 				if peer.stashed_read_processing || peer.stashed_read_data.is_some() {
 					match peer.stashed_read_data.as_mut() {
 						Some(stash) => stash.extend_from_slice(data),
@@ -3834,6 +3880,74 @@ impl<
 		}
 	}
 
+	/// Sends a ping to one connected peer now, unless one it hasn't answered yet is on its way, and
+	/// returns the moment from which to look for a sign of life with [`Self::peer_since_ping`] or
+	/// [`Self::disconnect_if_silent_since`].
+	///
+	/// [`Self::timer_tick_occurred`] finds a connection that died without being closed, say because
+	/// the peer's network is gone, only one to two ticks later, and until then the peer counts as
+	/// connected. This lets a caller that is about to rely on one particular peer, for example to
+	/// forward it an HTLC, find out sooner, and without shortening the time every other peer has to
+	/// answer.
+	///
+	/// Returns `None` if the peer isn't connected or hasn't completed the initial handshake.
+	///
+	/// May call [`send_data`] on the peer's [`SocketDescriptor`]. Thus, be very careful with
+	/// reentrancy issues!
+	///
+	/// [`send_data`]: SocketDescriptor::send_data
+	pub fn ping_peer(&self, their_node_id: &PublicKey) -> Option<PeerPing> {
+		let peers = self.peers.read().unwrap();
+		let mut descriptor = self.node_id_to_descriptor.lock().unwrap().get(their_node_id)?.clone();
+		let mut peer = peers.get(&descriptor)?.lock().unwrap();
+		if !peer.handshake_complete() {
+			return None;
+		}
+		let ping = PeerPing { connection_number: peer.connection_number, reads: peer.reads };
+		self.maybe_send_extra_ping(&mut peer);
+		self.do_attempt_write_data(&mut descriptor, &mut peer, false);
+		Some(ping)
+	}
+
+	/// Returns whether anything has been received from the peer since `ping`. Any data counts, not
+	/// only the pong.
+	pub fn peer_since_ping(&self, their_node_id: &PublicKey, ping: &PeerPing) -> PeerSincePing {
+		let peers = self.peers.read().unwrap();
+		let descriptor = self.node_id_to_descriptor.lock().unwrap().get(their_node_id).cloned();
+		match descriptor.and_then(|descriptor| peers.get(&descriptor)) {
+			Some(peer) => peer.lock().unwrap().since_ping(ping),
+			None => PeerSincePing::ConnectionEnded,
+		}
+	}
+
+	/// Disconnects the peer if nothing has been received from it since `ping`, in one step: neither
+	/// a sign of life nor a new connection of the peer can slip in between. Returns what was found;
+	/// the peer was disconnected if that is [`PeerSincePing::Silent`]. No channel is failed.
+	///
+	/// If a peer is disconnected, this will call [`disconnect_socket`] on its descriptor. Thus, be
+	/// very careful about reentrancy issues.
+	///
+	/// [`disconnect_socket`]: SocketDescriptor::disconnect_socket
+	pub fn disconnect_if_silent_since(
+		&self, their_node_id: &PublicKey, ping: &PeerPing,
+	) -> PeerSincePing {
+		// Held for writing throughout, so no data is read and no connection made in between.
+		let mut peers = self.peers.write().unwrap();
+		let descriptor = self.node_id_to_descriptor.lock().unwrap().get(their_node_id).cloned();
+		let Some(descriptor) = descriptor else { return PeerSincePing::ConnectionEnded };
+		let since = match peers.get(&descriptor) {
+			Some(peer) => peer.lock().unwrap().since_ping(ping),
+			None => PeerSincePing::ConnectionEnded,
+		};
+		if since == PeerSincePing::Silent {
+			self.node_id_to_descriptor.lock().unwrap().remove(their_node_id);
+			if let Some(peer) = peers.remove(&descriptor) {
+				self.do_disconnect(descriptor, &*peer.lock().unwrap(), "no answer to a ping");
+			}
+		}
+		since
+	}
+
 	/// Send pings to each peer and disconnect those which did not respond to the last round of
 	/// pings.
 	///
@@ -4778,6 +4892,80 @@ mod tests {
 		// The message handlers should have been informed of the disconnection.
 		assert!(cfgs[0].chan_handler.conn_tracker.connected_peers.lock().unwrap().is_empty());
 		assert!(cfgs[0].routing_handler.conn_tracker.connected_peers.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn a_pinged_peer_that_answers_stays_connected() {
+		let cfgs = create_peermgr_cfgs(2);
+		let peers = create_network(2, &cfgs);
+		let (mut fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
+		let peer_b = peers[1].node_signer.get_node_id(Recipient::Node).unwrap();
+
+		let ping = peers[0].ping_peer(&peer_b).unwrap();
+		assert_eq!(peers[0].peer_since_ping(&peer_b, &ping), PeerSincePing::Silent);
+		// One ping is enough: asked again before the answer, no second one is sent.
+		let sent = fd_a.outbound_data.lock().unwrap().len();
+		assert!(sent > 0);
+		assert_eq!(peers[0].ping_peer(&peer_b), Some(ping));
+		assert_eq!(fd_a.outbound_data.lock().unwrap().len(), sent);
+
+		let ping_data = fd_a.outbound_data.lock().unwrap().split_off(0);
+		peers[1].read_event(&mut fd_b, &ping_data).unwrap();
+		peers[1].process_events();
+		let pong_data = fd_b.outbound_data.lock().unwrap().split_off(0);
+		peers[0].read_event(&mut fd_a, &pong_data).unwrap();
+
+		assert_eq!(peers[0].peer_since_ping(&peer_b, &ping), PeerSincePing::Heard);
+		assert_eq!(peers[0].disconnect_if_silent_since(&peer_b, &ping), PeerSincePing::Heard);
+		assert!(peers[0].peer_by_node_id(&peer_b).is_some());
+		// The next ping starts anew, and the usual timer goes on.
+		let next = peers[0].ping_peer(&peer_b).unwrap();
+		assert_eq!(peers[0].peer_since_ping(&peer_b, &next), PeerSincePing::Silent);
+		peers[0].timer_tick_occurred();
+		assert!(peers[0].peer_by_node_id(&peer_b).is_some());
+		peers[0].timer_tick_occurred();
+		assert!(peers[0].peer_by_node_id(&peer_b).is_none());
+	}
+
+	#[test]
+	fn a_silent_peer_is_disconnected_but_not_its_next_connection() {
+		let cfgs = create_peermgr_cfgs(2);
+		let peers = create_network(2, &cfgs);
+		let peer_b = peers[1].node_signer.get_node_id(Recipient::Node).unwrap();
+		assert_eq!(peers[0].ping_peer(&peer_b), None);
+
+		let (_, fd_b) = establish_connection(&peers[0], &peers[1]);
+		let ping = peers[0].ping_peer(&peer_b).unwrap();
+		assert_eq!(peers[0].disconnect_if_silent_since(&peer_b, &ping), PeerSincePing::Silent);
+		assert!(peers[0].peer_by_node_id(&peer_b).is_none());
+		assert!(peers[0].peers.read().unwrap().is_empty());
+		assert!(peers[0].node_id_to_descriptor.lock().unwrap().is_empty());
+		assert_eq!(peers[0].peer_since_ping(&peer_b, &ping), PeerSincePing::ConnectionEnded);
+
+		// The peer is back: what was asked of its old connection doesn't touch the new one.
+		peers[1].socket_disconnected(&fd_b);
+		establish_connection(&peers[0], &peers[1]);
+		assert_eq!(peers[0].peer_since_ping(&peer_b, &ping), PeerSincePing::ConnectionEnded);
+		assert_eq!(
+			peers[0].disconnect_if_silent_since(&peer_b, &ping),
+			PeerSincePing::ConnectionEnded
+		);
+		assert!(peers[0].peer_by_node_id(&peer_b).is_some());
+	}
+
+	#[test]
+	fn a_peer_we_do_not_read_from_is_not_silent() {
+		let cfgs = create_peermgr_cfgs(2);
+		let peers = create_network(2, &cfgs);
+		let (fd_a, _) = establish_connection(&peers[0], &peers[1]);
+		let peer_b = peers[1].node_signer.get_node_id(Recipient::Node).unwrap();
+		let ping = peers[0].ping_peer(&peer_b).unwrap();
+		{
+			let peers_lock = peers[0].peers.read().unwrap();
+			peers_lock.get(&fd_a).unwrap().lock().unwrap().stashed_gossip_msg = Some(Vec::new());
+		}
+		assert_eq!(peers[0].disconnect_if_silent_since(&peer_b, &ping), PeerSincePing::Heard);
+		assert!(peers[0].peer_by_node_id(&peer_b).is_some());
 	}
 
 	#[test]
