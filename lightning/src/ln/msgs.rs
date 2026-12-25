@@ -3977,6 +3977,9 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundOnionPaylo
 		if amt.unwrap_or(0) > MAX_VALUE_MSAT {
 			return Err(DecodeError::InvalidValue);
 		}
+		if invoice_request.as_ref().is_some_and(|invreq| !invreq.is_payer_name_signed_if_given()) {
+			return Err(DecodeError::InvalidValue);
+		}
 		if intro_node_blinding_point.is_some() && update_add_blinding_point.is_some() {
 			return Err(DecodeError::InvalidValue);
 		}
@@ -4163,6 +4166,9 @@ impl<NS: NodeSigner> ReadableArgs<(Option<PublicKey>, NS)> for InboundTrampoline
 		});
 
 		if amt.unwrap_or(0) > MAX_VALUE_MSAT {
+			return Err(DecodeError::InvalidValue);
+		}
+		if invoice_request.as_ref().is_some_and(|invreq| !invreq.is_payer_name_signed_if_given()) {
 			return Err(DecodeError::InvalidValue);
 		}
 		if intro_node_blinding_point.is_some() && update_add_blinding_point.is_some() {
