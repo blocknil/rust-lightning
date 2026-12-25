@@ -991,6 +991,11 @@ impl InvoiceRequest {
 	pub(crate) fn is_payer_name_signed_if_given(&self) -> bool {
 		payer_name::is_name_signed_if_given(&self.bytes)
 	}
+
+	/// Whether this request, one of ours, tells the recipient our name.
+	pub(crate) fn has_payer_name(&self) -> bool {
+		payer_name::payer_name(&self.bytes).is_some()
+	}
 }
 
 #[cfg(not(c_bindings))]

@@ -2927,6 +2927,7 @@ fn creates_and_verifies_payer_proof_after_offer_payment() {
 		amount_msat: Some(10_000_000),
 		fee_paid_msat: None,
 		bolt12_invoice: Some(paid_invoice.clone()),
+		payer_name_sent: None,
 	};
 	let encoded = payment_sent.encode();
 	let decoded = Event::read(&mut &encoded[..]).unwrap().unwrap();

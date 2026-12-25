@@ -17011,39 +17011,44 @@ impl<
 		human_readable_name: Option<HumanReadableName>, create_pending_payment: CPP,
 		payer_contact: Option<PayerContact>,
 	) -> Result<(), Bolt12SemanticError> {
-		let entropy = &self.entropy_source;
-		let nonce = Nonce::from_entropy_source(entropy);
+		let build_request = |payer_contact: Option<PayerContact>| {
+			let nonce = Nonce::from_entropy_source(&self.entropy_source);
+			let builder = self.flow.create_invoice_request_builder(
+				offer, nonce, payment_id,
+			)?;
 
-		let builder = self.flow.create_invoice_request_builder(
-			offer, nonce, payment_id,
-		)?;
-
-		let builder = match quantity {
-			None => builder,
-			Some(quantity) => builder.quantity(quantity)?,
-		};
-		let builder = match amount_msats {
-			None => builder,
-			Some(amount_msats) => builder.amount_msats(amount_msats)?,
-		};
-		let builder = match payer_note {
-			None => builder,
-			Some(payer_note) => builder.payer_note(payer_note),
-		};
-		let builder = match human_readable_name {
-			None => builder,
-			Some(hrn) => builder.sourced_from_human_readable_name(hrn),
-		};
-		let builder = match payer_contact {
-			None => builder,
-			Some(contact) => {
-				let offer_keys = self.flow.async_receive_offer_keys(&contact.offer)
-					.ok_or(Bolt12SemanticError::InvalidSigningPubkey)?;
-				builder.payer_contact(contact, offer_keys)
-			},
+			let builder = match quantity {
+				None => builder,
+				Some(quantity) => builder.quantity(quantity)?,
+			};
+			let builder = match amount_msats {
+				None => builder,
+				Some(amount_msats) => builder.amount_msats(amount_msats)?,
+			};
+			let builder = match &payer_note {
+				None => builder,
+				Some(payer_note) => builder.payer_note(payer_note.clone()),
+			};
+			let builder = match &human_readable_name {
+				None => builder,
+				Some(hrn) => builder.sourced_from_human_readable_name(hrn.clone()),
+			};
+			let builder = match payer_contact {
+				None => builder,
+				Some(contact) => {
+					let offer_keys = self.flow.async_receive_offer_keys(&contact.offer)
+						.ok_or(Bolt12SemanticError::InvalidSigningPubkey)?;
+					builder.payer_contact(contact, offer_keys)
+				},
+			};
+			Ok::<_, Bolt12SemanticError>((builder.build_and_sign()?, nonce))
 		};
 
-		let invoice_request = builder.build_and_sign()?;
+		let request_without_name = match payer_contact {
+			None => None,
+			Some(_) => Some(build_request(None)?.0),
+		};
+		let (invoice_request, nonce) = build_request(payer_contact)?;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
 		let retryable_invoice_request = RetryableInvoiceRequest {
@@ -17051,6 +17056,7 @@ impl<
 			nonce: Some(nonce),
 			// Only retried once enqueued, so a request we fail to enqueue is never sent.
 			needs_retry: false,
+			request_without_name,
 		};
 
 		create_pending_payment(retryable_invoice_request)?;

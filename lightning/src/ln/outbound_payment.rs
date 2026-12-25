@@ -109,6 +109,8 @@ pub(crate) enum PendingOutboundPayment {
 		retry_strategy: Retry,
 		route_params: RouteParameters,
 		invoice_request: InvoiceRequest,
+		// See [`RetryableInvoiceRequest::request_without_name`].
+		request_without_name: Option<InvoiceRequest>,
 		static_invoice: StaticInvoice,
 		// The deadline as duration since the Unix epoch for the async recipient to come online,
 		// after which we'll fail the payment.
@@ -183,15 +185,47 @@ pub(crate) struct RetryableInvoiceRequest {
 	// been written by such a version.
 	pub(crate) nonce: Option<Nonce>,
 	pub(super) needs_retry: bool,
+	// The same request without our name, if `invoice_request` has it ([bLIP 42]). It is never sent as a
+	// message. The payment of a static invoice carries the invoice request in its onion, where our name
+	// may be too much for the route it takes; it then carries this one. The recipient finds in it all it
+	// would in `invoice_request`, and a static invoice, being made before either, fits both.
+	//
+	// Which one is decided while looking for the route, before any HTLC is sent, and then kept: a payment
+	// has one id and one entry in our pending payments, so there is one payment whichever it is.
+	//
+	// This differs from the draft of async payments (https://github.com/lightning/bolts/pull/1149) in what
+	// it says about the field, "the sender's original invoice request": this request is the sender's and
+	// complete, but wasn't sent before. What it demands holds, that it be "the BOLT 12 invoice request
+	// corresponding to this HTLC".
+	//
+	// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+	pub(crate) request_without_name: Option<InvoiceRequest>,
 }
 
 impl_writeable_tlv_based!(RetryableInvoiceRequest, {
 	(0, invoice_request, required),
 	(1, needs_retry, (default_value, true)),
 	(2, nonce, option),
+	(4201, request_without_name, option),
 });
 
 impl PendingOutboundPayment {
+	/// Whether the recipient of this payment of `invoice` was told our name with it, if we know.
+	fn payer_name_sent(&self, invoice: Option<&PaidBolt12Invoice>) -> Option<bool> {
+		match (invoice?, self) {
+			// It repeats the request it answers.
+			(PaidBolt12Invoice::Bolt12Invoice(invoice), _) => {
+				Some(invoice.payer_bip_353_name().is_some())
+			},
+			// Not known if the payment was put together again from a `ChannelMonitor`.
+			(
+				PaidBolt12Invoice::StaticInvoice(_),
+				PendingOutboundPayment::Retryable { invoice_request: Some(request), .. },
+			) => Some(request.has_payer_name()),
+			_ => None,
+		}
+	}
+
 	fn bolt12_invoice(&self) -> Option<&PaidBolt12Invoice> {
 		match self {
 			PendingOutboundPayment::Retryable { bolt12_invoice, .. } => bolt12_invoice.as_ref(),
@@ -1181,7 +1215,7 @@ impl OutboundPayments {
 		let route_params = Self::bolt12_route_params(invoice, invoice.amount_msats(), params_config);
 		let invoice = PaidBolt12Invoice::Bolt12Invoice(invoice.clone());
 		self.send_payment_for_bolt12_invoice_internal(
-			payment_id, payment_hash, None, None, invoice, route_params, retry_strategy, false, None,
+			payment_id, payment_hash, None, None, None, invoice, route_params, retry_strategy, false, None,
 			router, first_hops, inflight_htlcs, entropy_source, node_signer, node_id_lookup, secp_ctx,
 			best_block_height, pending_events, send_payment_along_path, logger,
 		)
@@ -1255,6 +1289,7 @@ impl OutboundPayments {
 			payment_hash,
 			None,
 			None,
+			None,
 			invoice,
 			route_params,
 			retry_strategy,
@@ -1280,7 +1315,7 @@ impl OutboundPayments {
 	>(
 		&self, payment_id: PaymentId, payment_hash: PaymentHash,
 		keysend_preimage: Option<PaymentPreimage>, invoice_request: Option<&InvoiceRequest>,
-		bolt12_invoice: PaidBolt12Invoice,
+		request_without_name: Option<&InvoiceRequest>, bolt12_invoice: PaidBolt12Invoice,
 		mut route_params: RouteParameters, retry_strategy: Retry, hold_htlcs_at_next_hop: bool,
 		total_mpp_amount_msat_override: Option<u64>, router: &R,
 		first_hops: Vec<ChannelDetails>, inflight_htlcs: IH, entropy_source: &ES, node_signer: &NS,
@@ -1323,11 +1358,30 @@ impl OutboundPayments {
 			custom_tlvs: vec![],
 			total_mpp_amount_msat: total_mpp_amount_msat_override.unwrap_or(route_params.final_value_msat),
 		};
-		let route = match self.find_initial_route(
+		let mut invoice_request = invoice_request;
+		// Looking for a route lowers `route_params`' maximum path length to what the onion has room for.
+		let params_without_name = request_without_name.map(|_| route_params.clone());
+		let mut route_res = self.find_initial_route(
 			payment_id, payment_hash, &recipient_onion, keysend_preimage, invoice_request,
 			&mut route_params, router, &first_hops, &inflight_htlcs, node_signer, best_block_height,
 			logger,
-		) {
+		);
+		if let (
+			Err(RetryableSendFailure::RouteNotFound | RetryableSendFailure::OnionPacketSizeExceeded),
+			Some(params), Some(_),
+		) = (&route_res, params_without_name, request_without_name) {
+			// No HTLC was sent, so the request can still be another one, see
+			// `RetryableInvoiceRequest::request_without_name`.
+			log_info!(logger, "Leaving our name out of payment {} to find a route for it", payment_id);
+			route_params = params;
+			invoice_request = request_without_name;
+			route_res = self.find_initial_route(
+				payment_id, payment_hash, &recipient_onion, keysend_preimage, invoice_request,
+				&mut route_params, router, &first_hops, &inflight_htlcs, node_signer,
+				best_block_height, logger,
+			);
+		}
+		let route = match route_res {
 			Ok(route) => route,
 			Err(e) => {
 				let reason = match e {
@@ -1354,11 +1408,10 @@ impl OutboundPayments {
 					onion_session_privs
 				},
 				PendingOutboundPayment::StaticInvoiceReceived { .. } => {
-					let invreq = if let PendingOutboundPayment::StaticInvoiceReceived { invoice_request, .. } = entry.remove() {
-						invoice_request
-					} else { unreachable!() };
+					entry.remove();
+					// What the route was found for, and so what any retry has to send as well.
 					let (retryable_payment, onion_session_privs) = Self::create_pending_payment(
-						payment_hash, recipient_onion.clone(), keysend_preimage, Some(invreq), Some(bolt12_invoice.clone()), &route,
+						payment_hash, recipient_onion.clone(), keysend_preimage, invoice_request.cloned(), Some(bolt12_invoice.clone()), &route,
 						Some(retry_strategy), payment_params, entropy_source, best_block_height
 					);
 					outbounds.insert(payment_id, retryable_payment);
@@ -1418,10 +1471,10 @@ impl OutboundPayments {
 					route_params_config,
 					..
 				} => {
-					let invreq = &retryable_invoice_request
+					let retryable_request = retryable_invoice_request
 						.as_ref()
-						.ok_or(Bolt12PaymentError::UnexpectedInvoice)?
-						.invoice_request;
+						.ok_or(Bolt12PaymentError::UnexpectedInvoice)?;
+					let invreq = &retryable_request.invoice_request;
 					if !invoice.is_from_same_offer(invreq) {
 						return Err(Bolt12PaymentError::UnexpectedInvoice);
 					}
@@ -1466,13 +1519,21 @@ impl OutboundPayments {
 						route_params.max_total_routing_fee_msat = Some(max_fee_msat);
 					}
 
-					if let Err(()) = onion_utils::set_max_path_length(
-						&mut route_params,
-						&RecipientOnionFields::spontaneous_empty(amount_msat),
-						Some(keysend_preimage),
-						Some(invreq),
-						best_block_height,
-					) {
+					// Only checks that the onion has room. The maximum path length is worked out again when
+					// looking for the route, for the request the onion then carries.
+					let has_room_for = |invreq: &InvoiceRequest| {
+						onion_utils::set_max_path_length(
+							&mut route_params.clone(),
+							&RecipientOnionFields::spontaneous_empty(amount_msat),
+							Some(keysend_preimage),
+							Some(invreq),
+							best_block_height,
+						)
+						.is_ok()
+					};
+					let request_without_name = retryable_request.request_without_name.as_ref();
+					let drop_name = !has_room_for(invreq);
+					if drop_name && !request_without_name.is_some_and(has_room_for) {
 						abandon_with_entry!(entry, PaymentFailureReason::RouteNotFound);
 						return Err(Bolt12PaymentError::SendingFailed(
 							RetryableSendFailure::OnionPacketSizeExceeded,
@@ -1481,15 +1542,21 @@ impl OutboundPayments {
 					let absolute_expiry =
 						duration_since_epoch.saturating_add(ASYNC_PAYMENT_TIMEOUT_RELATIVE_EXPIRY);
 
+					let RetryableInvoiceRequest { invoice_request, request_without_name, .. } =
+						retryable_invoice_request
+							.take()
+							.ok_or(Bolt12PaymentError::UnexpectedInvoice)?;
+					let (invoice_request, request_without_name) = match request_without_name {
+						Some(without_name) if drop_name => (without_name, None),
+						other => (invoice_request, other),
+					};
 					*entry.into_mut() = PendingOutboundPayment::StaticInvoiceReceived {
 						payment_hash,
 						keysend_preimage,
 						retry_strategy: *retry_strategy,
 						route_params,
-						invoice_request: retryable_invoice_request
-							.take()
-							.ok_or(Bolt12PaymentError::UnexpectedInvoice)?
-							.invoice_request,
+						invoice_request,
+						request_without_name,
 						static_invoice: invoice.clone(),
 						expiry_time: absolute_expiry,
 					};
@@ -1522,6 +1589,7 @@ impl OutboundPayments {
 			route_params,
 			mut retry_strategy,
 			invoice_request,
+			request_without_name,
 			invoice,
 		) = match self.pending_outbound_payments.lock().unwrap().entry(payment_id) {
 			hash_map::Entry::Occupied(entry) => match entry.get() {
@@ -1531,6 +1599,7 @@ impl OutboundPayments {
 					retry_strategy,
 					keysend_preimage,
 					invoice_request,
+					request_without_name,
 					static_invoice,
 					..
 				} => (
@@ -1539,6 +1608,7 @@ impl OutboundPayments {
 					route_params.clone(),
 					*retry_strategy,
 					invoice_request.clone(),
+					request_without_name.clone(),
 					static_invoice.clone(),
 				),
 				_ => return Err(Bolt12PaymentError::DuplicateInvoice),
@@ -1559,6 +1629,7 @@ impl OutboundPayments {
 			payment_hash,
 			Some(keysend_preimage),
 			Some(&invoice_request),
+			request_without_name.as_ref(),
 			invoice,
 			route_params,
 			retry_strategy,
@@ -2455,6 +2526,7 @@ impl OutboundPayments {
 				log_info!(logger, "Payment with id {} and hash {} sent!", payment_id, payment_hash);
 				let fee_paid_msat = payment.get().get_pending_fee_msat();
 				let amount_msat = payment.get().total_msat();
+				let payer_name_sent = payment.get().payer_name_sent(bolt12_invoice.as_ref());
 				pending_events.push_back((events::Event::PaymentSent {
 					payment_id: Some(payment_id),
 					payment_preimage,
@@ -2462,6 +2534,7 @@ impl OutboundPayments {
 					amount_msat,
 					fee_paid_msat,
 					bolt12_invoice: bolt12_invoice,
+					payer_name_sent,
 				}, ev_completion_action.take()));
 				payment.get_mut().mark_fulfilled();
 			}
@@ -3017,6 +3090,7 @@ impl_writeable_tlv_based_enum_upgradable!(PendingOutboundPayment,
 		// Added in 0.2. Prior versions would have this TLV type defaulted to 0, which is safe because
 		// the type is not used.
 		(11, expiry_time, (default_value, Duration::from_secs(0))),
+		(4201, request_without_name, option),
 	},
 	// Added in 0.1. Prior versions will drop these outbounds on downgrade, which is safe because
 	// no HTLCs are in-flight.
@@ -3057,7 +3131,7 @@ mod tests {
 	use crate::ln::outbound_payment::RecipientOnionFields;
 	use crate::ln::outbound_payment::{
 		Bolt12PaymentError, OutboundPayments, PendingOutboundPayment, RecipientCustomTlvs, Retry,
-		RetryableSendFailure, StaleExpiration,
+		RetryableInvoiceRequest, RetryableSendFailure, StaleExpiration,
 	};
 	#[cfg(feature = "std")]
 	use crate::offers::invoice::DEFAULT_RELATIVE_EXPIRY;
@@ -3734,6 +3808,69 @@ mod tests {
 	}
 
 	#[test]
+	fn request_without_name_is_stored_and_can_be_skipped() {
+		let request = dummy_invoice_request();
+		let other = OfferBuilder::new(recipient_pubkey()).amount_msats(2000).build().unwrap();
+		let without_name = other
+			.request_invoice(
+				&ExpandedKey::new([42; 32]),
+				Nonce::from_entropy_source(&FixedEntropy {}),
+				&Secp256k1::new(),
+				PaymentId([1; 32]),
+			)
+			.unwrap()
+			.build_and_sign()
+			.unwrap();
+		let retryable = RetryableInvoiceRequest {
+			invoice_request: request.clone(),
+			nonce: None,
+			needs_retry: false,
+			request_without_name: Some(without_name.clone()),
+		};
+		let read: RetryableInvoiceRequest =
+			crate::util::ser::Readable::read(&mut &retryable.encode()[..]).unwrap();
+		assert!(read.invoice_request == request);
+		assert!(read.request_without_name == Some(without_name.clone()));
+
+		let received = PendingOutboundPayment::StaticInvoiceReceived {
+			payment_hash: PaymentHash([0; 32]),
+			keysend_preimage: PaymentPreimage([0; 32]),
+			retry_strategy: Retry::Attempts(0),
+			route_params: RouteParameters {
+				payment_params: PaymentParameters::from_node_id(test_utils::pubkey(42), 0),
+				final_value_msat: 0,
+				max_total_routing_fee_msat: None,
+			},
+			invoice_request: request.clone(),
+			request_without_name: Some(without_name.clone()),
+			static_invoice: dummy_static_invoice(),
+			expiry_time: now(),
+		};
+		match PendingOutboundPayment::read(&mut &received.encode()[..]).unwrap() {
+			Some(PendingOutboundPayment::StaticInvoiceReceived {
+				invoice_request,
+				request_without_name,
+				..
+			}) => {
+				assert!(invoice_request == request);
+				assert!(request_without_name == Some(without_name));
+			},
+			_ => panic!(),
+		}
+
+		// A version without the field reads the request it was sent with: the new type is odd.
+		struct Older {
+			invoice_request: InvoiceRequest,
+		}
+		impl_writeable_tlv_based!(Older, {
+			(0, invoice_request, required),
+		});
+		let older: Older =
+			crate::util::ser::Readable::read(&mut &retryable.encode()[..]).unwrap();
+		assert!(older.invoice_request == request);
+	}
+
+	#[test]
 	#[rustfmt::skip]
 	fn time_out_unreleased_async_payments() {
 		let pending_events = Mutex::new(VecDeque::new());
@@ -3756,6 +3893,7 @@ mod tests {
 			retry_strategy: Retry::Attempts(0),
 			route_params,
 			invoice_request: dummy_invoice_request(),
+			request_without_name: None,
 			static_invoice: dummy_static_invoice(),
 			expiry_time: Duration::from_secs(absolute_expiry + 2),
 		};
@@ -3806,6 +3944,7 @@ mod tests {
 			retry_strategy: Retry::Attempts(0),
 			route_params,
 			invoice_request: dummy_invoice_request(),
+			request_without_name: None,
 			static_invoice: dummy_static_invoice(),
 			expiry_time: now(),
 		};

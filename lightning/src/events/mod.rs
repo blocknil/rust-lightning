@@ -1400,6 +1400,16 @@ pub enum Event {
 		///
 		/// [`PayerProof`]: crate::offers::payer_proof::PayerProof
 		bolt12_invoice: Option<PaidBolt12Invoice>,
+		/// Whether the recipient of this BOLT 12 payment was told our name with it, see
+		/// [`OptionalOfferPaymentParams::payer_contact`]. The name is left out of a payment to a recipient
+		/// who is offline if it leaves too little room in the onion for the route there.
+		///
+		/// `None` for non-BOLT 12 payments, and if it isn't known: for a payment to a recipient who was
+		/// offline that was restored from a [`ChannelMonitor`], or was abandoned and claimed all the same.
+		///
+		/// [`OptionalOfferPaymentParams::payer_contact`]: crate::ln::channelmanager::OptionalOfferPaymentParams::payer_contact
+		/// [`ChannelMonitor`]: crate::chain::channelmonitor::ChannelMonitor
+		payer_name_sent: Option<bool>,
 	},
 	/// Indicates an outbound payment failed. Individual [`Event::PaymentPathFailed`] events
 	/// provide failure information for each path attempt in the payment, including retries.
@@ -2516,6 +2526,7 @@ impl Writeable for Event {
 				ref amount_msat,
 				ref fee_paid_msat,
 				ref bolt12_invoice,
+				ref payer_name_sent,
 			} => {
 				2u8.write(writer)?;
 				write_tlv_fields!(writer, {
@@ -2525,6 +2536,7 @@ impl Writeable for Event {
 					(5, fee_paid_msat, option),
 					(7, amount_msat, option),
 					(9, bolt12_invoice, option),
+					(4201, payer_name_sent, option),
 				});
 			},
 			&Event::PaymentPathFailed {
@@ -3122,6 +3134,7 @@ impl MaybeReadable for Event {
 					let mut payment_id = None;
 					let mut amount_msat = None;
 					let mut fee_paid_msat = None;
+					let mut payer_name_sent = None;
 					let mut bolt12_invoice = None;
 					read_tlv_fields!(reader, {
 						(0, payment_preimage, required),
@@ -3130,6 +3143,7 @@ impl MaybeReadable for Event {
 						(5, fee_paid_msat, option),
 						(7, amount_msat, option),
 						(9, bolt12_invoice, option),
+						(4201, payer_name_sent, option),
 					});
 					if payment_hash.is_none() {
 						payment_hash = Some(PaymentHash(
@@ -3143,6 +3157,7 @@ impl MaybeReadable for Event {
 						amount_msat,
 						fee_paid_msat,
 						bolt12_invoice,
+						payer_name_sent,
 					}))
 				};
 				f()

@@ -4553,3 +4553,255 @@ fn our_name_is_not_sent_with_an_offer_that_is_not_ours() {
 	assert!(nodes[0].node.list_recent_payments().is_empty());
 	nodes[0].node.pay_for_offer(&offer, Some(5000), payment_id, Default::default()).unwrap();
 }
+
+// Leaving our name out of the payment of a static invoice if the route has no room for it.
+
+/// A name of `len` characters under example.com.
+fn name_of_length(len: usize) -> HumanReadableName {
+	let label = "a".repeat(59) + ".";
+	let user: String = label.chars().cycle().take(len - 1).chain("a".chars()).collect();
+	HumanReadableName::new(&user, "example.com").unwrap()
+}
+
+/// Claims the payment and returns what the sender is told about its name having been sent.
+fn claim_and_tell_if_name_was_sent<'a, 'b, 'c>(
+	sender: &Node<'a, 'b, 'c>, route: &[&[&Node<'a, 'b, 'c>]], preimage: PaymentPreimage,
+) -> Option<bool> {
+	do_claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, preimage));
+	let events = sender.node.get_and_clear_pending_events();
+	check_added_monitors(sender, 1);
+	let sent = events.iter().find_map(|event| match event {
+		Event::PaymentSent { payer_name_sent, .. } => Some(*payer_name_sent),
+		_ => None,
+	});
+	sent.unwrap()
+}
+
+/// What the sender's pending payment carries: whether its request has our name, and whether it could
+/// still take the one without it.
+fn pending_requests(sender: &Node, payment_id: PaymentId) -> (bool, bool) {
+	let mut requests = None;
+	sender.node.test_modify_pending_payment(&payment_id, |payment| {
+		requests = Some(match payment {
+			PendingOutboundPayment::StaticInvoiceReceived {
+				invoice_request,
+				request_without_name,
+				..
+			} => (invoice_request.has_payer_name(), request_without_name.is_some()),
+			PendingOutboundPayment::Retryable {
+				invoice_request: Some(invoice_request), ..
+			} => (invoice_request.has_payer_name(), false),
+			_ => panic!(),
+		});
+	});
+	requests.unwrap()
+}
+
+/// With room for it, the recipient gets our name, and we are told so.
+#[test]
+fn name_is_sent_if_the_onion_has_room() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let (_, add, commitment_signed, _) =
+		offered_async_payment(&nodes, Some(contact), |sender, _, payment_id| {
+			assert_eq!(pending_requests(sender, payment_id), (true, true));
+		});
+	assert_eq!(pending_requests(&nodes[0], PaymentId([1; 32])), (true, false));
+	queue_received_htlc(&nodes, &add, &commitment_signed);
+	let (_, payer, preimage) = received_payer(&nodes[2]);
+	assert!(payer.is_some());
+	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	assert_eq!(claim_and_tell_if_name_was_sent(&nodes[0], route, preimage), Some(true));
+}
+
+/// Our name is too long for the onion of any route: it is left out when the static invoice comes, and the
+/// payment is made, once, without it. What a retry would send is the request without the name as well.
+#[test]
+fn name_is_left_out_if_the_onion_has_no_room() {
+	async_network!(nodes);
+	let contact = PayerContact { name: name_of_length(170), ..senders_contact(&nodes) };
+	let (_, add, commitment_signed, _) =
+		offered_async_payment(&nodes, Some(contact), |sender, _, payment_id| {
+			assert_eq!(pending_requests(sender, payment_id), (false, false));
+		});
+	assert_eq!(pending_requests(&nodes[0], PaymentId([1; 32])), (false, false));
+	queue_received_htlc(&nodes, &add, &commitment_signed);
+	let (secret, payer, preimage) = received_payer(&nodes[2]);
+	assert!(secret.is_none() && payer.is_none());
+	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	assert_eq!(claim_and_tell_if_name_was_sent(&nodes[0], route, preimage), Some(false));
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+}
+
+/// The sender (0) reaches the server (2) through its own LSP (1), which doesn't hold HTLCs, so that the
+/// route is looked for only once the recipient (3) is online. In the meantime the sender restarts.
+fn do_name_and_the_length_of_the_route(name: HumanReadableName, expect_name: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(4);
+	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
+	let (persister, chain_monitor);
+	let mut server_cfg = test_default_channel_config();
+	server_cfg.accept_forwards_to_priv_channels = true;
+	let node_chanmgrs = create_node_chanmgrs(4, &node_cfgs, &[None, None, Some(server_cfg), None]);
+	let sender_deserialized;
+	let mut nodes = create_network(4, &node_cfgs, &node_chanmgrs);
+	let chan_id =
+		create_unannounced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0).0.channel_id;
+	create_announced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0);
+	create_unannounced_chan_between_nodes_with_value(&nodes, 2, 3, 1_000_000, 0);
+	unify_blockheight_across_nodes(&nodes);
+
+	let contact = PayerContact { name, ..senders_contact(&nodes) };
+	let amt_msat = 5000;
+	let payment_id = PaymentId([1; 32]);
+	let (_, om_peer, static_invoice_om) =
+		build_async_offer_and_init_payment_as(amt_msat, &nodes, Some(contact));
+	nodes[0].onion_messenger.handle_onion_message(om_peer, &static_invoice_om);
+	assert_eq!(pending_requests(&nodes[0], payment_id), (true, true));
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	let (om_peer, held_htlc_om) =
+		extract_held_htlc_available_oms(&nodes[0], &[&nodes[1], &nodes[2], &nodes[3]])
+			.pop()
+			.unwrap();
+
+	let monitor = get_monitor!(nodes[0], chan_id).encode();
+	let encoded = nodes[0].node.encode();
+	for peer in [&nodes[1], &nodes[2], &nodes[3]] {
+		peer.node.peer_disconnected(nodes[0].node.get_our_node_id());
+		peer.onion_messenger.peer_disconnected(nodes[0].node.get_our_node_id());
+	}
+	reload_node!(nodes[0], encoded, &[&monitor], persister, chain_monitor, sender_deserialized);
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_nodes(reconnect_args);
+	assert_eq!(pending_requests(&nodes[0], payment_id), (true, true));
+
+	nodes[3].onion_messenger.handle_onion_message(om_peer, &held_htlc_om);
+	let (om_peer, release_om) =
+		extract_release_htlc_oms(&nodes[3], &[&nodes[0], &nodes[1], &nodes[2]]).pop().unwrap();
+	nodes[0].onion_messenger.handle_onion_message(om_peer, &release_om);
+	check_added_monitors(&nodes[0], 1);
+	assert_eq!(pending_requests(&nodes[0], payment_id), (expect_name, false));
+
+	// The same message again doesn't make another payment, with either request.
+	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
+	nodes[0].onion_messenger.handle_onion_message(om_peer, &release_om);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	assert_eq!(events.len(), 1);
+	let event = remove_first_msg_event_to_node(&nodes[1].node.get_our_node_id(), &mut events);
+	let payment_hash = extract_payment_hash(&event);
+	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2], &nodes[3]]];
+	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, event)
+		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS])
+		.without_clearing_recipient_events();
+	do_pass_along_path(args);
+	let (secret, payer, preimage) = received_payer(&nodes[3]);
+	assert_eq!((secret.is_some(), payer.is_some()), (expect_name, expect_name));
+	let name_sent = claim_and_tell_if_name_was_sent(&nodes[0], route, preimage);
+	assert_eq!(name_sent, Some(expect_name));
+}
+
+#[test]
+fn name_is_sent_over_a_route_it_has_room_for() {
+	do_name_and_the_length_of_the_route(name_of_length(5), true);
+}
+
+/// There is room for the name in the onion of a shorter route, but not of the only one there is.
+#[test]
+fn name_is_left_out_if_there_is_no_route_with_it() {
+	do_name_and_the_length_of_the_route(name_of_length(115), false);
+}
+
+/// Without a route for either request the payment fails, once.
+#[test]
+fn payment_without_any_route_fails_with_and_without_the_name() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let offer_flow = |contact| {
+		let recipient_id = vec![42; 32];
+		let paths =
+			nodes[1].node.blinded_paths_for_async_recipient(recipient_id.clone(), None).unwrap();
+		nodes[2].node.set_paths_to_static_invoice_server(paths).unwrap();
+		expect_offer_paths_requests(&nodes[2], &[&nodes[0], &nodes[1]]);
+		let served =
+			pass_static_invoice_server_messages(&nodes[1], &nodes[2], recipient_id.clone());
+		let offer = nodes[2].node.get_async_receive_offer().unwrap();
+		let params = OptionalOfferPaymentParams { payer_contact: contact, ..Default::default() };
+		// More than the channel has.
+		let amt_msat = 2_000_000_000;
+		nodes[0].node.pay_for_offer(&offer, Some(amt_msat), PaymentId([1; 32]), params).unwrap();
+		pass_async_payments_oms(
+			served.invoice,
+			&nodes[0],
+			&nodes[1],
+			&nodes[2],
+			recipient_id,
+			served.invoice_request_path,
+		)
+		.1
+	};
+	let release_om = offer_flow(Some(contact));
+	let recipient_id = nodes[2].node.get_our_node_id();
+	nodes[0].onion_messenger.handle_onion_message(recipient_id, &release_om);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	assert!(matches!(
+		events[0],
+		Event::PaymentFailed { reason: Some(PaymentFailureReason::RouteNotFound), .. }
+	));
+	assert!(nodes[0].node.list_recent_payments().is_empty());
+}
+
+/// The recipient answers our request with the name after we have settled for the static invoice and the
+/// request without the name: its invoice is ours, and isn't paid as well.
+#[test]
+fn late_invoice_for_the_request_with_the_name_is_not_paid_too() {
+	async_network!(nodes);
+	let contact = PayerContact { name: name_of_length(170), ..senders_contact(&nodes) };
+	let (sender_id, server_id) = (nodes[0].node.get_our_node_id(), nodes[1].node.get_our_node_id());
+
+	let recipient_id = vec![42; 32];
+	let paths =
+		nodes[1].node.blinded_paths_for_async_recipient(recipient_id.clone(), None).unwrap();
+	nodes[2].node.set_paths_to_static_invoice_server(paths).unwrap();
+	expect_offer_paths_requests(&nodes[2], &[&nodes[0], &nodes[1]]);
+	let served = pass_static_invoice_server_messages(&nodes[1], &nodes[2], recipient_id);
+	let offer = nodes[2].node.get_async_receive_offer().unwrap();
+	let payment_id = PaymentId([1; 32]);
+	let params = OptionalOfferPaymentParams { payer_contact: Some(contact), ..Default::default() };
+	nodes[0].node.pay_for_offer(&offer, Some(5000), payment_id, params).unwrap();
+
+	let request = nodes[0].onion_messenger.next_onion_message_for_peer(server_id).unwrap();
+	nodes[1].onion_messenger.handle_onion_message(sender_id, &request);
+	let (reply_path, invoice_request) = match nodes[1].node.get_and_clear_pending_events().pop() {
+		Some(Event::StaticInvoiceRequested { reply_path, invoice_request, .. }) => {
+			(reply_path, invoice_request)
+		},
+		_ => panic!(),
+	};
+	assert!(invoice_request.has_payer_name());
+	nodes[1]
+		.node
+		.respond_to_static_invoice_request(
+			served.invoice,
+			reply_path,
+			invoice_request,
+			served.invoice_request_path,
+		)
+		.unwrap();
+	let recipient_node_id = nodes[2].node.get_our_node_id();
+	let forwarded =
+		nodes[1].onion_messenger.next_onion_message_for_peer(recipient_node_id).unwrap();
+	let static_invoice = nodes[1].onion_messenger.next_onion_message_for_peer(sender_id).unwrap();
+	nodes[2].onion_messenger.handle_onion_message(server_id, &forwarded);
+	let invoice = nodes[2].onion_messenger.next_onion_message_for_peer(sender_id).unwrap();
+
+	nodes[0].onion_messenger.handle_onion_message(server_id, &static_invoice);
+	assert_eq!(pending_requests(&nodes[0], payment_id), (false, false));
+	nodes[0].onion_messenger.handle_onion_message(recipient_node_id, &invoice);
+	assert_eq!(pending_requests(&nodes[0], payment_id), (false, false));
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	assert_eq!(nodes[0].node.list_recent_payments().len(), 1);
+}
