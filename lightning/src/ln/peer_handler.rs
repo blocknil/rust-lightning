@@ -863,6 +863,9 @@ struct Peer {
 	connection_number: u64,
 	/// How often anything at all has been read from this connection. See [`PeerPing`].
 	reads: u64,
+	/// When anything was last read from this connection. See [`PeerManager::time_since_last_read`].
+	#[cfg(feature = "std")]
+	last_read_at: Option<std::time::Instant>,
 	sent_gossip_timestamp_filter: bool,
 
 	/// Indicates we've received a `channel_announcement` or `channel_update` since the last time
@@ -1552,6 +1555,8 @@ impl<
 					received_message_since_timer_tick: false,
 					connection_number: self.connection_counter.next(),
 					reads: 0,
+					#[cfg(feature = "std")]
+					last_read_at: None,
 					sent_gossip_timestamp_filter: false,
 
 					received_channel_gossip_since_backlogged: false,
@@ -1619,6 +1624,8 @@ impl<
 					received_message_since_timer_tick: false,
 					connection_number: self.connection_counter.next(),
 					reads: 0,
+					#[cfg(feature = "std")]
+					last_read_at: None,
 					sent_gossip_timestamp_filter: false,
 
 					received_channel_gossip_since_backlogged: false,
@@ -1819,6 +1826,10 @@ impl<
 			if let Some(peer_mutex) = peers.get(peer_descriptor) {
 				let mut peer = peer_mutex.lock().unwrap();
 				peer.reads = peer.reads.wrapping_add(1);
+				#[cfg(feature = "std")]
+				{
+					peer.last_read_at = Some(std::time::Instant::now());
+				}
 				if peer.stashed_read_processing || peer.stashed_read_data.is_some() {
 					match peer.stashed_read_data.as_mut() {
 						Some(stash) => stash.extend_from_slice(data),
@@ -3909,6 +3920,21 @@ impl<
 		Some(ping)
 	}
 
+	/// How long ago anything was last received from the peer on its current connection. A caller that
+	/// would ask with [`Self::ping_peer`] may not need to if that is recent.
+	///
+	/// Returns `None` if the peer isn't connected or hasn't completed the initial handshake.
+	#[cfg(feature = "std")]
+	pub fn time_since_last_read(&self, their_node_id: &PublicKey) -> Option<core::time::Duration> {
+		let peers = self.peers.read().unwrap();
+		let descriptor = self.node_id_to_descriptor.lock().unwrap().get(their_node_id)?.clone();
+		let peer = peers.get(&descriptor)?.lock().unwrap();
+		if !peer.handshake_complete() {
+			return None;
+		}
+		peer.last_read_at.map(|at| at.elapsed())
+	}
+
 	/// Returns whether anything has been received from the peer since `ping`. Any data counts, not
 	/// only the pong.
 	pub fn peer_since_ping(&self, their_node_id: &PublicKey, ping: &PeerPing) -> PeerSincePing {
@@ -4925,6 +4951,31 @@ mod tests {
 		assert!(peers[0].peer_by_node_id(&peer_b).is_some());
 		peers[0].timer_tick_occurred();
 		assert!(peers[0].peer_by_node_id(&peer_b).is_none());
+	}
+
+	#[test]
+	#[cfg(feature = "std")]
+	fn any_message_counts_as_a_read() {
+		let cfgs = create_peermgr_cfgs(2);
+		let peers = create_network(2, &cfgs);
+		let peer_a = peers[0].node_signer.get_node_id(Recipient::Node).unwrap();
+		let peer_b = peers[1].node_signer.get_node_id(Recipient::Node).unwrap();
+		assert_eq!(peers[0].time_since_last_read(&peer_b), None);
+		let (mut fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
+
+		let quiet = core::time::Duration::from_millis(50);
+		std::thread::sleep(quiet);
+		assert!(peers[0].time_since_last_read(&peer_b).unwrap() >= quiet);
+		// The peer's own ping, not an answer to one of ours.
+		peers[1].ping_peer(&peer_a).unwrap();
+		let ping_data = fd_b.outbound_data.lock().unwrap().split_off(0);
+		let before = std::time::Instant::now();
+		peers[0].read_event(&mut fd_a, &ping_data).unwrap();
+		assert!(peers[0].time_since_last_read(&peer_b).unwrap() <= before.elapsed());
+
+		peers[0].socket_disconnected(&fd_a);
+		peers[1].socket_disconnected(&fd_b);
+		assert_eq!(peers[0].time_since_last_read(&peer_b), None);
 	}
 
 	#[test]
