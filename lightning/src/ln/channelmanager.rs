@@ -103,6 +103,7 @@ use crate::offers::invoice_request::{InvoiceRequest, InvoiceRequestVerifiedFromO
 use crate::offers::nonce::Nonce;
 use crate::offers::offer::{Offer, OfferFromHrn, OfferId};
 use crate::offers::parse::Bolt12SemanticError;
+use crate::offers::payer_name::{self, PayerContact};
 use crate::offers::refund::Refund;
 use crate::offers::static_invoice::StaticInvoice;
 use crate::onion_message::async_payments::{
@@ -849,6 +850,16 @@ pub struct OptionalOfferPaymentParams {
 	/// will ultimately fail once all pending paths have failed (generating an
 	/// [`Event::PaymentFailed`]).
 	pub retry_strategy: Retry,
+	/// Who we are, if the recipient shall know: they learn our name, and can tell our payments apart
+	/// from others' ([bLIP 42]). "MUST" only be set with the user's authorization.
+	///
+	/// Paying fails with [`Bolt12SemanticError::InvalidSigningPubkey`] if [`PayerContact::offer`] isn't
+	/// one of our offers for receiving async payments. The name makes the request larger, and with it a
+	/// payment to a recipient who is offline, whose onion carries the request: such a payment can then
+	/// take fewer hops, and fails if there is no route that short.
+	///
+	/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+	pub payer_contact: Option<PayerContact>,
 }
 
 impl Default for OptionalOfferPaymentParams {
@@ -860,6 +871,7 @@ impl Default for OptionalOfferPaymentParams {
 			retry_strategy: Retry::Timeout(core::time::Duration::from_secs(2)),
 			#[cfg(not(feature = "std"))]
 			retry_strategy: Retry::Attempts(3),
+			payer_contact: None,
 		}
 	}
 }
@@ -16807,6 +16819,20 @@ impl<
 		Ok(offer)
 	}
 
+	/// The [`PayerContact::contact_secret`] to pay `their_offer` with, for a recipient we add to our
+	/// contacts ourselves, derived as in [bLIP 42]. It has to be stored: it changes with either offer.
+	///
+	/// For a contact who paid us first, use the secret from their payment instead.
+	///
+	/// Errors if `our_offer`, the one our name resolves to, isn't one of our offers for receiving async
+	/// payments, or if `their_offer` has neither a signing key nor a blinded path.
+	///
+	/// [bLIP 42]: https://github.com/lightning/blips/blob/master/blip-0042.md
+	pub fn contact_secret(&self, our_offer: &Offer, their_offer: &Offer) -> Result<[u8; 32], ()> {
+		let our_keys = self.flow.async_receive_offer_keys(our_offer).ok_or(())?;
+		payer_name::derive_contact_secret(&our_keys.secret_key(), their_offer).ok_or(())
+	}
+
 	/// Sets the [`BlindedMessagePath`]s that we will use as an async recipient to interactively build
 	/// [`Offer`]s with a static invoice server, so the server can serve [`StaticInvoice`]s to payers
 	/// on our behalf when we're offline.
@@ -16900,6 +16926,7 @@ impl<
 			payment_id,
 			None,
 			create_pending_payment_fn,
+			optional_params.payer_contact,
 		)
 	}
 
@@ -16929,6 +16956,7 @@ impl<
 			payment_id,
 			Some(offer.hrn),
 			create_pending_payment_fn,
+			optional_params.payer_contact,
 		)
 	}
 
@@ -16971,6 +16999,7 @@ impl<
 			payment_id,
 			None,
 			create_pending_payment_fn,
+			optional_params.payer_contact,
 		)
 	}
 
@@ -16979,6 +17008,7 @@ impl<
 		&self, offer: &Offer, quantity: Option<u64>, amount_msats: Option<u64>,
 		payer_note: Option<String>, payment_id: PaymentId,
 		human_readable_name: Option<HumanReadableName>, create_pending_payment: CPP,
+		payer_contact: Option<PayerContact>,
 	) -> Result<(), Bolt12SemanticError> {
 		let entropy = &self.entropy_source;
 		let nonce = Nonce::from_entropy_source(entropy);
@@ -17002,6 +17032,14 @@ impl<
 		let builder = match human_readable_name {
 			None => builder,
 			Some(hrn) => builder.sourced_from_human_readable_name(hrn),
+		};
+		let builder = match payer_contact {
+			None => builder,
+			Some(contact) => {
+				let offer_keys = self.flow.async_receive_offer_keys(&contact.offer)
+					.ok_or(Bolt12SemanticError::InvalidSigningPubkey)?;
+				builder.payer_contact(contact, offer_keys)
+			},
 		};
 
 		let invoice_request = builder.build_and_sign()?;

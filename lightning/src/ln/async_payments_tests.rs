@@ -20,7 +20,10 @@ use crate::events::{
 	PaymentFailureReason, PaymentPurpose,
 };
 use crate::ln::blinded_payment_tests::{fail_blinded_htlc_backwards, get_blinded_route_parameters};
-use crate::ln::channelmanager::{OptionalOfferPaymentParams, PaymentId, MIN_CLTV_EXPIRY_DELTA};
+use crate::ln::channelmanager::{
+	HTLCForwardInfo, OptionalOfferPaymentParams, PaymentId, PendingAddHTLCInfo, PendingHTLCInfo,
+	PendingHTLCRouting, MIN_CLTV_EXPIRY_DELTA,
+};
 use crate::ln::functional_test_utils::*;
 use crate::ln::inbound_payment;
 use crate::ln::msgs;
@@ -43,12 +46,15 @@ use crate::offers::flow::{
 };
 use crate::offers::invoice_request::InvoiceRequest;
 use crate::offers::nonce::Nonce;
-use crate::offers::offer::{Amount, Offer};
+use crate::offers::offer::{Amount, Offer, OfferFromHrn};
+use crate::offers::parse::Bolt12SemanticError;
+use crate::offers::payer_name::{self, offer_node_id, PayerBip353Name, PayerContact};
 use crate::offers::static_invoice::{
 	StaticInvoice, StaticInvoiceBuilder,
 	DEFAULT_RELATIVE_EXPIRY as STATIC_INVOICE_DEFAULT_RELATIVE_EXPIRY,
 };
 use crate::onion_message::async_payments::{AsyncPaymentsMessage, AsyncPaymentsMessageHandler};
+use crate::onion_message::dns_resolution::HumanReadableName;
 use crate::onion_message::messenger::{
 	Destination, MessageRouter, MessageSendInstructions, PeeledOnion,
 };
@@ -537,6 +543,12 @@ fn unify_blockheight_across_nodes(nodes: &[Node]) {
 fn build_async_offer_and_init_payment(
 	amt_msat: u64, nodes: &[Node],
 ) -> (StaticInvoice, PublicKey, msgs::OnionMessage) {
+	build_async_offer_and_init_payment_as(amt_msat, nodes, None)
+}
+
+fn build_async_offer_and_init_payment_as(
+	amt_msat: u64, nodes: &[Node], payer_contact: Option<PayerContact>,
+) -> (StaticInvoice, PublicKey, msgs::OnionMessage) {
 	let sender = &nodes[0];
 	let sender_lsp = &nodes[1];
 	let invoice_server = &nodes[nodes.len() - 2];
@@ -554,7 +566,8 @@ fn build_async_offer_and_init_payment(
 
 	let offer = recipient.node.get_async_receive_offer().unwrap();
 	let payment_id = PaymentId([1; 32]);
-	sender.node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
+	let params = OptionalOfferPaymentParams { payer_contact, ..Default::default() };
+	sender.node.pay_for_offer(&offer, Some(amt_msat), payment_id, params).unwrap();
 
 	// Forward invreq to server, pass static invoice back
 	let (peer_id, invreq_om) = extract_invoice_request_om(sender, &[sender_lsp, invoice_server]);
@@ -4139,7 +4152,8 @@ fn htlc_hold_is_only_advertised_in_init_to_peers_with_only_private_channels() {
 /// released. Returns the offer paid, the server's `update_add_htlc` for the recipient (not yet
 /// delivered) with the signature that commits it, and the payment's amount.
 fn offered_async_payment(
-	nodes: &[Node], tamper: impl FnOnce(&Node, &Offer, PaymentId),
+	nodes: &[Node], payer_contact: Option<PayerContact>,
+	tamper: impl FnOnce(&Node, &Offer, PaymentId),
 ) -> (Offer, msgs::UpdateAddHTLC, Vec<msgs::CommitmentSigned>, u64) {
 	let recipient_id = vec![42; 32];
 	let inv_server_paths =
@@ -4151,7 +4165,8 @@ fn offered_async_payment(
 	let offer = nodes[2].node.get_async_receive_offer().unwrap();
 	let amt_msat = 5000;
 	let payment_id = PaymentId([1; 32]);
-	nodes[0].node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
+	let params = OptionalOfferPaymentParams { payer_contact, ..Default::default() };
+	nodes[0].node.pay_for_offer(&offer, Some(amt_msat), payment_id, params).unwrap();
 	let release_held_htlc_om = pass_async_payments_oms(
 		invoice_flow_res.invoice,
 		&nodes[0],
@@ -4218,7 +4233,8 @@ macro_rules! async_network {
 fn offered_async_payment_names_the_offer_paid() {
 	use crate::ln::channelmanager::OfferedPaymentKind;
 	async_network!(nodes);
-	let (offer, add, commitment_signed, amt_msat) = offered_async_payment(&nodes, |_, _, _| {});
+	let (offer, add, commitment_signed, amt_msat) =
+		offered_async_payment(&nodes, None, |_, _, _| {});
 
 	let offered = check_offered(&nodes, &add).unwrap();
 	assert_eq!(offered.payment_kind(), OfferedPaymentKind::Bolt12Offer { offer_id: offer.id() });
@@ -4254,7 +4270,7 @@ fn offered_async_payment_names_the_offer_paid() {
 fn offered_async_payment_refused_for_another_nodes_invoice_request() {
 	async_network!(nodes);
 	let secp_ctx = Secp256k1::new();
-	let (_, add, _, _) = offered_async_payment(&nodes, |sender, _, payment_id| {
+	let (_, add, _, _) = offered_async_payment(&nodes, None, |sender, _, payment_id| {
 		let others_offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
 		sender.node.test_modify_pending_payment(&payment_id, |pmt| {
 			if let PendingOutboundPayment::StaticInvoiceReceived { invoice_request, .. } = pmt {
@@ -4286,4 +4302,275 @@ fn offered_async_payment_refused_for_another_nodes_invoice_request() {
 			failure_code: LocalHTLCFailureReason::InvalidOnionBlinding.failure_code(),
 		}
 	);
+}
+
+// A payer's name (bLIP-42) in payments to async offers and to a recipient who is online.
+
+/// What the sender (0) sends as its name: signed with an async offer of its own, which the server (1)
+/// serves too.
+fn senders_contact(nodes: &[Node]) -> PayerContact {
+	let recipient_id = vec![43; 32];
+	let paths =
+		nodes[1].node.blinded_paths_for_async_recipient(recipient_id.clone(), None).unwrap();
+	nodes[0].node.set_paths_to_static_invoice_server(paths).unwrap();
+	let peers: Vec<&Node> = nodes[1..].iter().collect();
+	expect_offer_paths_requests(&nodes[0], &peers);
+	pass_static_invoice_server_messages(&nodes[1], &nodes[0], recipient_id);
+	let offer = nodes[0].node.get_async_receive_offer().unwrap();
+	// Any offer with a signing key will do for the other side of the secret.
+	let their_offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
+	let contact_secret = nodes[0].node.contact_secret(&offer, &their_offer).unwrap();
+	let name = HumanReadableName::new("alice", "example.com").unwrap();
+	PayerContact { name, offer, contact_secret }
+}
+
+/// Receives the HTLC up to where its onion is decoded and it waits to be processed.
+fn queue_received_htlc(
+	nodes: &[Node], add: &msgs::UpdateAddHTLC, commitment_signed: &Vec<msgs::CommitmentSigned>,
+) {
+	nodes[2].node.handle_update_add_htlc(nodes[1].node.get_our_node_id(), add);
+	do_commitment_signed_dance(&nodes[2], &nodes[1], commitment_signed, false, false);
+	// Each pass peels off one of the dummy hops.
+	for _ in 0..=DEFAULT_PAYMENT_DUMMY_HOPS {
+		nodes[2].node.test_process_pending_update_add_htlcs();
+	}
+}
+
+/// Processes the received HTLC and returns what the payment says about its payer, with its preimage.
+fn received_payer(
+	recipient: &Node,
+) -> (Option<[u8; 32]>, Option<PayerBip353Name>, PaymentPreimage) {
+	while recipient.node.needs_pending_htlc_processing() {
+		recipient.node.process_pending_htlc_forwards();
+	}
+	let events = recipient.node.get_and_clear_pending_events();
+	match &events[..] {
+		[Event::PaymentClaimable {
+			purpose: PaymentPurpose::Bolt12OfferPayment { payment_context, payment_preimage, .. },
+			..
+		}] => {
+			let fields = payment_context.invoice_request.clone();
+			(fields.contact_secret, fields.payer_bip_353_name, payment_preimage.unwrap())
+		},
+		_ => panic!("{:?}", events),
+	}
+}
+
+/// The name that [`invoice_that_repeats_our_name_is_paid_and_tells_who_paid`] pays.
+const PAYEE: &str = "payee";
+
+/// No node logged the payer's name, the key it is signed with, the contact secret or the payee's name, at
+/// any level. Names print as bytes.
+fn assert_payer_not_logged(nodes: &[Node], contact: &PayerContact) {
+	let as_printed = |bytes: &[u8]| format!("{:?}", bytes).trim_matches(&['[', ']'][..]).to_owned();
+	let hidden = [
+		contact.name.user().to_owned(),
+		as_printed(contact.name.user().as_bytes()),
+		as_printed(&contact.contact_secret),
+		offer_node_id(&contact.offer).unwrap().to_string(),
+		as_printed(PAYEE.as_bytes()),
+	];
+	let lines = nodes[0].logger.lines.lock().unwrap();
+	assert!(lines.keys().any(|(_, line)| line.contains("InvoiceRequest(..)")), "it is logged");
+	drop(lines);
+	for node in nodes {
+		let lines = node.logger.lines.lock().unwrap();
+		for hidden in &hidden {
+			let line = lines.keys().find(|(_, line)| line.contains(hidden.as_str()));
+			assert!(line.is_none(), "{} in {:?}", hidden, line);
+		}
+	}
+}
+
+/// The recipient of an async payment learns who paid from the invoice request in its onion, and the
+/// payment is claimed like any other.
+#[test]
+fn async_payment_tells_who_paid() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let (offer, add, commitment_signed, _) =
+		offered_async_payment(&nodes, Some(contact.clone()), |_, _, _| {});
+	assert!(check_offered(&nodes, &add).is_ok());
+
+	queue_received_htlc(&nodes, &add, &commitment_signed);
+	let (secret, payer, preimage) = received_payer(&nodes[2]);
+	assert!(secret == Some(contact.contact_secret));
+	let payer = payer.unwrap();
+	assert!(payer.name == contact.name);
+	assert_eq!(Some(payer.offer_signing_key), offer_node_id(&contact.offer));
+	assert_ne!(Some(payer.offer_signing_key), offer_node_id(&offer));
+	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, preimage));
+	assert_payer_not_logged(&nodes, &contact);
+}
+
+/// Gives the sender's pending payment an invalid signature for the payer's name.
+fn make_name_signature_invalid(sender: &Node, _: &Offer, payment_id: PaymentId) {
+	sender.node.test_modify_pending_payment(&payment_id, |payment| match payment {
+		PendingOutboundPayment::StaticInvoiceReceived { invoice_request, .. } => {
+			*invoice_request = payer_name::with_invalid_name_signature(invoice_request);
+		},
+		_ => panic!(),
+	});
+}
+
+/// bLIP-42: a request with a name and no valid signature for it "MUST" be ignored. In an async payment
+/// it comes with the HTLC, which is failed, and refused already when it is only offered.
+#[test]
+fn async_payment_with_a_badly_signed_name_is_refused() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let (_, add, commitment_signed, _) =
+		offered_async_payment(&nodes, Some(contact), make_name_signature_invalid);
+	assert!(check_offered(&nodes, &add).is_err());
+
+	queue_received_htlc(&nodes, &add, &commitment_signed);
+	while nodes[2].node.needs_pending_htlc_processing() {
+		nodes[2].node.process_pending_htlc_forwards();
+	}
+	let events = nodes[2].node.get_and_clear_pending_events();
+	let claimable = |event: &Event| matches!(event, Event::PaymentClaimable { .. });
+	assert!(!events.iter().any(claimable), "{:?}", events);
+	let updates = get_htlc_update_msgs(&nodes[2], &nodes[1].node.get_our_node_id());
+	assert_eq!(updates.update_fail_malformed_htlcs.len() + updates.update_fail_htlcs.len(), 1);
+	check_added_monitors(&nodes[2], 1);
+}
+
+/// A version that didn't know the records may have accepted such an HTLC and stored it, waiting to be
+/// processed. The node still starts with that state and is paid, without a name.
+#[test]
+fn stored_htlc_with_a_badly_signed_name_is_read_and_received() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut allow_priv_chan_fwds_cfg = test_default_channel_config();
+	allow_priv_chan_fwds_cfg.accept_forwards_to_priv_channels = true;
+	let (persister, chain_monitor);
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[None, Some(allow_priv_chan_fwds_cfg), None]);
+	let recipient_deserialized;
+	let mut nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	let chan_id =
+		create_unannounced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0).0.channel_id;
+	let contact = senders_contact(&nodes);
+	let secret = contact.contact_secret;
+	let (_, add, commitment_signed, _) = offered_async_payment(&nodes, Some(contact), |_, _, _| {});
+	queue_received_htlc(&nodes, &add, &commitment_signed);
+
+	let mut changed = 0;
+	for info in nodes[2].node.forward_htlcs.lock().unwrap().values_mut().flatten() {
+		let routing = match info {
+			HTLCForwardInfo::AddHTLC(PendingAddHTLCInfo {
+				forward_info: PendingHTLCInfo { routing, .. },
+				..
+			}) => routing,
+			_ => continue,
+		};
+		if let PendingHTLCRouting::ReceiveKeysend { invoice_request: Some(request), .. } = routing {
+			*request = payer_name::with_invalid_name_signature(request);
+			changed += 1;
+		}
+	}
+	assert_eq!(changed, 1);
+
+	let monitor = get_monitor!(nodes[2], chan_id).encode();
+	let encoded = nodes[2].node.encode();
+	nodes[1].node.peer_disconnected(nodes[2].node.get_our_node_id());
+	// `Some(false)`: with the HTLCs as they were stored, not read from their onions once more.
+	reload_node!(
+		nodes[2],
+		encoded,
+		&[&monitor],
+		persister,
+		chain_monitor,
+		recipient_deserialized,
+		Some(false)
+	);
+	reconnect_nodes(ReconnectArgs::new(&nodes[1], &nodes[2]));
+
+	let (stored_secret, payer, preimage) = received_payer(&nodes[2]);
+	assert!(stored_secret == Some(secret));
+	assert!(payer.is_none());
+	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, preimage));
+}
+
+/// With the recipient online, the invoice repeats our name. It is found to be ours and paid, and the
+/// recipient learns who paid from what it put into the invoice's path.
+#[test]
+fn invoice_that_repeats_our_name_is_paid_and_tells_who_paid() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
+	let params =
+		OptionalOfferPaymentParams { payer_contact: Some(contact.clone()), ..Default::default() };
+	let offer = OfferFromHrn { offer, hrn: HumanReadableName::new(PAYEE, "example.com").unwrap() };
+	nodes[0].node.pay_for_offer_from_hrn(&offer, 5000, PaymentId([1; 32]), params).unwrap();
+	let sender_id = nodes[0].node.get_our_node_id();
+	let recipient_id = nodes[1].node.get_our_node_id();
+
+	let request = nodes[0].onion_messenger.next_onion_message_for_peer(recipient_id).unwrap();
+	nodes[1].onion_messenger.handle_onion_message(sender_id, &request);
+	let invoice = nodes[1].onion_messenger.next_onion_message_for_peer(sender_id).unwrap();
+	nodes[0].onion_messenger.handle_onion_message(recipient_id, &invoice);
+	check_added_monitors(&nodes[0], 1);
+
+	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
+	let event = remove_first_msg_event_to_node(&recipient_id, &mut events);
+	let payment_hash = extract_payment_hash(&event);
+	let route: &[&[&Node]] = &[&[&nodes[1]]];
+	let args = PassAlongPathArgs::new(&nodes[0], route[0], 5000, payment_hash, event)
+		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS])
+		.without_clearing_recipient_events();
+	do_pass_along_path(args);
+	let (secret, payer, preimage) = received_payer(&nodes[1]);
+	assert!(secret == Some(contact.contact_secret));
+	assert_eq!(Some(payer.unwrap().offer_signing_key), offer_node_id(&contact.offer));
+
+	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, preimage));
+	assert_payer_not_logged(&nodes, &contact);
+}
+
+/// A peer's request with a name and no valid signature for it gets no answer.
+#[test]
+fn invoice_request_with_a_badly_signed_name_is_ignored() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
+	let params = OptionalOfferPaymentParams { payer_contact: Some(contact), ..Default::default() };
+	nodes[0].node.pay_for_offer(&offer, Some(5000), PaymentId([1; 32]), params).unwrap();
+
+	nodes[0].node.flow.test_change_pending_offers_messages(|message| match message {
+		OffersMessage::InvoiceRequest(request) => {
+			*request = payer_name::with_invalid_name_signature(request);
+		},
+		_ => panic!(),
+	});
+	let sender_id = nodes[0].node.get_our_node_id();
+	let recipient_id = nodes[1].node.get_our_node_id();
+	let request = nodes[0].onion_messenger.next_onion_message_for_peer(recipient_id).unwrap();
+	nodes[1].onion_messenger.handle_onion_message(sender_id, &request);
+	assert!(nodes[1].onion_messenger.next_onion_message_for_peer(sender_id).is_none());
+}
+
+/// Our name can only be sent with an offer whose key we have. Otherwise nothing is sent or pending, so
+/// that the caller can pay without it under the same id.
+#[test]
+fn our_name_is_not_sent_with_an_offer_that_is_not_ours() {
+	async_network!(nodes);
+	let contact = senders_contact(&nodes);
+	let offer = nodes[1].node.create_offer_builder().unwrap().build().unwrap();
+	assert!(nodes[0].node.contact_secret(&offer, &offer).is_err());
+
+	let payment_id = PaymentId([1; 32]);
+	let params = OptionalOfferPaymentParams {
+		payer_contact: Some(PayerContact { offer: offer.clone(), ..contact }),
+		..Default::default()
+	};
+	assert_eq!(
+		nodes[0].node.pay_for_offer(&offer, Some(5000), payment_id, params),
+		Err(Bolt12SemanticError::InvalidSigningPubkey)
+	);
+	assert!(nodes[0].node.list_recent_payments().is_empty());
+	nodes[0].node.pay_for_offer(&offer, Some(5000), payment_id, Default::default()).unwrap();
 }

@@ -14,6 +14,8 @@
 
 #[macro_use]
 pub mod offer;
+#[cfg(test)]
+mod onion_size_tests;
 pub mod flow;
 
 pub mod async_receive_offer_cache;
