@@ -706,7 +706,7 @@ impl Writeable for LiquidityPurchase {
 }
 
 /// Blocknil patch (bLIP-36 G2): read back with the fee that was written, through
-/// [`LiquidityPurchase::from_stored`], and refused only if that fee would overflow. Refusing a
+/// `LiquidityPurchase::from_stored`, and refused only if that fee would overflow. Refusing a
 /// record whose fee is not the one [`LiquidityPurchase::new`] computes today would refuse the
 /// whole channel manager, so the node would not start, for a change in a later release that
 /// the record itself doesn't depend on (Esra, 2026-12-08: "Keep the stored fee"). The stored
