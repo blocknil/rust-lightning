@@ -253,7 +253,7 @@ mod tests {
 	use crate::ln::inbound_payment::ExpandedKey;
 	use crate::ln::msgs::{DecodeError, InboundOnionPayload, InboundTrampolinePayload};
 	use crate::offers::invoice::Bolt12Invoice;
-	use crate::offers::invoice_request::InvoiceRequest;
+	use crate::offers::invoice_request::{InvoiceRequest, InvoiceRequestFields};
 	use crate::offers::nonce::Nonce;
 	use crate::offers::offer::OfferBuilder;
 	use crate::offers::test_utils::*;
@@ -594,6 +594,104 @@ mod tests {
 		assert!(request.is_payer_name_signed_if_given());
 	}
 
+	/// The fields as stored with a payment: read back, readable by a version without them, and one half of a
+	/// name reads as none.
+	#[test]
+	fn stores_the_fields_with_a_payment() {
+		let request = request(Some("alice"));
+		let fields = InvoiceRequestFields {
+			payer_signing_pubkey: payer_pubkey(),
+			quantity: None,
+			payer_note_truncated: None,
+			human_readable_name: Some(HumanReadableName::new("payee", "example.com").unwrap()),
+			contact_secret: contact_secret(&request.bytes),
+			payer_bip_353_name: payer_name(&request.bytes),
+		};
+		assert!(fields.contact_secret.is_some() && fields.payer_bip_353_name.is_some());
+		let bytes = fields.encode();
+		assert_eq!(InvoiceRequestFields::read(&mut &bytes[..]).unwrap(), fields);
+
+		// Events are logged whole. As text, in bytes as they would be printed, and in hex.
+		let shown = format!("{:?} {:#?}", fields, fields);
+		let key = offer_keys(7).public_key().to_string();
+		for hidden in ["alice", "payee", "92, 92", "5c5c", "97, 108", &key] {
+			assert!(!shown.contains(hidden), "{} in {}", hidden, shown);
+		}
+
+		// All new types are odd, so that they can be skipped.
+		let records = &bytes[1..];
+		let types: Vec<u64> = TlvStream::new(records).map(|record| record.r#type).collect();
+		assert_eq!(types, [0, 1, 7, 11, 13]);
+
+		let without_key: Vec<u8> = TlvStream::new(records)
+			.filter(|record| record.r#type != 13)
+			.flat_map(|record| record.record_bytes.to_vec())
+			.collect();
+		let without_key = [&[without_key.len() as u8][..], &without_key[..]].concat();
+		let read = InvoiceRequestFields::read(&mut &without_key[..]).unwrap();
+		assert_eq!(read, InvoiceRequestFields { payer_bip_353_name: None, ..fields });
+	}
+
+	/// The onion of a payment, and that of one through a trampoline node, both to a blinded path of ours.
+	#[test]
+	fn a_payment_onion_with_a_badly_signed_name_is_not_read() {
+		let secp_ctx = Secp256k1::new();
+		let keys = KeysManager::new(&[6; 32], 1, 1, true);
+		let entropy = RandomBytes::new([8; 32]);
+		let receive_tlvs = ReceiveTlvs {
+			payment_secret: PaymentSecret([6; 32]),
+			payment_constraints: PaymentConstraints {
+				max_cltv_expiry: 1_000_000,
+				htlc_minimum_msat: 1,
+			},
+			payment_context: PaymentContext::AsyncBolt12Offer(AsyncBolt12OfferContext {
+				offer_nonce: Nonce::from_entropy_source(&entropy),
+				payment_metadata: None,
+			}),
+		};
+		let node_id = keys.get_node_id(Recipient::Node).unwrap();
+		let path = BlindedPaymentPath::one_hop(
+			node_id,
+			keys.get_receive_auth_key(),
+			receive_tlvs,
+			24,
+			&entropy,
+			&secp_ctx,
+		)
+		.unwrap();
+
+		let payload = |request: &InvoiceRequest| {
+			let mut records = Vec::new();
+			let blinding_point = path.blinding_point().serialize();
+			let values: [(u64, &[u8]); 6] = [
+				(2, &[100]),
+				(4, &[200]),
+				(10, &path.blinded_hops()[0].encrypted_payload),
+				(12, &blinding_point),
+				(18, &[100]),
+				(77_777, &request.bytes),
+			];
+			for (record_type, value) in values {
+				write_record_start(record_type, value.len(), &mut records);
+				records.extend_from_slice(value);
+			}
+			let mut payload = Vec::new();
+			BigSize(records.len() as u64).write(&mut payload).unwrap();
+			payload.extend_from_slice(&records);
+			payload
+		};
+		let good = payload(&request(Some("alice")));
+		let bad = payload(&with_invalid_name_signature(&request(Some("alice"))));
+		let read = |payload: &[u8]| InboundOnionPayload::read(&mut &payload[..], (None, &keys));
+		assert!(matches!(read(&good), Ok(InboundOnionPayload::BlindedReceive(_))));
+		assert!(matches!(read(&bad), Err(DecodeError::InvalidValue)));
+		let read =
+			|payload: &[u8]| InboundTrampolinePayload::read(&mut &payload[..], (None, &keys));
+		assert!(matches!(read(&good), Ok(InboundTrampolinePayload::BlindedReceive(_))));
+		assert!(matches!(read(&bad), Err(DecodeError::InvalidValue)));
+	}
+
+	/// Onion messages are logged whole.
 	#[test]
 	fn debug_shows_no_name_and_no_secret() {
 		let request = request(Some("alice"));
